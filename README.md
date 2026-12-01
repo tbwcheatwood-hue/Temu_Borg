@@ -1,30 +1,33 @@
 # Temu Borg
 
-**Temu Borg** — a lightweight, cross-platform LAN AI swarm orchestrator that turns every machine running LM Studio into a coordinated inference node behind a single OpenAI-compatible endpoint.
-
-Expose `http://<swarm-ip>:8080/v1` and route chat completions across your LAN with model-affinity scheduling, VRAM-aware load/unload, heartbeat-based health, and a real-time patch-bay topology UI.
+**Temu Borg** is a LAN AI swarm orchestrator. Each machine running LM Studio also runs the `lm-swarm` daemon. Clients talk to one OpenAI-compatible gateway, and the daemon routes chat completions to a trusted node that has the model.
 
 ```bash
+curl http://localhost:8080/health
 curl http://localhost:8080/v1/models
 curl -N http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model":"swarm/coder","messages":[{"role":"user","content":"hello"}],"stream":true}'
+  -d '{"model":"<model-id>","messages":[{"role":"user","content":"hello"}],"stream":true}'
 ```
 
-Works with Continue, Cline, Open WebUI, or the Python `openai` SDK with `base_url="http://<swarm-ip>:8080/v1"`.
+Continue, Cline, Open WebUI, and the Python `openai` SDK work with `base_url="http://<swarm-ip>:8080/v1"`. When `auth.enabled` is true, send `auth.gateway_api_key` as the bearer token.
+
+Linux is the tested install path. Windows needs the Windows SDK (or `lld-link` plus the SDK libraries) and a WinSW binary next to `services/windows/install-lm-swarm.ps1`. macOS uses the launchd plist installed by `services/install.sh`.
 
 ---
 
 ## What it does
 
-Every machine runs the `lm-swarm` daemon. Each daemon:
+Every machine runs `lm-swarm`. Each daemon:
 
-1. **Detects** local LM Studio (CLI `lms` + local REST API on `127.0.0.1:1234`).
-2. **Discovers** peers over the LAN via UDP broadcast beacons (5s interval).
-3. **Reports** hardware (CPU/RAM/GPU) and model inventory every second over WebSocket telemetry.
-4. **Schedules** incoming requests across nodes using weighted scoring (VRAM, load, latency, model-affinity, health).
-5. **Broker VRAM** — unloads idle models and loads requested ones, never unloading a model actively serving requests.
-6. **Serves** one unified OpenAI-compatible gateway endpoint (`:8080/v1`) that aggregates all nodes.
+1. **Detects** local LM Studio (`lms` on `PATH`, REST API on `127.0.0.1:1234`). A node with no `lms` still serves as a gateway for peers.
+2. **Discovers** peers with a signed UDP beacon on `discovery.broadcast_port` (default `9101`, every 5s). The source address of the packet is the peer address. A discovered peer stays `unknown` until an operator marks it `trusted`.
+3. **Samples** local CPU, RAM, and GPU on `hardware.telemetry_interval_ms` (default 1s) and refreshes the local model list every 5s.
+4. **Schedules** `/v1/chat/completions` onto a trusted node that actually has the requested model. Scoring uses VRAM, load state, health, GPU and CPU samples, and manual priority.
+5. **Brokers VRAM** on the node that will serve the request. Idle models can be unloaded. A model with in-flight requests is not unloaded.
+6. **Serves** `http://<swarm-ip>:8080/v1` and proxies the completion, including SSE streams, to that node's LM Studio.
+
+Beacons are signed with the node's Ed25519 key. The node id is SHA-256 of the public key. Node-to-node load and unload calls are signed too. Discovery does not grant trust.
 
 ---
 
@@ -32,320 +35,266 @@ Every machine runs the `lm-swarm` daemon. Each daemon:
 
 ```mermaid
 flowchart TB
-    subgraph Client["Client apps (Continue / Cline / Open WebUI / SDK)"]
+    subgraph Client["Clients"]
         C1[Chat completions]
         C2[Models list]
     end
 
-    subgraph Gateway["OpenAI Gateway  :8080/v1"]
-        G1[REST API + SSE streaming]
-        G2[Smart router]
-        G3[Role aliases swarm/*]
+    subgraph Gateway["Gateway :8080"]
+        G1["/v1 chat + models"]
+        G2[Router]
+        G3["/api/nodes trust"]
     end
 
-    subgraph NodeA["Node A  192.168.1.10:9100"]
-        A1[lms CLI load/unload]
-        A2[LM Studio REST :1234/v1]
-        A3[Hardware probe]
-        A4[Telemetry WS]
+    subgraph NodeA["This node"]
+        A1[lms load / unload]
+        A2["LM Studio :1234/v1"]
+        A3[Hardware sample]
     end
 
-    subgraph NodeB["Node B  192.168.1.11:9100"]
-        B1[lms CLI load/unload]
-        B2[LM Studio REST :1234/v1]
-        B3[Hardware probe]
-        B4[Telemetry WS]
+    subgraph NodeB["Trusted peer"]
+        B1[lms load / unload]
+        B2["LM Studio :1234/v1"]
     end
 
-    subgraph Swarm["LAN discovery (UDP beacon :9101)"]
-        S1[Heartbeats + trust]
-        S2[VRAM broker]
+    subgraph Swarm["UDP beacon :9101"]
+        S1[Signed identity]
+        S2[Trust store]
         S3[Scheduler]
     end
 
     C1 --> Gateway
     C2 --> Gateway
     Gateway --> G2
-    G2 -->|route| NodeA
-    G2 -->|route| NodeB
+    G2 -->|local| NodeA
+    G2 -->|signed node API| NodeB
     NodeA -.->|beacon| Swarm
     NodeB -.->|beacon| Swarm
-    Swarm --> Gateway
-    A4 -.->|WS :8080/telemetry| Gateway
-    B4 -.->|WS :8080/telemetry| Gateway
 ```
 
-### Control plane vs data plane
-
-```mermaid
-graph LR
-    subgraph CP["Control plane (never blocks inference)"]
-        D[Discovery / beacons]
-        R[Registration + trust]
-        H[Heartbeats + health]
-        T[Telemetry 1s WS stream]
-        Sc[Scheduler + scoring]
-        V[VRAM broker]
-        P[SQLite persistence]
-    end
-
-    subgraph DP["Data plane (inference path)"]
-        GW[OpenAI gateway :8080/v1]
-        RT[Router: affinity + load-balance]
-        SS[SSE streaming proxy]
-    end
-
-    CP -.->|config, routing hints| DP
-    DP -.->|results, metrics| CP
-```
+The control plane (discovery, trust, scheduling, VRAM decisions, SQLite) does not run inference. The data plane forwards the chat body to LM Studio and relays the response, including fields the gateway does not interpret (`tools`, images, `response_format`).
 
 ---
 
-## Screenshots / topology UI
+## Frontend
 
-The frontend (Vite + React + Tailwind) renders a dot-grid **patch-bay topology** with animated cables between nodes, a telemetry console, and a command drawer for load/unload/prewarm.
-
-```mermaid
-flowchart LR
-    subgraph UI["Frontend  :5173 (dev) / static build"]
-        P1[Patch-bay topology]
-        P2[Animated node cables]
-        P3[Telemetry console]
-        P4[Command drawer]
-    end
-
-    UI -->|WS /telemetry| D1[Daemon :8080]
-    UI -->|HTTP /v1| D1
-```
+The Vite + React UI (`frontend/`, dev server on `:5173`) proxies `/v1`, `/api`, and `/health` to `127.0.0.1:8080`. It shows gateway health, the model list, a streaming chat box, and a node list with trust and revoke. Loading nodes uses the admin key when auth is on.
 
 ---
 
 ## Quick start
 
-### 1. Build the daemon
+### Build
 
 ```bash
-# Requires MSVC toolchain + Windows SDK on Windows, or a C compiler on Linux/macOS
 cargo build --release
 ```
 
-Windows without Visual Studio: see `.cargo/config.toml` — it uses `lld-link.exe` from the Rust toolchain with Windows SDK `.lib` paths. You still need the Windows SDK libraries present.
-
-### 2. Generate config
+### Config
 
 ```bash
 ./target/release/lm-swarm --init-config lm-swarm.toml
-```
-
-Edit `lm-swarm.toml` (node name, gateway port, scheduling profile, auth).
-
-### 3. Run
-
-```bash
 ./target/release/lm-swarm --config lm-swarm.toml
 ```
 
-The gateway listens on `0.0.0.0:8080`. Verify:
+The process refuses to start when the config file is missing. `lm-swarm.toml` holds API keys when you set them, and it is gitignored.
+
+### Check
 
 ```bash
 curl http://localhost:8080/health
-# {"endpoint":"/v1","service":"lm-swarm-gateway","status":"ok"}
+# {"endpoint":"/v1","node_id":"<64 hex chars>","service":"lm-swarm-gateway","status":"ok"}
 
 curl http://localhost:8080/v1/models
-# {"data":[],"object":"list"}
+# {"data":[...],"object":"list"}
 ```
 
-### 4. Run the frontend
+### Frontend
 
 ```bash
 cd frontend
 npm install
-npm run dev      # Vite on :5173, proxies to :8080
-npm run build    # static production build
+npm run dev      # :5173, proxies to :8080
+npm run build
 ```
+
+### Linux service
+
+From the repo root, after `cargo build --release`:
+
+```bash
+# current user, so the daemon can see that user's lms
+services/install.sh --user --config lm-swarm.toml
+
+# system unit as user lm-swarm, binary in /opt/lm-swarm (needs sudo)
+services/install.sh
+```
+
+`--user` is the right choice when LM Studio is installed for a desktop user. The system unit only finds `lms` if it is on the system `PATH` (for example `/usr/local/bin`).
 
 ---
 
-## Configuration (`lm-swarm.toml`)
+## Configuration
+
+`lm-swarm --init-config` writes this shape. Unknown keys in older docs (`listen_addr`, `manual_peers`, `require_pairing`, `reserve_bytes`, a `[telemetry]` table) are not read.
 
 ```toml
 [node]
 name = "lm-swarm-node"
-listen_addr = "0.0.0.0:9100"
-manual_peers = []              # ["10.0.0.5:9100", "tailscale-ip:9100"]
+data_dir = null                    # default: the user data dir / lm-swarm
+                                   # CLI --data-dir overrides this
 
 [gateway]
 bind_addr = "0.0.0.0:8080"
-openai_prefix = "/v1"
 request_timeout_secs = 300
-max_request_body_bytes = 16777216
+max_request_body_bytes = 16777216  # 16 MiB
 
 [discovery]
 enabled = true
 broadcast_port = 9101
 broadcast_interval_secs = 5
 peer_timeout_secs = 30
-probe_timeout_ms = 5000
 
 [scheduling]
-profile = "balanced"           # performance-first | lowest-latency | balanced | vram-conservation | model-affinity | manual
+profile = "balanced"               # performance-first | lowest-latency | balanced
+                                   # vram-conservation | model-affinity | manual
 concurrency_limit_per_node = 4
 excluded_nodes = []
+manual_priorities = []             # [{ node_id = "<64 hex>", priority = 5 }]
 
 [vram]
 safety_margin_bytes = 2147483648   # 2 GiB
-reserve_bytes = 1073741824         # 1 GiB
 load_timeout_secs = 300
 unload_timeout_secs = 120
-oom_protection = true
 
 [auth]
 enabled = false
 gateway_api_key = null
 admin_api_key = null
-trusted_nodes = []
-require_pairing = true
+trusted_nodes = []                 # node ids treated as already trusted
 
 [hardware]
-enabled = true
 telemetry_interval_ms = 1000
-
-[telemetry]
-enabled = true
-interval_ms = 1000
-ws_path = "/telemetry"
 ```
 
-Configuration is validated at startup; invalid values abort. Values persist in SQLite and survive restarts.
+Startup validation rejects an empty node name, a zero safety margin, a zero peer timeout, a zero broadcast interval while discovery is on, a zero telemetry interval, a zero request timeout, and `auth.enabled` with an empty gateway key.
 
 ---
 
-## API reference
+## API
 
-Base: `http://<swarm-ip>:8080/v1`
+| Endpoint | Method | Auth | Description |
+|---|---|---|---|
+| `/health` | GET | none | `{ status, service, endpoint, node_id }` |
+| `/v1/models` | GET | gateway key when auth is on | Models in the registry. Each entry has `id`, `loaded`, `node`, `local` |
+| `/v1/chat/completions` | POST | gateway key when auth is on | Routed chat completion. `stream: true` returns SSE |
+| `/api/nodes` | GET | admin key when auth is on | Known nodes: id, name, address, port, trust, online, healthy |
+| `/api/nodes/{node_id}/trust` | POST | admin key when auth is on | Body `{ "trust": "trusted" }` or `"revoked"` |
+| `/api/node/status` | GET | signed node request | Loaded models and VRAM on this node |
+| `/api/node/models` | GET | signed node request | Model ids and sizes from local `lms` |
+| `/api/node/models/load` | POST | signed node request | Load a model, evicting only idle residents |
+| `/api/node/models/unload` | POST | signed node request | Unload a model that is not serving |
 
-| Endpoint | Method | Description |
-|---|---|---|
-| `/health` | GET | Gateway health `{ status, service, endpoint }` |
-| `/v1/models` | GET | List models known to the swarm |
-| `/v1/chat/completions` | POST | Chat completion (streaming + non-streaming) |
-| `/telemetry` | WS | Real-time hardware + inference samples (1s) |
+With auth enabled, `/v1` accepts the gateway key or the admin key. `/api/nodes` accepts only the admin key. `/health` stays open.
 
-Python OpenAI SDK:
+`model` may be a model id, or `swarm/<role>` when the registry already has a model tagged with that role. This build has no HTTP route to assign roles. A `swarm/coder` request returns 404 until something has tagged a model with `coder`.
 
-```python
-from openai import OpenAI
-client = OpenAI(base_url="http://<swarm-ip>:8080/v1", api_key="optional-key")
-r = client.chat.completions.create(
-    model="swarm/coder",
-    messages=[{"role": "user", "content": "hello"}],
-    stream=True,
-)
-```
-
-Role aliases (`swarm/coder`, `swarm/architect`, …) work as model names and are resolved through the registry + scheduler.
+There is no `/v1/embeddings` route and no `/telemetry` WebSocket.
 
 ---
 
-## Scheduling & VRAM broker
+## Scheduling and VRAM
 
-The scheduler scores nodes on: model loaded, available VRAM, model fit, queue depth, GPU utilization, tokens/sec, health, latency, throughput, CPU, temperature, and manual priority. Six profiles:
+The scheduler scores: model already loaded, free VRAM, whether the model fits, queue depth, GPU utilization, historical tokens/sec, health, latency, bandwidth, CPU, temperature, and manual priority.
 
 | Profile | Bias |
 |---|---|
-| `performance-first` | Max tokens/sec, raw throughput |
-| `lowest-latency` | Min TTFT + link quality |
-| `balanced` | Mix of throughput + latency + health |
-| `vram-conservation` | Avoid swaps, prefer loaded models |
-| `model-affinity` | Keep model on same node |
-| `manual` | Admin-set node priorities |
+| `performance-first` | Throughput |
+| `lowest-latency` | Latency |
+| `balanced` | Throughput, latency, and health |
+| `vram-conservation` | Prefer a model that is already loaded |
+| `model-affinity` | Keep a model on the node that has it |
+| `manual` | Operator priorities in `manual_priorities` |
 
-VRAM broker: before routing Model B to a node holding Model A, it estimates Model B memory (weights + KV + context + overhead), checks the safety margin, and if Model A is idle (no active requests) runs `lms unload` then `lms load <model> --gpu max`. Never unloads a model actively serving requests without admin override.
+In this build, queue depth is always reported as 0, and peer latency and bandwidth stay empty because the link prober is not called. Local hardware samples and health are filled in.
+
+Before a request is proxied, the target node's broker estimates model size, keeps `vram.safety_margin_bytes` free, and may `lms unload` an idle model before `lms load`. A model with active requests is left loaded. If the model cannot fit, the request is refused.
 
 ---
 
-## Discovery & links
+## Discovery and trust
 
-- UDP broadcast beacon on a dedicated port; automatic subnet discovery.
-- Optional manual peers for VLANs / Tailscale / remote subnets.
-- Duplicate-node detection by Ed25519 NodeId.
-- 2s micro-ping/bandwidth probe at handshake classifies links: **10GbE / 2.5GbE / 1GbE / Wi-Fi / Other**. Slow links are reserved for standalone parallel requests, draft models, embeddings, lightweight agent workloads — never for tensor/layer splitting.
-
-```mermaid
-sequenceDiagram
-    participant NA as Node A
-    participant NB as Node B
-    participant GW as Gateway
-    NA->>+NB: UDP beacon (identity, models, VRAM, addr)
-    NB-->>-NA: beacon ack / peer learned
-    NA->>GW: register self + hardware
-    GW->>+NA: POST /v1/chat/completions (Model B)
-    NA->>NB: probe link (latency + bandwidth)
-    NB-->>-NA: link class = 1GbE
-    NA->>NA: VRAM broker (unload A, load B if needed)
-    NA-->>-GW: streamed completion (SSE)
-```
+- UDP broadcast on `discovery.broadcast_port`. Set `discovery.enabled = false` to run a single node with no beacons.
+- Each beacon carries the public key, display name, gateway port, model ids, and a VRAM summary. Peers ignore the address inside the payload and use the packet source.
+- Trust values that routing accepts are `trusted` and `paired`. New peers are stored as `unknown`. `revoked` peers are dropped and their later beacons are ignored.
+- Approve a peer with `POST /api/nodes/<id>/trust` or the frontend. `auth.trusted_nodes` lists node ids that count as trusted without that call.
+- Nothing in this build sets `paired`. mDNS is a stub and returns no peers. There is no `manual_peers` list for Tailscale or other subnets.
 
 ---
 
 ## Security
 
-- Optional gateway API key (`auth.enabled`, `auth.gateway_api_key`) + admin key.
-- Node-to-node trust: pairing approval required by default (`auth.require_pairing`).
-- Trusted-node registration + revocation; discovery never implies trust.
-- No arbitrary shell execution via remote management APIs.
-- No cloud telemetry; everything stays on the LAN.
-- Rate limiting + configurable request size limits.
+- Optional gateway key and admin key (`auth.enabled`). Auth refuses to start without a gateway key.
+- Operator routes and the inference routes are separate. Node lifecycle routes require a signed request from a trusted peer, not the gateway key.
+- Request bodies are capped by `gateway.max_request_body_bytes`.
+- The daemon does not expose a shell, and it does not phone home.
+- TLS and request rate limiting are not implemented. Bind `gateway.bind_addr` to a LAN address if the host is reachable beyond the subnet you trust.
+
+---
+
+## Not in this build
+
+- WebSocket telemetry and the patch-bay / command-drawer UI.
+- Calling the link prober, so link class never changes scheduling.
+- mDNS, and static peers off the broadcast subnet.
+- TLS, rate limiting, and mutual `paired` trust.
+- `POST /v1/embeddings`, and an API to assign `swarm/<role>` tags.
+- Speculative decoding and splitting one request across nodes. Several machines run independent requests in parallel. That is not one request spread across GPUs.
 
 ---
 
 ## Known limitations
 
-- `lms` CLI syntax is probed against the installed LM Studio version; unsupported syntax falls back gracefully.
-- LM Studio's standard REST API does not expose distributed tensor/pipeline parallelism or speculative decoding; those require an alternate backend adapter (planned, not native).
-- GPU temperature/utilization for AMD/Intel is best-effort; missing tooling yields `None`.
-- Compilation on Windows requires the Windows SDK (`.lib` files) or `lld-link` + SDK libs.
+- `lms load` flags are probed against the installed LM Studio. Unsupported flags fall back, and the error from `lms` is returned as-is.
+- AMD and Intel temperature and utilization depend on vendor tools. Missing tools stay `None`.
+- Apple Silicon memory is one pool. The scheduler treats unified and discrete VRAM differently when the probe reports which it is.
+- A Windows build needs the Windows SDK `.lib` files, or `lld-link` from the Rust toolchain plus those libraries. See `.cargo/config.toml`.
 
 ---
 
 ## Directory structure
 
 ```
-Temu Borg /
-├── Cargo.toml              # Rust workspace manifest
+Temu_Borg/
+├── Cargo.toml
 ├── Cargo.lock
-├── .cargo/config.toml      # lld-link linker override
-├── lm-swarm.toml           # generated runtime config
-├── AGENTS.md               # coding conventions
-├── README.md               # this file
+├── .cargo/config.toml
+├── AGENTS.md
+├── README.md
 ├── daemon/
 │   ├── Cargo.toml
-│   ├── src/
-│   │   ├── lib.rs          # daemon assembly + graceful shutdown
-│   │   ├── main.rs         # CLI: --config, --init-config
-│   │   ├── config.rs       # TOML config + validation
-│   │   ├── identity.rs     # Ed25519 node ID, trust, auth
-│   │   ├── store.rs        # SQLite persistence + schema.sql
-│   │   ├── registry.rs     # model registry + role selection
-│   │   ├── hardware/       # CPU/RAM/GPU probes
-│   │   ├── lms/            # LM Studio CLI + REST adapter
-│   │   ├── discovery/      # UDP beacon + mDNS stub
-│   │   ├── link/           # latency + bandwidth prober
-│   │   ├── control/        # swarm control, scheduler, VRAM broker
-│   │   ├── data/           # gateway, router, streaming proxy
-│   │   └── telemetry/      # WebSocket telemetry fan-out
-│   └── tests/
+│   └── src/
+│       ├── lib.rs              # assembly and shutdown
+│       ├── main.rs             # --config, --init-config, --data-dir
+│       ├── config.rs
+│       ├── identity.rs         # Ed25519 node id and trust
+│       ├── auth/               # signed node requests
+│       ├── store.rs
+│       ├── schema.sql
+│       ├── registry.rs
+│       ├── hardware/
+│       ├── lms/
+│       ├── discovery/          # UDP beacon; mDNS stub
+│       ├── link/               # prober, not called from the daemon loop
+│       ├── control/            # swarm, scheduler, VRAM broker
+│       └── data/               # gateway, router, streaming proxy
 ├── frontend/
-│   ├── package.json
-│   ├── vite.config.js
-│   ├── tailwind.config.js
-│   ├── index.html
-│   └── src/                # React + Tailwind UI
 ├── services/
+│   ├── install.sh
 │   ├── linux/lm-swarm.service
+│   ├── linux/lm-swarm.user.service
 │   ├── windows/install-lm-swarm.ps1
-│   ├── macos/io.lmswarm.node.plist
-│   └── install.sh
+│   └── macos/io.lmswarm.node.plist
 └── docs/
     ├── ARCHITECTURE.md
     ├── API.md
@@ -355,20 +304,22 @@ Temu Borg /
     └── SECURITY.md
 ```
 
+`docs/ARCHITECTURE.md`, `docs/API.md`, `docs/CONFIG.md`, `docs/PAIRING.md`, and `docs/SECURITY.md` still describe routes and config keys this daemon does not implement. This README matches the code.
+
 ---
 
 ## Roadmap
 
 | Phase | Feature | Status |
 |---|---|---|
-| 1 | Foundation: Rust daemon, LM Studio detection, LAN discovery, registration, telemetry, config | Implemented |
-| 2 | Unified inference: OpenAI gateway, affinity + load-balanced routing, streaming, roles | Implemented |
-| 3 | Resource management: VRAM broker, safe unload/load, remote lifecycle, registry | Implemented |
-| 4 | Advanced swarm: speculative decoding, pipeline/tensor split | Planned (adapters) |
-| 5 | UI: patch-bay topology, telemetry console, command drawer | Implemented |
+| 1 | Daemon, LM Studio detection, signed UDP discovery, trust, config | In this build. Live WebSocket telemetry is not. |
+| 2 | OpenAI chat gateway, routing, streaming | In this build. Role aliases resolve only after a model is tagged. |
+| 3 | VRAM broker, safe unload/load, signed remote lifecycle | In this build |
+| 4 | Speculative decoding, pipeline or tensor split | Not started |
+| 5 | Operator UI | Chat, model list, and trust/revoke. Patch-bay and command drawer are not in this build. |
 
 ---
 
 ## License
 
-MIT. See `LICENSE` (add one if you publish).
+MIT. The repo does not include a `LICENSE` file yet.
