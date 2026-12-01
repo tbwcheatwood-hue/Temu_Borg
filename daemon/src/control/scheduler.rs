@@ -2,7 +2,28 @@
 
 use crate::config::SchedulingProfile;
 use crate::identity::NodeId;
+use serde::Serialize;
 use std::collections::HashMap;
+
+/// Hardware samples the scheduler can weigh. The console shows these for the
+/// VRAM conservation profile and for whichever profile is active.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct HardwareWeights {
+    pub free_vram: f64,
+    pub model_fits: f64,
+    pub gpu_utilization: f64,
+    pub cpu_utilization: f64,
+    pub gpu_temperature: f64,
+}
+
+/// One scheduling profile as the console lists it.
+#[derive(Debug, Clone, Serialize)]
+pub struct SchedulingProfileInfo {
+    pub id: String,
+    pub label: String,
+    pub summary: String,
+    pub hardware: HardwareWeights,
+}
 
 /// Context used to score a single candidate node for a request.
 #[derive(Debug, Clone, Default)]
@@ -186,6 +207,26 @@ impl SchedulingEngine {
 
     pub fn profile(&self) -> SchedulingProfile {
         (*self.profile.read().unwrap()).clone()
+    }
+
+    pub fn describe(profile: &SchedulingProfile) -> SchedulingProfileInfo {
+        let weights = Weights::for_profile(profile.clone());
+        SchedulingProfileInfo {
+            id: profile.as_str().to_string(),
+            label: profile.label().to_string(),
+            summary: profile.summary().to_string(),
+            hardware: HardwareWeights {
+                free_vram: weights.available_vram,
+                model_fits: weights.model_fits_vram,
+                gpu_utilization: weights.gpu_utilization,
+                cpu_utilization: weights.cpu_utilization,
+                gpu_temperature: weights.gpu_temperature,
+            },
+        }
+    }
+
+    pub fn catalog() -> Vec<SchedulingProfileInfo> {
+        SchedulingProfile::all().iter().map(Self::describe).collect()
     }
 
     pub fn set_concurrency_limit(&self, limit: usize) {
@@ -394,5 +435,21 @@ mod tests {
         assert!(open.reasons.iter().all(|r| !r.starts_with("network_latency=")));
         assert!(closed.reasons.iter().any(|r| r.starts_with("network_latency=")));
         assert!(open.score > closed.score);
+    }
+
+    #[test]
+    fn vram_conservation_puts_free_memory_ahead_of_gpu_use() {
+        let vram = SchedulingEngine::describe(&SchedulingProfile::VramConservation);
+        assert_eq!(vram.id, "vram-conservation");
+        assert!(vram.hardware.free_vram >= vram.hardware.gpu_utilization);
+        assert!(vram.hardware.model_fits >= vram.hardware.free_vram);
+        let catalog = SchedulingEngine::catalog();
+        assert_eq!(catalog.len(), 6);
+        assert!(catalog.iter().any(|p| p.id == "vram-conservation"));
+        let hardware = SchedulingEngine::describe(&SchedulingProfile::Balanced).hardware;
+        assert!(hardware.gpu_utilization > 0.0);
+        assert!(hardware.cpu_utilization > 0.0);
+        assert!(hardware.gpu_temperature > 0.0);
+        assert!(hardware.free_vram > 0.0);
     }
 }

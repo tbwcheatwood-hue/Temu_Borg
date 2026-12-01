@@ -134,7 +134,7 @@ pub struct SchedulingConfig {
     pub manual_priorities: Vec<ManualNodePriority>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedulingProfile {
     PerformanceFirst,
     LowestLatency,
@@ -170,20 +170,71 @@ impl<'de> Deserialize<'de> for SchedulingProfile {
     }
 }
 
-impl Serialize for SchedulingProfile {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        let s = match self {
+impl SchedulingProfile {
+    pub fn as_str(&self) -> &'static str {
+        match self {
             SchedulingProfile::PerformanceFirst => "performance-first",
             SchedulingProfile::LowestLatency => "lowest-latency",
             SchedulingProfile::Balanced => "balanced",
             SchedulingProfile::VramConservation => "vram-conservation",
             SchedulingProfile::ModelAffinity => "model-affinity",
             SchedulingProfile::Manual => "manual",
-        };
-        serializer.serialize_str(s)
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_lowercase().as_str() {
+            "performance-first" => Some(SchedulingProfile::PerformanceFirst),
+            "lowest-latency" => Some(SchedulingProfile::LowestLatency),
+            "balanced" => Some(SchedulingProfile::Balanced),
+            "vram-conservation" => Some(SchedulingProfile::VramConservation),
+            "model-affinity" => Some(SchedulingProfile::ModelAffinity),
+            "manual" => Some(SchedulingProfile::Manual),
+            _ => None,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            SchedulingProfile::PerformanceFirst => "Performance",
+            SchedulingProfile::LowestLatency => "Latency",
+            SchedulingProfile::Balanced => "Balanced",
+            SchedulingProfile::VramConservation => "VRAM",
+            SchedulingProfile::ModelAffinity => "Affinity",
+            SchedulingProfile::Manual => "Manual",
+        }
+    }
+
+    /// What this profile is for, in the words the console shows.
+    pub fn summary(&self) -> &'static str {
+        match self {
+            SchedulingProfile::PerformanceFirst => "Throughput first, then free VRAM and GPU use.",
+            SchedulingProfile::LowestLatency => "Measured link latency, and a model that is already loaded.",
+            SchedulingProfile::Balanced => "Throughput, latency, health, and the hardware samples together.",
+            SchedulingProfile::VramConservation => "Free VRAM and a model that fits, ahead of speed.",
+            SchedulingProfile::ModelAffinity => "Keep a model on the node that already has it loaded.",
+            SchedulingProfile::Manual => "Operator priority outweighs the hardware samples.",
+        }
+    }
+
+    pub fn all() -> [SchedulingProfile; 6] {
+        [
+            SchedulingProfile::PerformanceFirst,
+            SchedulingProfile::LowestLatency,
+            SchedulingProfile::Balanced,
+            SchedulingProfile::VramConservation,
+            SchedulingProfile::ModelAffinity,
+            SchedulingProfile::Manual,
+        ]
+    }
+}
+
+impl Serialize for SchedulingProfile {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
     }
 }
 

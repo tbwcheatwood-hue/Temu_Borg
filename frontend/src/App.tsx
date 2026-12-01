@@ -7,16 +7,62 @@ import {
   endpointUrl,
   getAdminKey,
   getApiKey,
+  getScheduling,
   health,
   listModels,
   listNodes,
   setAdminKey,
   setApiKey,
+  setSchedulingProfile,
   setTrust,
   telemetryUrl,
   type ModelInfo,
   type NodeInfo,
+  type HardwareWeights,
+  type SchedulingProfileInfo,
+  type SchedulingView,
 } from "./lib/api";
+
+const HARDWARE_ROWS: { key: keyof HardwareWeights; label: string }[] = [
+  { key: "free_vram", label: "free VRAM" },
+  { key: "model_fits", label: "model fits" },
+  { key: "gpu_utilization", label: "GPU use" },
+  { key: "cpu_utilization", label: "CPU" },
+  { key: "gpu_temperature", label: "GPU temp" },
+];
+
+function ProfileDetail({ title, profile }: { title: string; profile: SchedulingProfileInfo | undefined }) {
+  if (!profile) return null;
+  return (
+    <div className="space-y-2">
+      <h3 className="text-[11px] uppercase tracking-wider text-muted">{title}</h3>
+      <p className="text-[11px] text-muted">{profile.summary}</p>
+      <WeightBars hardware={profile.hardware} />
+    </div>
+  );
+}
+
+function WeightBars({ hardware }: { hardware: HardwareWeights }) {
+  return (
+    <div className="space-y-1.5">
+      {HARDWARE_ROWS.map((row) => {
+        const value = hardware[row.key];
+        const width = Math.max(0, Math.min(100, (value / 10) * 100));
+        return (
+          <div key={row.key}>
+            <div className="flex justify-between text-[11px] text-muted">
+              <span>{row.label}</span>
+              <span className="text-foreground">{value}</span>
+            </div>
+            <div className="mt-0.5 h-1 rounded-full bg-raised">
+              <div className="h-1 rounded-full bg-accent" style={{ width: `${width}%` }} />
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
 
 const AUTO_MODEL = "(auto: first loaded)";
 
@@ -29,6 +75,8 @@ function formatVram(used: number | null, total: number | null): string {
 export default function App() {
   const [apiKey, setApiKeyState] = useState(getApiKey);
   const [adminKey, setAdminKeyState] = useState(getAdminKey);
+  const [scheduling, setScheduling] = useState<SchedulingView | null>(null);
+  const [schedulingError, setSchedulingError] = useState("");
   const [status, setStatus] = useState("checking…");
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [nodes, setNodes] = useState<NodeInfo[] | null>(null);
@@ -99,6 +147,34 @@ export default function App() {
       ws.close();
     };
   }, [refreshModels, apiKey, applyTelemetry]);
+
+  const refreshScheduling = useCallback(async () => {
+    if (!getAdminKey()) {
+      setScheduling(null);
+      setSchedulingError("Admin key. VRAM conservation and hardware weights load with it.");
+      return;
+    }
+    try {
+      setScheduling(await getScheduling());
+      setSchedulingError("");
+    } catch (e) {
+      setScheduling(null);
+      setSchedulingError(e instanceof Error ? e.message : String(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshScheduling();
+  }, [adminKey, refreshScheduling]);
+
+  const chooseProfile = async (id: string) => {
+    try {
+      await setSchedulingProfile(id);
+      await refreshScheduling();
+    } catch (e) {
+      setSchedulingError(e instanceof Error ? e.message : String(e));
+    }
+  };
 
   const refreshNodes = async () => {
     try {
@@ -283,6 +359,32 @@ export default function App() {
                 </button>
               </div>
             </div>
+          </section>
+
+          <section className="panel p-4">
+            <h2 className="text-xs uppercase tracking-wider text-muted mb-2">Scheduling</h2>
+            <p className="text-[11px] text-muted mb-2">Admin key. The active profile is what the next chat uses.</p>
+            {schedulingError && <p className="text-[11px] text-muted mb-2">{schedulingError}</p>}
+            {scheduling && (
+              <div className="space-y-3">
+                <div className="flex flex-wrap gap-1">
+                  {scheduling.profiles.map((profile) => (
+                    <button
+                      key={profile.id}
+                      onClick={() => chooseProfile(profile.id)}
+                      className={`px-2 py-0.5 text-xs ${profile.id === scheduling.active ? "btn btn-primary" : "btn"}`}
+                    >
+                      {profile.label}
+                    </button>
+                  ))}
+                </div>
+                <ProfileDetail title="VRAM conservation" profile={scheduling.profiles.find((p) => p.id === "vram-conservation")} />
+                <ProfileDetail
+                  title={`Hardware · ${scheduling.profiles.find((p) => p.id === scheduling.active)?.label ?? scheduling.active}`}
+                  profile={scheduling.profiles.find((p) => p.id === scheduling.active)}
+                />
+              </div>
+            )}
           </section>
         </aside>
 

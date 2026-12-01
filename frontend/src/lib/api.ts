@@ -139,6 +139,42 @@ export async function clearRole(role: string): Promise<void> {
   await request(`/api/roles/${encodeURIComponent(role)}`, { method: "DELETE" }, "admin");
 }
 
+export interface HardwareWeights {
+  free_vram: number;
+  model_fits: number;
+  gpu_utilization: number;
+  cpu_utilization: number;
+  gpu_temperature: number;
+}
+
+export interface SchedulingProfileInfo {
+  id: string;
+  label: string;
+  summary: string;
+  hardware: HardwareWeights;
+}
+
+export interface SchedulingView {
+  active: string;
+  profiles: SchedulingProfileInfo[];
+}
+
+export async function getScheduling(): Promise<SchedulingView> {
+  return (await request("/api/scheduling", {}, "admin")).json();
+}
+
+export async function setSchedulingProfile(profile: string): Promise<void> {
+  await request(
+    "/api/scheduling",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ profile }),
+    },
+    "admin",
+  );
+}
+
 export function telemetryUrl(): string {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const host = API_BASE ? new URL(API_BASE, location.origin).host : location.host;

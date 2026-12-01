@@ -83,7 +83,13 @@ pub async fn run(config: Config) -> Result<()> {
     // Beacon model list (std lock, refreshed by the model loop for the sync beacon factory).
     let beacon_models: Arc<std::sync::RwLock<Vec<String>>> = Arc::new(std::sync::RwLock::new(Vec::new()));
     let scheduler: Arc<SchedulingEngine> = Arc::new(SchedulingEngine::new());
-    scheduler.set_profile(config.scheduling.profile.clone());
+    scheduler.set_profile(
+        store
+            .get_scheduling_profile()
+            .ok()
+            .flatten()
+            .unwrap_or(config.scheduling.profile.clone()),
+    );
     scheduler.set_concurrency_limit(config.scheduling.concurrency_limit_per_node);
     if !config.scheduling.excluded_nodes.is_empty() {
         scheduler.set_excluded(

@@ -556,6 +556,14 @@ impl SwarmControl {
         Arc::clone(&self.scheduler)
     }
 
+    /// Switch the live profile and remember it so the next start keeps it.
+    pub fn set_scheduling_profile(&self, profile: crate::config::SchedulingProfile) -> Result<(), String> {
+        self.scheduler.set_profile(profile.clone());
+        self.store
+            .set_scheduling_profile(profile)
+            .map_err(|e| format!("could not save the scheduling profile: {e}"))
+    }
+
     pub fn vram_broker(&self) -> Arc<VramBroker> {
         Arc::clone(&self.vram_broker)
     }

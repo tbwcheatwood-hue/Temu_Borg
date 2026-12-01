@@ -261,11 +261,15 @@ impl Store {
         Ok(())
     }
 
-    pub fn get_scheduling_profile(&self) -> Result<SchedulingProfile> {
+    pub fn get_scheduling_profile(&self) -> Result<Option<SchedulingProfile>> {
         let conn = self.conn();
         let mut stmt = conn.prepare("SELECT v FROM kv WHERE k='scheduling_profile'")?;
-        let row = stmt.query_row([], |r| r.get::<_, String>(0))?;
-        Ok(serde_json::from_str(&row)?)
+        let row = stmt.query_row([], |r| r.get::<_, String>(0));
+        match row {
+            Ok(raw) => Ok(Some(serde_json::from_str(&raw)?)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     // ---- Historical metrics ----
@@ -344,7 +348,7 @@ mod tests {
             .set_scheduling_profile(SchedulingProfile::ModelAffinity)
             .unwrap();
         let got = store.get_scheduling_profile().unwrap();
-        assert!(matches!(got, SchedulingProfile::ModelAffinity));
+        assert!(matches!(got, Some(SchedulingProfile::ModelAffinity)));
     }
 
     #[test]

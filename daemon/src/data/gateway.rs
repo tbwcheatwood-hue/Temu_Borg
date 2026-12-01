@@ -189,6 +189,7 @@ pub fn app(state: GatewayState) -> AxumRouter {
         .route("/api/nodes/{node_id}/trust", post(set_node_trust))
         .route("/api/roles", post(set_role))
         .route("/api/roles/{role}", axum::routing::delete(delete_role))
+        .route("/api/scheduling", get(get_scheduling).post(set_scheduling))
         .layer(axum::middleware::from_fn_with_state(state.clone(), require_admin_key));
     // `/api/node/identity` and `/api/node/probe` are unauthenticated, like a beacon.
     // The other `/api/node/*` routes authenticate by signature inside each handler.
@@ -390,6 +391,34 @@ async fn set_role(
 async fn delete_role(State(state): State<GatewayState>, Path(role): Path<String>) -> Response {
     state.swarm.registry().write().unwrap().clear_role(&role);
     axum::Json(serde_json::json!({ "cleared": role })).into_response()
+}
+
+/// Active scheduling profile and the hardware weights for every profile.
+async fn get_scheduling(State(state): State<GatewayState>) -> Response {
+    let active = state.swarm.scheduler().profile();
+    axum::Json(serde_json::json!({
+        "active": active.as_str(),
+        "profiles": crate::control::scheduler::SchedulingEngine::catalog(),
+    }))
+    .into_response()
+}
+
+async fn set_scheduling(
+    State(state): State<GatewayState>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> Response {
+    let name = body.get("profile").and_then(|p| p.as_str()).unwrap_or("").trim();
+    let Some(profile) = crate::config::SchedulingProfile::from_name(name) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "profile must be performance-first, lowest-latency, balanced, vram-conservation, model-affinity, or manual",
+        );
+    };
+    if let Err(message) = state.swarm.set_scheduling_profile(profile) {
+        tracing::error!("scheduling profile was not saved: {message}");
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, "could not save the scheduling profile");
+    }
+    axum::Json(serde_json::json!({ "profile": profile.as_str() })).into_response()
 }
 
 async fn root_redirect() -> axum::response::Redirect {
