@@ -48,7 +48,9 @@ impl std::fmt::Display for Quantization {
 
 /// Loaded state of a model on a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default)]
 pub enum LoadState {
+    #[default]
     Unloaded,
     Loading,
     Loaded,
@@ -56,11 +58,6 @@ pub enum LoadState {
     Unloading,
 }
 
-impl Default for LoadState {
-    fn default() -> Self {
-        LoadState::Unloaded
-    }
-}
 
 /// Full model registry entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,11 +157,10 @@ impl ModelRegistry {
 
     /// Remove a model and its node index entry.
     pub fn remove(&mut self, id: &str) {
-        if let Some(old_node) = self.models.remove(id).and_then(|e| e.host_node) {
-            if let Some(list) = self.node_models.get_mut(&old_node) {
+        if let Some(old_node) = self.models.remove(id).and_then(|e| e.host_node)
+            && let Some(list) = self.node_models.get_mut(&old_node) {
                 list.retain(|m| m != id);
             }
-        }
     }
 
     /// Set a node's inventory to exactly `entries`: models that node no longer
@@ -274,11 +270,10 @@ impl ModelRegistry {
         if !self.models.contains_key(model) {
             return Err(format!("unknown model {model}"));
         }
-        if let Some(entry) = self.models.get_mut(model) {
-            if !entry.roles.iter().any(|r| r == role) {
+        if let Some(entry) = self.models.get_mut(model)
+            && !entry.roles.iter().any(|r| r == role) {
                 entry.roles.push(role.to_string());
             }
-        }
         let list = self.role_models.entry(role.to_string()).or_default();
         if !list.contains(&model.to_string()) {
             list.push(model.to_string());

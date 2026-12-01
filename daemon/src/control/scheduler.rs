@@ -200,17 +200,17 @@ impl SchedulingEngine {
     }
 
     pub fn set_profile(&self, profile: SchedulingProfile) {
-        let w = Weights::for_profile(profile.clone());
+        let w = Weights::for_profile(profile);
         *self.profile.write().unwrap() = profile;
         *self.weights.write().unwrap() = w;
     }
 
     pub fn profile(&self) -> SchedulingProfile {
-        (*self.profile.read().unwrap()).clone()
+        *self.profile.read().unwrap()
     }
 
     pub fn describe(profile: &SchedulingProfile) -> SchedulingProfileInfo {
-        let weights = Weights::for_profile(profile.clone());
+        let weights = Weights::for_profile(*profile);
         SchedulingProfileInfo {
             id: profile.as_str().to_string(),
             label: profile.label().to_string(),

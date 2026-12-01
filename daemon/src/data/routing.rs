@@ -185,10 +185,10 @@ impl Router {
         let model_entry = self.swarm.registry().read().unwrap().get(model).cloned();
         let loaded = model_entry
             .as_ref()
-            .map_or(false, |m| m.load_state == LoadState::Loaded);
+            .is_some_and(|m| m.load_state == LoadState::Loaded);
         let model_mem = model_entry.as_ref().and_then(|m| m.memory_requirement_bytes);
         // The broker enforces the real margin before loading; this only ranks.
-        let fits = model_mem.map_or(true, |m| m <= available);
+        let fits = model_mem.is_none_or(|m| m <= available);
 
         NodeCandidate {
             node_id,
@@ -217,9 +217,9 @@ impl Router {
         let model_entry = self.swarm.registry().read().unwrap().get(model).cloned();
         let loaded = model_entry
             .as_ref()
-            .map_or(false, |m| m.host_node == Some(peer.node_id) && m.load_state == LoadState::Loaded);
+            .is_some_and(|m| m.host_node == Some(peer.node_id) && m.load_state == LoadState::Loaded);
         let model_mem = model_entry.as_ref().and_then(|m| m.memory_requirement_bytes);
-        let fits = model_mem.map_or(true, |m| m <= available);
+        let fits = model_mem.is_none_or(|m| m <= available);
 
         Ok(NodeCandidate {
             node_id: peer.node_id,

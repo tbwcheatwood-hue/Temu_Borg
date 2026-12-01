@@ -2,11 +2,13 @@
 
 Base: `http://<swarm-ip>:8080`
 
-When `auth.enabled` is true, `/v1` accepts only `auth.gateway_api_key`. `/api/nodes` and `/api/roles` accept only `auth.admin_api_key`. `/health` stays open. WebSocket `/telemetry` does not take the key in the URL. When auth is on, the first text frame must be `{"api_key":"<gateway key>"}`. A query parameter is rejected.
+When `auth.enabled` is true, `/v1` accepts only `auth.gateway_api_key`. `/api/nodes`, `/api/roles`, and `/api/scheduling` accept only `auth.admin_api_key`. `/health` stays open. WebSocket `/telemetry` does not take the key in the URL. When auth is on, the first text frame must be `{"api_key":"<gateway key>"}`. A query parameter is rejected.
 
 ## GET /health
 
-`{ status, service, endpoint, node_id }`
+`{ status, service, endpoint, node_id, thermal }`
+
+`thermal` is `{ cpu_temperature_c, cpu_fan_rpm, gpus: [ { index, temperature_c, fan_speed_percent } ] }` for this node. A sensor that was not read is null. CPU fan RPM is set only when a hwmon label names the CPU fan. GPU fan speed is a percent.
 
 ## GET /v1/models
 
@@ -43,6 +45,14 @@ Admin key. Body `{ "role": "coder", "model": "<model id>" }`. Unknown models ret
 ## DELETE /api/roles/{role}
 
 Admin key. Clears that role.
+
+## GET /api/scheduling
+
+Admin key. `{ active, profiles }`. `active` is the profile the next chat uses. Each profile has `id`, `label`, `summary`, and `hardware` weights for free VRAM, whether the model fits, GPU use, CPU, and GPU temperature.
+
+## POST /api/scheduling
+
+Admin key. Body `{ "profile": "vram-conservation" }`. Names are `performance-first`, `lowest-latency`, `balanced`, `vram-conservation`, `model-affinity`, and `manual`. Anything else is 400. The choice is stored and restored on the next start, ahead of `scheduling.profile`.
 
 ## WebSocket /telemetry
 

@@ -135,20 +135,17 @@ pub struct SchedulingConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default)]
 pub enum SchedulingProfile {
     PerformanceFirst,
     LowestLatency,
+    #[default]
     Balanced,
     VramConservation,
     ModelAffinity,
     Manual,
 }
 
-impl Default for SchedulingProfile {
-    fn default() -> Self {
-        SchedulingProfile::Balanced
-    }
-}
 
 impl<'de> Deserialize<'de> for SchedulingProfile {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiError,
   assignRole,
@@ -16,11 +16,13 @@ import {
   setSchedulingProfile,
   setTrust,
   telemetryUrl,
+  type HardwareWeights,
   type ModelInfo,
   type NodeInfo,
-  type HardwareWeights,
   type SchedulingProfileInfo,
   type SchedulingView,
+  type TelemetrySample,
+  type Thermal,
 } from "./lib/api";
 
 const HARDWARE_ROWS: { key: keyof HardwareWeights; label: string }[] = [
@@ -72,6 +74,41 @@ function formatVram(used: number | null, total: number | null): string {
   return used == null ? gib(total) : `${gib(used)} / ${gib(total)}`;
 }
 
+function formatTemp(celsius: number | null | undefined): string {
+  if (celsius == null || Number.isNaN(celsius)) return "—";
+  return `${Math.round(celsius)}°`;
+}
+
+function formatFan(rpm: number | null | undefined, percent: number | null | undefined): string {
+  if (rpm != null && !Number.isNaN(rpm)) return `${Math.round(rpm)} rpm`;
+  if (percent != null && !Number.isNaN(percent)) return `${Math.round(percent)}%`;
+  return "—";
+}
+
+function thermalFromSample(frame: TelemetrySample): Thermal | null {
+  const hw = frame.hardware;
+  if (!hw) return null;
+  return {
+    cpu_temperature_c: hw.cpu_temperature_c ?? null,
+    cpu_fan_rpm: hw.cpu_fan_rpm ?? null,
+    gpus: (hw.gpus ?? []).map((gpu, index) => ({
+      index: gpu.index ?? index,
+      temperature_c: gpu.temperature_c ?? null,
+      fan_speed_percent: gpu.fan_speed_percent ?? null,
+    })),
+  };
+}
+
+function SensorChip({ label, temp, fan }: { label: string; temp: string; fan: string }) {
+  return (
+    <span className="pill shrink-0 inline-flex items-center gap-1.5 px-2 py-0.5 text-xs whitespace-nowrap">
+      <span className="uppercase tracking-wider">{label}</span>
+      <span className="text-foreground" title={`${label} temperature`}>{temp}</span>
+      <span title={`${label} fan`}>{fan}</span>
+    </span>
+  );
+}
+
 export default function App() {
   const [apiKey, setApiKeyState] = useState(getApiKey);
   const [adminKey, setAdminKeyState] = useState(getAdminKey);
@@ -87,9 +124,16 @@ export default function App() {
   const [error, setError] = useState("");
   const [role, setRole] = useState("coder");
   const [roleModel, setRoleModel] = useState("");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [thermal, setThermal] = useState<Thermal | null>(null);
+  const localId = useRef("");
 
-  const applyTelemetry = useCallback((frame: { node_id?: string; hardware?: { gpus?: { vram_total_bytes?: number | null; vram_used_bytes?: number | null }[] }; link?: { class?: string } | null }) => {
+  const applyTelemetry = useCallback((frame: TelemetrySample) => {
     if (!frame.node_id) return;
+    if (localId.current && frame.node_id === localId.current) {
+      const next = thermalFromSample(frame);
+      if (next) setThermal(next);
+    }
     const gpu = frame.hardware?.gpus?.[0];
     setNodes((current) => {
       if (!current) return current;
@@ -119,14 +163,17 @@ export default function App() {
     const poll = async () => {
       try {
         const h = await health();
-        if (!cancelled) setStatus(`${h.status} · node ${h.node_id.slice(0, 12)}`);
+        if (cancelled) return;
+        localId.current = h.node_id;
+        setStatus(`${h.status} · node ${h.node_id.slice(0, 12)}`);
+        if (h.thermal) setThermal(h.thermal);
       } catch {
         if (!cancelled) setStatus("gateway offline");
       }
     };
     void poll();
     void refreshModels();
-    const healthTimer = setInterval(poll, 10_000);
+    const healthTimer = setInterval(poll, 2_000);
     const modelTimer = setInterval(refreshModels, 5_000);
     const ws = new WebSocket(telemetryUrl());
     ws.onopen = () => {
@@ -232,35 +279,61 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col text-sm">
-      <header className="flex flex-wrap items-center gap-4 px-6 py-3 border-b border-border">
-        <h1 className="font-semibold tracking-wide">Temu Borg</h1>
-        <span className={`pill text-xs px-2 py-0.5 ${status.startsWith("ok") ? "" : "pill-alert"}`}>{status}</span>
-        <span className="ml-auto text-xs text-muted">
-          endpoint <code className="text-foreground">{endpointUrl()}</code>
-        </span>
-        <input
-          type="password"
-          placeholder="gateway key"
-          aria-label="gateway key"
-          value={apiKey}
-          onChange={(e) => {
-            setApiKeyState(e.target.value.trim());
-            setApiKey(e.target.value.trim());
-            void refreshModels();
-          }}
-          className="field w-44 px-2 py-1 text-xs"
-        />
-        <input
-          type="password"
-          placeholder="admin key"
-          aria-label="admin key"
-          value={adminKey}
-          onChange={(e) => {
-            setAdminKeyState(e.target.value.trim());
-            setAdminKey(e.target.value.trim());
-          }}
-          className="field w-44 px-2 py-1 text-xs"
-        />
+      <header className="border-b border-border">
+        <div className="flex flex-nowrap items-center gap-2 px-3 py-2 overflow-x-auto">
+          <h1 className="shrink-0 font-semibold tracking-wide">Temu Borg</h1>
+          <span className={`pill shrink-0 text-xs px-2 py-0.5 whitespace-nowrap ${status.startsWith("ok") ? "" : "pill-alert"}`}>
+            {status.split(" · ")[0]}
+          </span>
+          <SensorChip label="CPU" temp={formatTemp(thermal?.cpu_temperature_c)} fan={formatFan(thermal?.cpu_fan_rpm, null)} />
+          {(thermal?.gpus ?? []).map((gpu) => (
+            <SensorChip
+              key={gpu.index}
+              label={`GPU${gpu.index}`}
+              temp={formatTemp(gpu.temperature_c)}
+              fan={formatFan(null, gpu.fan_speed_percent)}
+            />
+          ))}
+          <button
+            type="button"
+            aria-pressed={settingsOpen}
+            onClick={() => setSettingsOpen((open) => !open)}
+            className={`ml-auto shrink-0 px-2 py-0.5 text-xs whitespace-nowrap ${settingsOpen ? "btn btn-primary" : "btn"}`}
+          >
+            Settings
+          </button>
+        </div>
+        {settingsOpen && (
+          <div className="flex flex-nowrap items-center gap-2 px-3 py-2 border-t border-border overflow-x-auto">
+            <span className="shrink-0 text-xs text-muted whitespace-nowrap">
+              endpoint <code className="text-foreground">{endpointUrl()}</code>
+            </span>
+            <span className="shrink-0 text-xs text-muted whitespace-nowrap">{status}</span>
+            <input
+              type="password"
+              placeholder="gateway key"
+              aria-label="gateway key"
+              value={apiKey}
+              onChange={(e) => {
+                setApiKeyState(e.target.value.trim());
+                setApiKey(e.target.value.trim());
+                void refreshModels();
+              }}
+              className="field w-44 shrink-0 px-2 py-1 text-xs"
+            />
+            <input
+              type="password"
+              placeholder="admin key"
+              aria-label="admin key"
+              value={adminKey}
+              onChange={(e) => {
+                setAdminKeyState(e.target.value.trim());
+                setAdminKey(e.target.value.trim());
+              }}
+              className="field w-44 shrink-0 px-2 py-1 text-xs"
+            />
+          </div>
+        )}
       </header>
 
       <main className="flex-1 grid grid-cols-1 lg:grid-cols-[320px_1fr] gap-6 p-6">

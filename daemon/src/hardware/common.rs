@@ -14,6 +14,12 @@ impl CommonHardwareAdapter {
     }
 }
 
+impl Default for CommonHardwareAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[async_trait::async_trait]
 impl HardwareAdapter for CommonHardwareAdapter {
     async fn snapshot(&self) -> HardwareSnapshot {
@@ -24,10 +30,16 @@ impl HardwareAdapter for CommonHardwareAdapter {
             sys.refresh_all();
             let cpu_util = sys.global_cpu_usage();
             let gpus = probe_gpus();
+            #[cfg(target_os = "linux")]
+            let (cpu_temperature_c, cpu_fan_rpm) = cpu_thermal_from_hwmon(std::path::Path::new("/sys/class/hwmon"));
+            #[cfg(not(target_os = "linux"))]
+            let (cpu_temperature_c, cpu_fan_rpm) = (None, None);
             HardwareSnapshot {
                 cpu_utilization_percent: Some(cpu_util),
-                ram_used_bytes: Some(sys.used_memory() as u64),
-                ram_total_bytes: Some(sys.total_memory() as u64),
+                cpu_temperature_c,
+                cpu_fan_rpm,
+                ram_used_bytes: Some(sys.used_memory()),
+                ram_total_bytes: Some(sys.total_memory()),
                 gpus,
                 uptime_seconds: None,
             }
@@ -95,6 +107,7 @@ fn probe_windows_gpu() -> Vec<GpuInfo> {
             vram_total_bytes: adapter_ram,
             utilization_percent: None,
             temperature_c: None,
+            fan_speed_percent: None,
             memory_type: entry
                 .get("VideoMemoryType")
                 .and_then(|v| v.as_str())
@@ -109,24 +122,13 @@ fn probe_linux_gpu() -> Vec<GpuInfo> {
     let mut out = Vec::new();
     // NVIDIA via nvidia-smi
     if let Ok(o) = std::process::Command::new("nvidia-smi")
-        .args(["--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits"])
+        .args(["--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu,fan.speed", "--format=csv,noheader,nounits"])
         .output()
+        && o.status.success()
     {
-        if o.status.success() {
-            for (i, line) in String::from_utf8_lossy(&o.stdout).lines().enumerate() {
-                let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-                if parts.len() >= 6 {
-                    out.push(GpuInfo {
-                        index: i as u32,
-                        vendor: GpuVendor::Nvidia,
-                        name: Some(parts[1].to_string()),
-                        vram_used_bytes: parts[2].parse::<u64>().ok().map(|m| m * 1024 * 1024),
-                        vram_total_bytes: parts[3].parse::<u64>().ok().map(|m| m * 1024 * 1024),
-                        utilization_percent: parts[4].parse::<f32>().ok(),
-                        temperature_c: parts[5].parse::<f32>().ok(),
-                        memory_type: Some("discrete".into()),
-                    });
-                }
+        for (i, line) in String::from_utf8_lossy(&o.stdout).lines().enumerate() {
+            if let Some(gpu) = parse_nvidia_smi_line(line, i as u32) {
+                out.push(gpu);
             }
         }
     }
@@ -134,12 +136,10 @@ fn probe_linux_gpu() -> Vec<GpuInfo> {
     if let Ok(o) = std::process::Command::new("rocm-smi")
         .args(["--showproductname", "--showmeminfo vram", "--showuse", "--showtemp"])
         .output()
-    {
-        if o.status.success() {
+        && o.status.success() {
             // rocm-smi output is text; best-effort parse, mark unknown on failure.
             // Intentionally left unparsed to avoid fabricating values.
         }
-    }
     out
 }
 
@@ -176,6 +176,7 @@ fn probe_macos_gpu() -> Vec<GpuInfo> {
                         vram_total_bytes: vram,
                         utilization_percent: None,
                         temperature_c: None,
+                        fan_speed_percent: None,
                         memory_type: Some("unified".into()),
                     });
                 }
@@ -183,6 +184,94 @@ fn probe_macos_gpu() -> Vec<GpuInfo> {
         }
     }
     out
+}
+
+/// One `nvidia-smi` CSV row: index, name, memory.used, memory.total,
+/// utilization.gpu, temperature.gpu, and optional fan.speed. Missing or
+/// `N/A` cells stay unset.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_nvidia_smi_line(line: &str, fallback_index: u32) -> Option<GpuInfo> {
+    let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+    if parts.len() < 6 {
+        return None;
+    }
+    let index = parts[0].parse::<u32>().unwrap_or(fallback_index);
+    Some(GpuInfo {
+        index,
+        vendor: GpuVendor::Nvidia,
+        name: Some(parts[1].to_string()),
+        vram_used_bytes: parts[2].parse::<u64>().ok().map(|m| m * 1024 * 1024),
+        vram_total_bytes: parts[3].parse::<u64>().ok().map(|m| m * 1024 * 1024),
+        utilization_percent: parse_metric(parts[4]),
+        temperature_c: parse_metric(parts[5]),
+        fan_speed_percent: parts.get(6).copied().and_then(parse_metric),
+        memory_type: Some("discrete".into()),
+    })
+}
+
+fn parse_metric(text: &str) -> Option<f32> {
+    let t = text.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("n/a") || t.starts_with('[') {
+        None
+    } else {
+        t.parse().ok()
+    }
+}
+
+/// CPU temperature and fan from hwmon. Temperature prefers `k10temp` Tctl,
+/// then `coretemp` Package id 0. Fan RPM is used only when the sensor label
+/// names the CPU. Anything else stays unset.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn cpu_thermal_from_hwmon(root: &std::path::Path) -> (Option<f32>, Option<u32>) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return (None, None);
+    };
+    let mut temperature = None;
+    let mut fan = None;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let name = std::fs::read_to_string(dir.join("name")).unwrap_or_default();
+        let name = name.trim();
+        if temperature.is_none() {
+            temperature = match name {
+                "k10temp" => labeled_millic(&dir, "Tctl"),
+                "coretemp" => labeled_millic(&dir, "Package id 0"),
+                _ => None,
+            };
+        }
+        if fan.is_none() {
+            fan = labeled_cpu_fan(&dir);
+        }
+    }
+    (temperature, fan)
+}
+
+fn labeled_millic(dir: &std::path::Path, want: &str) -> Option<f32> {
+    for i in 1..=8 {
+        let Ok(label) = std::fs::read_to_string(dir.join(format!("temp{i}_label"))) else {
+            continue;
+        };
+        if label.trim().eq_ignore_ascii_case(want) {
+            let raw = std::fs::read_to_string(dir.join(format!("temp{i}_input"))).ok()?;
+            let milli: f32 = raw.trim().parse().ok()?;
+            return Some(milli / 1000.0);
+        }
+    }
+    None
+}
+
+fn labeled_cpu_fan(dir: &std::path::Path) -> Option<u32> {
+    for i in 1..=8 {
+        let Ok(label) = std::fs::read_to_string(dir.join(format!("fan{i}_label"))) else {
+            continue;
+        };
+        if !label.to_lowercase().contains("cpu") {
+            continue;
+        }
+        let raw = std::fs::read_to_string(dir.join(format!("fan{i}_input"))).ok()?;
+        return raw.trim().parse().ok();
+    }
+    None
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -212,5 +301,71 @@ mod tests {
         assert_eq!(guess_vendor("Intel Arc A770"), GpuVendor::Intel);
         assert_eq!(guess_vendor("Apple M2 Max"), GpuVendor::Apple);
         assert_eq!(guess_vendor("Mystery Card"), GpuVendor::Unknown);
+    }
+
+    #[test]
+    fn nvidia_fan_percent_is_kept_and_a_missing_fan_stays_unset() {
+        let gpu = parse_nvidia_smi_line("0, NVIDIA GeForce RTX 3050, 100, 8192, 0, 32, 48", 9).unwrap();
+        assert_eq!(gpu.index, 0);
+        assert_eq!(gpu.temperature_c, Some(32.0));
+        assert_eq!(gpu.fan_speed_percent, Some(48.0));
+        assert_eq!(gpu.vram_total_bytes, Some(8192 * 1024 * 1024));
+        let stopped = parse_nvidia_smi_line("1, NVIDIA GeForce RTX 3050, 0, 8192, 0, 28, 0", 0).unwrap();
+        assert_eq!(stopped.fan_speed_percent, Some(0.0));
+        let missing = parse_nvidia_smi_line("2, NVIDIA GeForce RTX 3050, 0, 8192, 0, 28, [N/A]", 0).unwrap();
+        assert_eq!(missing.temperature_c, Some(28.0));
+        assert_eq!(missing.fan_speed_percent, None);
+        assert!(parse_nvidia_smi_line("short, row", 0).is_none());
+    }
+
+    #[test]
+    fn k10temp_tctl_is_cpu_temperature_and_only_a_cpu_labeled_fan_counts() {
+        let root = std::env::temp_dir().join(format!("lm-swarm-hwmon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let nvme = root.join("hwmon0");
+        let cpu = root.join("hwmon1");
+        let board = root.join("hwmon2");
+        std::fs::create_dir_all(&nvme).unwrap();
+        std::fs::create_dir_all(&cpu).unwrap();
+        std::fs::create_dir_all(&board).unwrap();
+        std::fs::write(nvme.join("name"), "nvme\n").unwrap();
+        std::fs::write(nvme.join("temp1_label"), "Composite\n").unwrap();
+        std::fs::write(nvme.join("temp1_input"), "30000\n").unwrap();
+        std::fs::write(cpu.join("name"), "k10temp\n").unwrap();
+        std::fs::write(cpu.join("temp1_label"), "Tctl\n").unwrap();
+        std::fs::write(cpu.join("temp1_input"), "45750\n").unwrap();
+        std::fs::write(cpu.join("temp3_label"), "Tccd1\n").unwrap();
+        std::fs::write(cpu.join("temp3_input"), "34000\n").unwrap();
+        std::fs::write(board.join("name"), "nct6687\n").unwrap();
+        std::fs::write(board.join("fan1_label"), "CPU Fan\n").unwrap();
+        std::fs::write(board.join("fan1_input"), "980\n").unwrap();
+        std::fs::write(board.join("fan2_label"), "System Fan\n").unwrap();
+        std::fs::write(board.join("fan2_input"), "700\n").unwrap();
+
+        let (temp, fan) = cpu_thermal_from_hwmon(&root);
+        assert_eq!(temp, Some(45.75));
+        assert_eq!(fan, Some(980));
+
+        std::fs::write(board.join("fan1_label"), "System Fan\n").unwrap();
+        let (temp, fan) = cpu_thermal_from_hwmon(&root);
+        assert_eq!(temp, Some(45.75));
+        assert_eq!(fan, None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_k10temp_is_read_when_the_sensor_is_present() {
+        let root = std::path::Path::new("/sys/class/hwmon");
+        let present = std::fs::read_dir(root).ok().into_iter().flatten().flatten().any(|entry| {
+            std::fs::read_to_string(entry.path().join("name"))
+                .map(|name| name.trim() == "k10temp")
+                .unwrap_or(false)
+        });
+        if !present {
+            return;
+        }
+        let (temp, _) = cpu_thermal_from_hwmon(root);
+        let temp = temp.expect("k10temp publishes Tctl");
+        assert!((10.0..110.0).contains(&temp), "{temp}");
     }
 }

@@ -49,12 +49,12 @@ impl NodeInfo {
     pub fn is_healthy(&self) -> bool {
         self.online
             && self.consecutive_failures < 3
-            && self.quarantined_until.map_or(true, |q| Instant::now() >= q)
+            && self.quarantined_until.is_none_or(|q| Instant::now() >= q)
             && self.health_score > 0.2
     }
 
     pub fn is_quarantined(&self) -> bool {
-        self.quarantined_until.map_or(false, |q| Instant::now() < q)
+        self.quarantined_until.is_some_and(|q| Instant::now() < q)
     }
 }
 
@@ -144,11 +144,10 @@ impl SwarmControl {
         if seen.contains_key(sig) {
             return true;
         }
-        if seen.len() >= 4096 {
-            if let Some(oldest) = seen.iter().min_by_key(|(_, at)| *at).map(|(sig, _)| sig.clone()) {
+        if seen.len() >= 4096
+            && let Some(oldest) = seen.iter().min_by_key(|(_, at)| *at).map(|(sig, _)| sig.clone()) {
                 seen.remove(&oldest);
             }
-        }
         seen.insert(sig.to_string(), now);
         false
     }
@@ -245,9 +244,9 @@ impl SwarmControl {
             .unwrap_or(true);
         // A trusted or paired peer keeps the address it was approved at.
         // A beacon from another source is recorded and left for the operator.
-        if Self::is_routable_trust(trust) {
-            if let Some(prev) = previous.as_ref() {
-                if prev.address != peer.address || prev.api_port != peer.api_port {
+        if Self::is_routable_trust(trust)
+            && let Some(prev) = previous.as_ref()
+                && (prev.address != peer.address || prev.api_port != peer.api_port) {
                     if let Some(current) = nodes.get_mut(&peer.node_id) {
                         current.pending_address = Some((peer.address, peer.api_port, peer.inference_port));
                     }
@@ -259,8 +258,6 @@ impl SwarmControl {
                     );
                     return None;
                 }
-            }
-        }
         let link = if address_changed {
             None
         } else {
@@ -407,11 +404,10 @@ impl SwarmControl {
             warn!(error = %e, "failed to persist role");
         }
         let mut nodes = self.nodes.write().unwrap();
-        if let Some(n) = nodes.get_mut(&node_id) {
-            if !n.roles.contains(&role) {
+        if let Some(n) = nodes.get_mut(&node_id)
+            && !n.roles.contains(&role) {
                 n.roles.push(role);
             }
-        }
     }
 
     pub fn revoke_role(&self, node_id: NodeId, role: &str) {
@@ -558,7 +554,7 @@ impl SwarmControl {
 
     /// Switch the live profile and remember it so the next start keeps it.
     pub fn set_scheduling_profile(&self, profile: crate::config::SchedulingProfile) -> Result<(), String> {
-        self.scheduler.set_profile(profile.clone());
+        self.scheduler.set_profile(profile);
         self.store
             .set_scheduling_profile(profile)
             .map_err(|e| format!("could not save the scheduling profile: {e}"))
@@ -605,6 +601,7 @@ fn beacon_hardware(previous: Option<HardwareSnapshot>, peer: &PeerInfo) -> Optio
     }
     gpu.utilization_percent = None;
     gpu.temperature_c = None;
+    gpu.fan_speed_percent = None;
     Some(hw)
 }
 
@@ -745,6 +742,7 @@ mod tests {
         assert_eq!(hw.gpus[0].vram_total_bytes, Some(8_000_000_000));
         assert_eq!(hw.gpus[0].utilization_percent, None);
         assert_eq!(hw.gpus[0].temperature_c, None);
+        assert_eq!(hw.gpus[0].fan_speed_percent, None);
         c.update_link(
             id,
             LinkProbeResult {

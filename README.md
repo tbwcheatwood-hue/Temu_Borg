@@ -2,7 +2,7 @@
 
 **Temu Borg** is a LAN AI swarm orchestrator. Each machine running LM Studio also runs the `lm-swarm` daemon. Clients talk to one OpenAI-compatible gateway, and the daemon routes chat completions to a trusted node that has the model.
 
-The console below is the running UI at `http://127.0.0.1:5173/`, captured with no keys saved. Chat uses the gateway key. Nodes and roles use the admin key. Until those are entered, the model list and the node list stay empty.
+The console below is the running UI at `http://127.0.0.1:5173/`, captured with no keys saved. The top bar shows this machine's CPU temperature and each GPU's temperature and fan speed. Settings holds the gateway key and the admin key. Chat uses the gateway key. Nodes, roles, and scheduling use the admin key. Until those are entered, the model list, the node list, and the profile weights stay empty.
 
 ![Temu Borg console on a desktop window](docs/images/ui-desktop.png)
 
@@ -30,7 +30,7 @@ Every machine runs `lm-swarm`. Each daemon:
 
 1. **Detects** local LM Studio (`lms` on `PATH`, REST API on `127.0.0.1:1234`). A node with no `lms` still serves as a gateway for peers.
 2. **Discovers** peers with a signed UDP beacon on `discovery.broadcast_port` (default `9101`, every 5s). The source address of the packet is the peer address. A discovered peer stays `unknown` until an operator marks it `trusted`.
-3. **Samples** local CPU, RAM, and GPU on `hardware.telemetry_interval_ms` (default 1s), refreshes the local model list every 5s, and publishes those samples on WebSocket `/telemetry`. Peer VRAM on that stream comes from signed beacons. Utilization and temperature stay absent unless this node measured them.
+3. **Samples** local CPU, RAM, CPU temperature, GPU temperature, and GPU fan speed on `hardware.telemetry_interval_ms` (default 1s), refreshes the local model list every 5s, and publishes those samples on WebSocket `/telemetry`. Peer VRAM on that stream comes from signed beacons. A beacon does not carry utilization, temperature, or fan speed. A sensor this machine does not expose stays absent.
 4. **Schedules** `/v1/chat/completions` onto a trusted node that actually has the requested model. Scoring uses VRAM, load state, health, GPU and CPU samples, and manual priority.
 5. **Brokers VRAM** on the node that will serve the request. Idle models can be unloaded. A model with in-flight requests is not unloaded.
 6. **Serves** `http://<swarm-ip>:8080/v1` and proxies the completion, including SSE streams, to that node's LM Studio.
@@ -86,7 +86,7 @@ The control plane (discovery, trust, scheduling, VRAM decisions, SQLite) does no
 
 ## Frontend
 
-The Vite + React UI (`frontend/`, dev server on `:5173`) proxies `/v1`, `/api`, `/health`, and `/telemetry` to `127.0.0.1:8080`. The header has two password fields: the gateway key for chat and telemetry, and the admin key for nodes and roles. The page shows gateway health, the model list, a streaming chat box, node trust and revoke, a pending address move, VRAM and link class, and a role assignment control. `launch.sh` starts the user service if it is down, starts the dev server if port 5173 is closed, and opens the console.
+The Vite + React UI (`frontend/`, dev server on `:5173`) proxies `/v1`, `/api`, `/health`, and `/telemetry` to `127.0.0.1:8080`. The top bar is one row: gateway status, this machine's CPU temperature and fan, each GPU's temperature and fan, and a Settings tab. CPU temperature is `k10temp` Tctl or `coretemp` Package id 0. CPU fan speed is RPM only when a hwmon label names the CPU fan. GPU fan speed is the percent `nvidia-smi` reports, not RPM. A missing sensor is left blank. Settings holds the endpoint, the node id, the gateway key, and the admin key. The page also shows the model list, a streaming chat box, node trust and revoke, a pending address move, VRAM and link class, role assignment, and the six scheduling profiles. VRAM conservation stays on screen next to the hardware weights of the profile the next chat will use. Choosing a profile saves it, and the next start keeps that choice ahead of `scheduling.profile`. `launch.sh` starts the user service if it is down, starts the dev server if port 5173 is closed, and opens the console.
 
 ---
 
@@ -111,7 +111,8 @@ The process refuses to start when the config file is missing. `lm-swarm.toml` ho
 
 ```bash
 curl http://localhost:8080/health
-# {"endpoint":"/v1","node_id":"<64 hex chars>","service":"lm-swarm-gateway","status":"ok"}
+# status, service, endpoint, node_id, and thermal
+# thermal.cpu_temperature_c, thermal.cpu_fan_rpm, thermal.gpus[].temperature_c, thermal.gpus[].fan_speed_percent
 
 curl http://localhost:8080/v1/models
 # {"data":[...],"object":"list"}
@@ -202,7 +203,7 @@ model_dir = null                   # required existing directory when llama.enab
 
 `--init-config` generates the two API keys, turns auth on, binds the gateway to loopback, and writes the file mode `0600`. `inference_port` is the local LM Studio port advertised to peers.
 
-Startup validation rejects an empty node name, a zero safety margin, a zero peer timeout, a zero broadcast interval while discovery is on, a zero telemetry interval, a zero request timeout, a zero probe timeout, a manual peer that is not `ip:port`, TLS config with only one path or a missing file, a non-loopback bind without TLS unless `gateway.allow_plaintext_lan` is true, `auth.enabled` with an empty gateway or admin key, and `llama.enabled` without an existing `llama.model_dir`. The gateway key and the admin key are separate: `/v1` and `/telemetry` take the gateway key, and `/api/nodes` and `/api/roles` take the admin key.
+Startup validation rejects an empty node name, a zero safety margin, a zero peer timeout, a zero broadcast interval while discovery is on, a zero telemetry interval, a zero request timeout, a zero probe timeout, a manual peer that is not `ip:port`, TLS config with only one path or a missing file, a non-loopback bind without TLS unless `gateway.allow_plaintext_lan` is true, `auth.enabled` with an empty gateway or admin key, and `llama.enabled` without an existing `llama.model_dir`. The gateway key and the admin key are separate: `/v1` and `/telemetry` take the gateway key, and `/api/nodes`, `/api/roles`, and `/api/scheduling` take the admin key.
 
 ---
 
@@ -210,7 +211,7 @@ Startup validation rejects an empty node name, a zero safety margin, a zero peer
 
 | Endpoint | Method | Auth | Description |
 |---|---|---|---|
-| `/health` | GET | none | `{ status, service, endpoint, node_id }` |
+| `/health` | GET | none | `{ status, service, endpoint, node_id, thermal }`. `thermal` is this node's CPU temperature, CPU fan RPM, and each GPU's temperature and fan percent. Missing sensors are null |
 | `/v1/models` | GET | gateway key when auth is on | Models in the registry. Each entry has `id`, `loaded`, `node`, `local` |
 | `/v1/chat/completions` | POST | gateway key when auth is on | Routed chat completion. `stream: true` returns SSE |
 | `/v1/embeddings` | POST | gateway key when auth is on | Proxied embeddings. The daemon does not invent vectors |
@@ -218,6 +219,8 @@ Startup validation rejects an empty node name, a zero safety margin, a zero peer
 | `/api/nodes/{node_id}/trust` | POST | admin key when auth is on | Body `{ "trust": "trusted" }` or `"revoked"` |
 | `/api/roles` | POST | admin key when auth is on | Body `{ "role": "coder", "model": "<model id>" }` |
 | `/api/roles/{role}` | DELETE | admin key when auth is on | Clears that role |
+| `/api/scheduling` | GET | admin key when auth is on | `{ active, profiles }`. Each profile has `id`, `label`, `summary`, and hardware weights |
+| `/api/scheduling` | POST | admin key when auth is on | Body `{ "profile": "vram-conservation" }`. Unknown names are 400. The choice is stored and used on the next start |
 | `/telemetry` | WS | first text frame `{"api_key":"<gateway key>"}` when auth is on | `{ node_id, timestamp, hardware, link?, inference? }` |
 | `/api/node/identity` | GET | signed beacon, no key | Beacon manual peers and mDNS verify |
 | `/api/node/trust` | GET | signed node request | Whether this node trusts the caller |
@@ -226,7 +229,7 @@ Startup validation rejects an empty node name, a zero safety margin, a zero peer
 | `/api/node/models/load` | POST | signed node request | Load a model, evicting only idle residents |
 | `/api/node/models/unload` | POST | signed node request | Unload a model that is not serving |
 
-With auth enabled, `/v1` and `/telemetry` accept the gateway key. `/api/nodes` and `/api/roles` accept only the admin key. `/health` stays open.
+With auth enabled, `/v1` and `/telemetry` accept the gateway key. `/api/nodes`, `/api/roles`, and `/api/scheduling` accept only the admin key. `/health` stays open.
 
 `model` may be a model id, or `swarm/<role>` after `POST /api/roles` tags a model with that role. A `.gguf` path is served by llama.cpp only when `llama.enabled` is true, the file is inside `llama.model_dir`, and `llama-server` is installed. Otherwise the request stays on LM Studio. A second model restarts `llama-server` instead of reusing the first process.
 
@@ -236,15 +239,15 @@ There is no patch-bay UI. Tool calling and vision are forwarded to LM Studio whe
 
 ## Scheduling and VRAM
 
-The scheduler scores: model already loaded, free VRAM, whether the model fits, queue depth, GPU utilization, historical tokens/sec, health, measured latency, bandwidth, CPU, temperature, and manual priority. A node at `concurrency_limit_per_node` is left out. Latency is left out of the score until a probe has measured it.
+The scheduler scores: model already loaded, free VRAM, whether the model fits, queue depth, GPU utilization, historical tokens/sec, health, measured latency, bandwidth, CPU, temperature, and manual priority. A node at `concurrency_limit_per_node` is left out. Latency is left out of the score until a probe has measured it. The console shows every profile. VRAM conservation is always listed beside the hardware weights of the active profile. `POST /api/scheduling` switches the live profile and stores it, so a restart keeps that choice ahead of the `scheduling.profile` default.
 
 | Profile | Bias |
 |---|---|
-| `performance-first` | Throughput |
-| `lowest-latency` | Latency |
-| `balanced` | Throughput, latency, and health |
-| `vram-conservation` | Prefer a model that is already loaded |
-| `model-affinity` | Keep a model on the node that has it |
+| `performance-first` | Throughput, then free VRAM and GPU use |
+| `lowest-latency` | Measured link latency, and a model that is already loaded |
+| `balanced` | Throughput, latency, health, and the hardware samples |
+| `vram-conservation` | Free VRAM and a model that fits, ahead of speed |
+| `model-affinity` | Keep a model on the node that already has it loaded |
 | `manual` | Operator priorities in `manual_priorities` |
 
 Queue depth is the number of in-flight requests the VRAM broker is tracking on that node. Peer latency and bandwidth come from the link probe after the first successful measurement. Local hardware samples and health are filled in by the sampler. A trusted or paired peer keeps the address stored when it was approved. A beacon from a new address waits until the operator accepts it.
@@ -268,7 +271,7 @@ Before a request is proxied, the target node's broker estimates model size, keep
 
 ## Security
 
-- Gateway key and admin key (`auth.enabled`). A new config turns auth on and refuses to start if either key is empty. The gateway key opens `/v1` and `/telemetry`. The admin key opens `/api/nodes` and `/api/roles`.
+- Gateway key and admin key (`auth.enabled`). A new config turns auth on and refuses to start if either key is empty. The gateway key opens `/v1` and `/telemetry`. The admin key opens `/api/nodes`, `/api/roles`, and `/api/scheduling`.
 - Operator routes and the inference routes are separate. Node lifecycle routes require a signed request from a trusted peer, not either API key.
 - Request bodies are capped by `gateway.max_request_body_bytes`. `/api/node/probe` is capped at 1 MiB and 2 requests per second per address.
 - `gateway.rate_limit_rps` limits `/v1` per client IP. `0` leaves that limiter off. Over the limit returns 429, before any LM Studio call. `/health` is not limited.
@@ -289,7 +292,7 @@ Before a request is proxied, the target node's broker estimates model size, keep
 ## Known limitations
 
 - `lms load` flags are probed against the installed LM Studio. Unsupported flags fall back, and the error from `lms` is returned as-is.
-- AMD and Intel temperature and utilization depend on vendor tools. Missing tools stay `None`.
+- CPU fan RPM is reported only when a hwmon label names the CPU fan. NVIDIA fan speed is a percent of the card's intended speed, not RPM. AMD and Intel temperature and utilization depend on vendor tools. Missing readings stay unset.
 - Apple Silicon memory is one pool. The scheduler treats unified and discrete VRAM differently when the probe reports which it is.
 - A Windows build needs the Windows SDK `.lib` files, or `lld-link` from the Rust toolchain plus those libraries. See `.cargo/config.toml`.
 
@@ -351,7 +354,7 @@ Temu_Borg/
 | 2 | OpenAI chat and embeddings gateway, routing, streaming, role assignment | In this build |
 | 3 | VRAM broker, safe unload/load, signed remote lifecycle, link probe | In this build |
 | 4 | llama.cpp speculative decoding and RPC offload | Optional, and only with real binaries and a real measurement. Not LM Studio native |
-| 5 | Operator UI | Chat, models, trust, VRAM, link class, roles |
+| 5 | Operator UI | Chat, models, trust, VRAM, link class, roles, scheduling profiles, CPU and GPU temperature and fan speed |
 
 ---
 

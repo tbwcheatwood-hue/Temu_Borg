@@ -64,10 +64,39 @@ async function request(path: string, init: RequestInit = {}, auth: AuthKind = "g
   return res;
 }
 
+export interface ThermalGpu {
+  index: number;
+  temperature_c: number | null;
+  fan_speed_percent: number | null;
+}
+
+export interface Thermal {
+  cpu_temperature_c: number | null;
+  cpu_fan_rpm: number | null;
+  gpus: ThermalGpu[];
+}
+
 export interface Health {
   status: string;
   service: string;
   node_id: string;
+  thermal?: Thermal;
+}
+
+export interface TelemetrySample {
+  node_id?: string;
+  hardware?: {
+    cpu_temperature_c?: number | null;
+    cpu_fan_rpm?: number | null;
+    gpus?: {
+      index?: number;
+      temperature_c?: number | null;
+      fan_speed_percent?: number | null;
+      vram_total_bytes?: number | null;
+      vram_used_bytes?: number | null;
+    }[];
+  };
+  link?: { class?: string } | null;
 }
 
 export async function health(): Promise<Health> {

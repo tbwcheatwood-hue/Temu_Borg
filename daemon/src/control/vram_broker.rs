@@ -200,11 +200,10 @@ impl VramBroker {
                     );
                 }
             }
-            if idle_free < needed {
-                if let Some(busy) = first_busy {
+            if idle_free < needed
+                && let Some(busy) = first_busy {
                     return Err(EnsureError::Busy(busy));
                 }
-            }
         }
 
         while !residents.is_empty() {

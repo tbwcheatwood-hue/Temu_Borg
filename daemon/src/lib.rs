@@ -88,7 +88,7 @@ pub async fn run(config: Config) -> Result<()> {
             .get_scheduling_profile()
             .ok()
             .flatten()
-            .unwrap_or(config.scheduling.profile.clone()),
+            .unwrap_or(config.scheduling.profile),
     );
     scheduler.set_concurrency_limit(config.scheduling.concurrency_limit_per_node);
     if !config.scheduling.excluded_nodes.is_empty() {

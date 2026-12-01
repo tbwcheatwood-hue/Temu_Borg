@@ -101,7 +101,7 @@ impl ProxyClient {
             .unwrap_or_else(|| header::HeaderValue::from_static("text/event-stream"));
         let upstream = resp
             .bytes_stream()
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e));
+            .map_err(std::io::Error::other);
         let mut response = axum::http::Response::new(Body::from_stream(upstream));
         response
             .headers_mut()

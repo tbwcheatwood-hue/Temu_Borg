@@ -45,7 +45,7 @@ impl LmsCli {
     pub async fn version(&self) -> LmsResult<String> {
         self.version
             .clone()
-            .ok_or_else(|| LmsError::LmsNotInstalled)
+            .ok_or(LmsError::LmsNotInstalled)
     }
 
     /// Run `lms status` and parse its text output (there is no `--json`).
@@ -53,11 +53,10 @@ impl LmsCli {
         let output = self.run_cli_timeout(&["status"]).await?;
         let text = String::from_utf8_lossy(&output.stdout);
         // Some versions do print JSON; honour it when they do.
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text.trim()) {
-            if parsed.is_object() {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text.trim())
+            && parsed.is_object() {
                 return parse_status_json(&parsed);
             }
-        }
         parse_status_text(&text)
     }
 
@@ -275,7 +274,7 @@ fn parse_ls_json(value: &serde_json::Value) -> LmsResult<Vec<LmsModel>> {
     let mut out = Vec::new();
     for item in arr {
         // Only chat/LLM models are routable through /v1/chat/completions.
-        let is_llm = item.get("type").and_then(|v| v.as_str()).map_or(true, |t| t == "llm");
+        let is_llm = item.get("type").and_then(|v| v.as_str()).is_none_or(|t| t == "llm");
         if !is_llm {
             continue;
         }

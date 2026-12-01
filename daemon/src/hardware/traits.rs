@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct HardwareSnapshot {
     pub cpu_utilization_percent: Option<f32>,
+    pub cpu_temperature_c: Option<f32>,
+    pub cpu_fan_rpm: Option<u32>,
     pub ram_used_bytes: Option<u64>,
     pub ram_total_bytes: Option<u64>,
     pub gpus: Vec<GpuInfo>,
@@ -23,6 +25,8 @@ pub struct GpuInfo {
     pub vram_total_bytes: Option<u64>,
     pub utilization_percent: Option<f32>,
     pub temperature_c: Option<f32>,
+    /// Percent of the card's intended fan speed. RPM is not what the vendor tool reports.
+    pub fan_speed_percent: Option<f32>,
     pub memory_type: Option<String>, // "discrete" | "unified"
 }
 

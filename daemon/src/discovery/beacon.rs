@@ -276,11 +276,10 @@ impl UdpDiscovery {
                     }
                 }
                 _ = interval.tick() => {
-                    if let Some(beacon) = (self.build_beacon)() {
-                        if let Err(e) = self.send_beacon(&beacon).await {
+                    if let Some(beacon) = (self.build_beacon)()
+                        && let Err(e) = self.send_beacon(&beacon).await {
                             warn!(error = %e, "failed to send discovery beacon");
                         }
-                    }
                     for event in self.expire_peers() {
                         let _ = tx.send(event);
                     }
@@ -347,7 +346,7 @@ impl UdpDiscovery {
         }
 
         let previous = self.peers.get(&node_id).cloned();
-        let changed = previous.as_ref().map_or(true, |p| {
+        let changed = previous.as_ref().is_none_or(|p| {
             p.address != address
                 || p.api_port != beacon.api_port
                 || p.name != beacon.name

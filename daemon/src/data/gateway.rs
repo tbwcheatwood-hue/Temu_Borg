@@ -426,12 +426,42 @@ async fn root_redirect() -> axum::response::Redirect {
 }
 
 async fn health(State(state): State<GatewayState>) -> axum::Json<serde_json::Value> {
+    let identity = state.swarm.identity();
+    let hardware = state.swarm.node_info(&identity).and_then(|node| node.hardware);
     axum::Json(serde_json::json!({
         "status": "ok",
         "service": "lm-swarm-gateway",
         "endpoint": "/v1",
-        "node_id": state.swarm.identity().to_hex(),
+        "node_id": identity.to_hex(),
+        "thermal": thermal_body(hardware.as_ref()),
     }))
+}
+
+/// Temperatures and fan speeds for the top bar. Missing sensors stay null.
+fn thermal_body(hw: Option<&crate::hardware::traits::HardwareSnapshot>) -> serde_json::Value {
+    let Some(hw) = hw else {
+        return serde_json::json!({
+            "cpu_temperature_c": null,
+            "cpu_fan_rpm": null,
+            "gpus": [],
+        });
+    };
+    let gpus: Vec<serde_json::Value> = hw
+        .gpus
+        .iter()
+        .map(|gpu| {
+            serde_json::json!({
+                "index": gpu.index,
+                "temperature_c": gpu.temperature_c,
+                "fan_speed_percent": gpu.fan_speed_percent,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "cpu_temperature_c": hw.cpu_temperature_c,
+        "cpu_fan_rpm": hw.cpu_fan_rpm,
+        "gpus": gpus,
+    })
 }
 
 async fn list_models(State(state): State<GatewayState>) -> axum::Json<serde_json::Value> {
@@ -1032,6 +1062,31 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body.0["error"]["message"], "nope");
         assert_eq!(body.0["error"]["code"], 404);
+    }
+
+    #[test]
+    fn thermal_body_copies_readings_and_leaves_gaps_null() {
+        let empty = thermal_body(None);
+        assert!(empty["cpu_temperature_c"].is_null());
+        assert!(empty["cpu_fan_rpm"].is_null());
+        assert_eq!(empty["gpus"].as_array().unwrap().len(), 0);
+        let mut hw = crate::hardware::traits::HardwareSnapshot {
+            cpu_temperature_c: Some(45.75),
+            cpu_fan_rpm: None,
+            ..Default::default()
+        };
+        hw.gpus.push(crate::hardware::traits::GpuInfo {
+            index: 1,
+            temperature_c: Some(28.0),
+            fan_speed_percent: Some(30.0),
+            ..Default::default()
+        });
+        let body = thermal_body(Some(&hw));
+        assert_eq!(body["cpu_temperature_c"], 45.75);
+        assert!(body["cpu_fan_rpm"].is_null());
+        assert_eq!(body["gpus"][0]["index"], 1);
+        assert_eq!(body["gpus"][0]["temperature_c"], 28.0);
+        assert_eq!(body["gpus"][0]["fan_speed_percent"], 30.0);
     }
 
     #[test]

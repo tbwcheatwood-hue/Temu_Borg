@@ -330,7 +330,6 @@ mod tests {
             .unwrap();
         store.set_node_trust(&id, TrustState::Trusted).unwrap();
         store.touch_node(&id).unwrap();
-        assert!(true);
     }
 
     #[test]
