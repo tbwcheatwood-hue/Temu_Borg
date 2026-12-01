@@ -6,6 +6,7 @@
 
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) ?? "";
 const KEY_STORAGE = "lm-swarm.api-key";
+const ADMIN_STORAGE = "lm-swarm.admin-key";
 
 export function getApiKey(): string {
   return localStorage.getItem(KEY_STORAGE) ?? "";
@@ -14,6 +15,15 @@ export function getApiKey(): string {
 export function setApiKey(key: string) {
   if (key) localStorage.setItem(KEY_STORAGE, key);
   else localStorage.removeItem(KEY_STORAGE);
+}
+
+export function getAdminKey(): string {
+  return localStorage.getItem(ADMIN_STORAGE) ?? "";
+}
+
+export function setAdminKey(key: string) {
+  if (key) localStorage.setItem(ADMIN_STORAGE, key);
+  else localStorage.removeItem(ADMIN_STORAGE);
 }
 
 /** URL clients should use as their OpenAI `base_url`. */
@@ -29,15 +39,17 @@ export class ApiError extends Error {
   }
 }
 
-function withAuth(headers: Record<string, string>): Record<string, string> {
-  const key = getApiKey();
+type AuthKind = "gateway" | "admin" | "none";
+
+function withAuth(kind: AuthKind, headers: Record<string, string>): Record<string, string> {
+  const key = kind === "admin" ? getAdminKey() : kind === "gateway" ? getApiKey() : "";
   return key ? { ...headers, Authorization: `Bearer ${key}` } : headers;
 }
 
-async function request(path: string, init: RequestInit = {}): Promise<Response> {
+async function request(path: string, init: RequestInit = {}, auth: AuthKind = "gateway"): Promise<Response> {
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
-    headers: withAuth({ ...(init.headers as Record<string, string> | undefined) }),
+    headers: withAuth(auth, { ...(init.headers as Record<string, string> | undefined) }),
   });
   if (!res.ok) {
     const text = await res.text().catch(() => "");
@@ -59,7 +71,7 @@ export interface Health {
 }
 
 export async function health(): Promise<Health> {
-  return (await request("/health")).json();
+  return (await request("/health", {}, "none")).json();
 }
 
 export interface ModelInfo {
@@ -77,24 +89,60 @@ export async function listModels(): Promise<ModelInfo[]> {
 export interface NodeInfo {
   node_id: string;
   name: string;
-  listen_addr: string;
+  address: string;
+  api_port: number;
   trust: string;
   online: boolean;
   healthy: boolean;
+  vram_total_bytes: number | null;
+  vram_used_bytes: number | null;
+  link_class: string | null;
+  pending_address: string | null;
+  pending_api_port: number | null;
 }
 
 /** Needs the admin API key; fails with 401 otherwise. */
 export async function listNodes(): Promise<NodeInfo[]> {
-  const body = await (await request("/api/nodes")).json();
+  const body = await (await request("/api/nodes", {}, "admin")).json();
   return (body.nodes ?? []) as NodeInfo[];
 }
 
-export async function setTrust(nodeId: string, trust: "trusted" | "revoked"): Promise<void> {
-  await request(`/api/nodes/${nodeId}/trust`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ trust }),
-  });
+export async function setTrust(
+  nodeId: string,
+  trust: "trusted" | "revoked",
+  acceptMove = false,
+): Promise<void> {
+  await request(
+    `/api/nodes/${nodeId}/trust`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ trust, accept_move: acceptMove }),
+    },
+    "admin",
+  );
+}
+
+export async function assignRole(role: string, model: string): Promise<void> {
+  await request(
+    "/api/roles",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ role, model }),
+    },
+    "admin",
+  );
+}
+
+export async function clearRole(role: string): Promise<void> {
+  await request(`/api/roles/${encodeURIComponent(role)}`, { method: "DELETE" }, "admin");
+}
+
+export function telemetryUrl(): string {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const host = API_BASE ? new URL(API_BASE, location.origin).host : location.host;
+  return `${proto}//${host}/telemetry`;
 }
 
 export interface ChatMessage {

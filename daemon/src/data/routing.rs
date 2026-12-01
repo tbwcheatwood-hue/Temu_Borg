@@ -66,7 +66,9 @@ impl Router {
     /// operator trusts has the model.
     pub async fn route(&self, model: &str) -> Result<Option<RouteTarget>> {
         let mode = *self.mode.read().unwrap();
-        let candidates = self.candidate_nodes(model).await?;
+        let limit = self.scheduling.concurrency_limit();
+        let mut candidates = self.candidate_nodes(model).await?;
+        candidates.retain(|cand| limit == 0 || (cand.queue_depth as usize) < limit);
         if candidates.is_empty() {
             return Ok(None);
         }
@@ -96,8 +98,16 @@ impl Router {
             return Ok(None);
         };
         let is_local = cand.node_id == self.swarm.identity();
-        // Local inference always goes over loopback. Peers expose LM Studio on
-        // port 1234 at the address their beacons arrived from.
+        // Local inference uses this node's configured LM Studio port. A peer
+        // uses the port from its signed beacon, or 1234 when that field is 0.
+        let inference_port = if is_local {
+            let port = self.swarm.config().node.inference_port;
+            if port == 0 { LMS_PORT } else { port }
+        } else if info.inference_port == 0 {
+            LMS_PORT
+        } else {
+            info.inference_port
+        };
         let (lms_ip, api_addr) = if is_local {
             (
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -115,7 +125,7 @@ impl Router {
         }
         Ok(Some(RouteTarget {
             node_id: cand.node_id,
-            inference_addr: format!("http://{lms_ip}:{LMS_PORT}"),
+            inference_addr: format!("http://{lms_ip}:{inference_port}"),
             api_addr,
             model: model.to_string(),
             mode,
@@ -152,6 +162,15 @@ impl Router {
         Ok(out)
     }
 
+    fn queue_depth(&self, node_id: NodeId) -> u32 {
+        self.swarm
+            .vram_broker()
+            .active_requests_on(node_id)
+            .into_iter()
+            .map(|(_, count)| count)
+            .sum()
+    }
+
     async fn build_local_candidate(&self, model: &str, node_id: NodeId) -> NodeCandidate {
         // Real telemetry, as refreshed by the hardware loop. Empty until the
         // first sample arrives.
@@ -178,12 +197,12 @@ impl Router {
             vram_available_bytes: available,
             vram_total_bytes: vram_total,
             model_memory_bytes: model_mem,
-            queue_depth: 0, // per-node queue depth is not reported yet
+            queue_depth: self.queue_depth(node_id),
             gpu_utilization: hw.gpus.first().and_then(|g| g.utilization_percent),
             cpu_utilization: hw.cpu_utilization_percent,
             gpu_temperature: hw.gpus.first().and_then(|g| g.temperature_c),
             historical_tokens_per_sec: model_entry.as_ref().and_then(|m| m.historical_tokens_per_sec),
-            latency_ms: Some(0.0),
+            latency_ms: None,
             bandwidth_mbps: None,
             health_score: 1.0,
             manual_priority: self.scheduling.manual_priority(&node_id),
@@ -209,7 +228,7 @@ impl Router {
             vram_available_bytes: available,
             vram_total_bytes: vram_total,
             model_memory_bytes: model_mem,
-            queue_depth: 0, // peer queue depth is not reported yet
+            queue_depth: self.queue_depth(peer.node_id),
             gpu_utilization: hw.gpus.first().and_then(|g| g.utilization_percent),
             cpu_utilization: hw.cpu_utilization_percent,
             gpu_temperature: hw.gpus.first().and_then(|g| g.temperature_c),
@@ -246,5 +265,73 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(largest_gpu(&hw), (8, 3));
+    }
+
+    fn swarm_with(inference_port: u16) -> (Arc<crate::control::SwarmControl>, Arc<crate::control::scheduler::SchedulingEngine>) {
+        use crate::control::scheduler::SchedulingEngine;
+        use crate::control::vram_broker::VramBroker;
+        use crate::control::SwarmControl;
+        use crate::registry::ModelRegistry;
+        use crate::store::Store;
+        let mut config = crate::config::Config::default();
+        config.node.inference_port = inference_port;
+        let scheduler = Arc::new(SchedulingEngine::new());
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("t.db")).unwrap());
+        std::mem::forget(dir);
+        let swarm = Arc::new(SwarmControl::new(
+            config,
+            NodeId::from_bytes([7u8; 32]),
+            Arc::clone(&scheduler),
+            Arc::new(VramBroker::new(Default::default())),
+            store,
+            Arc::new(std::sync::RwLock::new(ModelRegistry::new())),
+        ));
+        swarm.register_self("self".into(), "linux".into(), "x86_64".into(), 8080);
+        (swarm, scheduler)
+    }
+
+    #[tokio::test]
+    async fn local_queue_depth_and_inference_port_come_from_the_node() {
+        let (swarm, scheduler) = swarm_with(2234);
+        scheduler.set_concurrency_limit(1);
+        let id = swarm.identity();
+        let mut entry = crate::registry::ModelEntry::new("m".into(), "m".into());
+        entry.host_node = Some(id);
+        swarm.registry().write().unwrap().upsert(entry);
+        let router = Router::new(Arc::clone(&swarm), Arc::clone(&scheduler));
+        let open = router.build_local_candidate("m", id).await;
+        assert_eq!(open.queue_depth, 0);
+        assert!(open.latency_ms.is_none());
+        let target = router.route("m").await.unwrap().unwrap();
+        assert!(target.inference_addr.ends_with(":2234"), "{}", target.inference_addr);
+        swarm.vram_broker().record_active_request(id, "m".into());
+        assert_eq!(router.build_local_candidate("m", id).await.queue_depth, 1);
+        assert!(router.route("m").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_peer_is_called_on_its_advertised_inference_port() {
+        use crate::discovery::{DiscoveryEvent, PeerInfo};
+        let (swarm, scheduler) = swarm_with(1234);
+        let peer_id = NodeId::from_bytes([8u8; 32]);
+        swarm.handle_discovery_event(DiscoveryEvent::PeerDiscovered(PeerInfo {
+            node_id: peer_id,
+            name: "peer".into(),
+            address: "10.0.0.8".parse().unwrap(),
+            api_port: 8080,
+            models: vec!["remote".into()],
+            gpu_vendor: None,
+            vram_total_bytes: None,
+            vram_used_bytes: None,
+            rpc_port: 0,
+            inference_port: 2234,
+            sig: "remote-beacon".into(),
+            last_seen: std::time::Instant::now(),
+        }));
+        swarm.set_trust(peer_id, crate::identity::TrustState::Trusted);
+        let router = Router::new(swarm, scheduler);
+        let target = router.route("remote").await.unwrap().expect("peer is under the limit");
+        assert_eq!(target.inference_addr, "http://10.0.0.8:2234");
     }
 }

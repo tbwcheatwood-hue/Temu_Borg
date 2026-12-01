@@ -1,4 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Install path: copy the release binary to /opt/lm-swarm/lm-swarm and the
+  config to /etc/lm-swarm/lm-swarm.toml before loading this plist.
+  Both files must already exist. services/install.sh does that on macOS.
+  Load: sudo launchctl load /Library/LaunchDaemons/io.lmswarm.node.plist
+-->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>

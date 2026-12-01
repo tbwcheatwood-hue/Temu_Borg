@@ -13,21 +13,29 @@ use crate::auth::{NodeRequestAuth, NonceCache};
 use crate::control::swarm_broker::{node_status, BrokerError, LoadedModel, NodeClient, NodeStatus};
 use crate::control::vram_broker::{EnsureError, EnsureOutcome};
 use crate::control::SwarmControl;
+use crate::data::limit::RateLimiter;
 use crate::data::routing::RouteTarget;
 use crate::data::streaming::ProxyClient;
-use crate::hardware::traits::HardwareAdapter;
+use crate::discovery::Beacon;
+use crate::hardware::traits::{HardwareAdapter, LinkClass};
 use crate::identity::{GatewayAuth, NodeId, TrustState};
+use crate::llama::{child_reusable, model_path_allowed, plan, LlamaBins, LlamaPlan, RpcPeer};
 use crate::lms::{LmsAdapter, LmsError, LmsModel};
 use crate::registry::LoadState;
+use crate::telemetry::TelemetryHub;
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router as AxumRouter;
 use futures_util::StreamExt;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tower_http::trace::TraceLayer;
 
@@ -65,6 +73,107 @@ pub struct GatewayState {
     pub max_body_bytes: usize,
     pub request_timeout: Duration,
     pub nonces: Arc<NonceCache>,
+    pub telemetry: Arc<TelemetryHub>,
+    pub limiter: Arc<RateLimiter>,
+    pub probe_limiter: Arc<RateLimiter>,
+    pub beacon: Arc<dyn Fn() -> Option<Beacon> + Send + Sync>,
+    pub llama: Arc<LlamaRuntime>,
+}
+
+/// Optional llama.cpp process. Absent binaries leave this idle.
+pub struct LlamaRuntime {
+    pub enabled: bool,
+    pub bins: LlamaBins,
+    pub listen_port: u16,
+    pub draft: Option<PathBuf>,
+    pub model_dir: Option<PathBuf>,
+    pub benefit_tps: Mutex<Option<f64>>,
+    child: Mutex<Option<std::process::Child>>,
+    started_argv: Mutex<Option<Vec<String>>>,
+}
+
+impl LlamaRuntime {
+    pub fn new(
+        enabled: bool,
+        bins: LlamaBins,
+        listen_port: u16,
+        draft: Option<PathBuf>,
+        model_dir: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            enabled,
+            bins,
+            listen_port,
+            draft,
+            model_dir,
+            benefit_tps: Mutex::new(None),
+            child: Mutex::new(None),
+            started_argv: Mutex::new(None),
+        }
+    }
+
+    /// `None` when this request should stay on LM Studio.
+    ///
+    /// A missing binary, a missing file, or a path outside `model_dir` does not
+    /// take over the request. The caller keeps the LM Studio route.
+    pub fn plan_for(&self, model: &str, swarm: &SwarmControl) -> Option<LlamaPlan> {
+        if !self.enabled || !model.ends_with(".gguf") {
+            return None;
+        }
+        if !model_path_allowed(self.model_dir.as_deref(), std::path::Path::new(model)) {
+            return None;
+        }
+        let peers: Vec<RpcPeer> = swarm
+            .all_nodes()
+            .into_iter()
+            .filter(|n| n.rpc_port != 0 && n.node_id != swarm.identity())
+            .map(|n| RpcPeer {
+                addr: SocketAddr::new(n.address, n.rpc_port),
+                trust: n.trust,
+            })
+            .collect();
+        let benefit = *self.benefit_tps.lock().unwrap();
+        let planned = plan(
+            &self.bins,
+            std::path::Path::new(model),
+            self.draft.as_deref(),
+            benefit,
+            self.listen_port,
+            &peers,
+        );
+        planned.argv.is_some().then_some(planned)
+    }
+
+    pub fn ensure_started(&self, argv: &[String]) -> Result<(), String> {
+        let mut child = self.child.lock().unwrap();
+        let mut started = self.started_argv.lock().unwrap();
+        if let Some(existing) = child.as_mut() {
+            let alive = existing.try_wait().ok().flatten().is_none();
+            if alive && child_reusable(started.as_deref(), argv) {
+                return Ok(());
+            }
+            if alive {
+                let _ = existing.kill();
+                let _ = existing.wait();
+            }
+        }
+        let mut cmd = crate::llama::command(argv).ok_or_else(|| "empty llama-server command".to_string())?;
+        let spawned = cmd
+            .spawn()
+            .map_err(|e| format!("failed to start llama-server: {e}"))?;
+        *child = Some(spawned);
+        *started = Some(argv.to_vec());
+        Ok(())
+    }
+}
+
+impl Drop for LlamaRuntime {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.lock().unwrap().as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 /// Build the Axum router for the OpenAI-compatible gateway.
@@ -72,25 +181,42 @@ pub fn app(state: GatewayState) -> AxumRouter {
     let v1: AxumRouter<GatewayState> = AxumRouter::new()
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/embeddings", post(embeddings))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), rate_limit))
         .layer(axum::middleware::from_fn_with_state(state.clone(), require_api_key));
     let admin: AxumRouter<GatewayState> = AxumRouter::new()
         .route("/api/nodes", get(list_nodes))
         .route("/api/nodes/{node_id}/trust", post(set_node_trust))
+        .route("/api/roles", post(set_role))
+        .route("/api/roles/{role}", axum::routing::delete(delete_role))
         .layer(axum::middleware::from_fn_with_state(state.clone(), require_admin_key));
-    // `/api/node/*` authenticates by signature inside each handler.
+    // `/api/node/identity` and `/api/node/probe` are unauthenticated, like a beacon.
+    // The other `/api/node/*` routes authenticate by signature inside each handler.
     let node_api: AxumRouter<GatewayState> = AxumRouter::new()
+        .route("/api/node/identity", get(node_identity))
+        .route("/api/node/probe", post(probe_sink))
         .route("/api/node/status", get(node_status_handler))
+        .route("/api/node/trust", get(node_trust_handler))
         .route("/api/node/models", get(node_models_handler))
         .route("/api/node/models/load", post(node_load_handler))
         .route("/api/node/models/unload", post(node_unload_handler));
     AxumRouter::new()
         .route("/", get(root_redirect))
         .route("/health", get(health))
+        .route("/telemetry", get(telemetry_ws))
         .merge(v1)
         .merge(admin)
         .merge(node_api)
         .layer(DefaultBodyLimit::max(state.max_body_bytes))
-        .layer(TraceLayer::new_for_http())
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|request: &axum::http::Request<_>| {
+                tracing::info_span!(
+                    "request",
+                    method = %request.method(),
+                    path = %request.uri().path(),
+                )
+            }),
+        )
         .with_state(state)
 }
 
@@ -120,6 +246,150 @@ async fn require_admin_key(State(state): State<GatewayState>, req: Request, next
         return next.run(req).await;
     }
     api_error(StatusCode::UNAUTHORIZED, "invalid or missing admin API key")
+}
+
+/// `/v1` limiter. Off when `rate_limit_rps` is 0. Runs before the upstream call.
+async fn rate_limit(State(state): State<GatewayState>, req: Request, next: Next) -> Response {
+    if state.limiter.rps() == 0 {
+        return next.run(req).await;
+    }
+    let ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip());
+    match ip {
+        Some(ip) if state.limiter.allow(ip) => next.run(req).await,
+        _ => openai_error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded").into_response(),
+    }
+}
+
+async fn telemetry_ws(
+    ws: WebSocketUpgrade,
+    State(state): State<GatewayState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    // The key is not accepted in the URL. A query string is written into access logs.
+    if q.contains_key("api_key") {
+        return openai_error(
+            StatusCode::UNAUTHORIZED,
+            "send the API key as the first websocket message",
+        )
+        .into_response();
+    }
+    let auth = Arc::clone(&state.auth);
+    ws.on_upgrade(move |socket| telemetry_socket(socket, state.telemetry.clone(), state.swarm.clone(), auth))
+}
+
+/// First text frame when auth is on: `{"api_key":"..."}`. Anything else is refused.
+pub fn parse_telemetry_auth(text: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let key = value.get("api_key")?.as_str()?.trim();
+    (!key.is_empty()).then(|| key.to_string())
+}
+
+async fn telemetry_socket(
+    mut socket: WebSocket,
+    hub: Arc<TelemetryHub>,
+    swarm: Arc<SwarmControl>,
+    auth: Arc<GatewayAuth>,
+) {
+    if auth.enabled {
+        let key = match tokio::time::timeout(Duration::from_secs(5), socket.recv()).await {
+            Ok(Some(Ok(Message::Text(text)))) => parse_telemetry_auth(&text),
+            _ => None,
+        };
+        if !auth.check_api_key(key.as_deref()) {
+            let _ = socket.send(Message::Close(None)).await;
+            return;
+        }
+    }
+    if let Some(sample) = hub.latest().or_else(|| {
+        swarm.node_info(&swarm.identity()).and_then(|n| n.hardware).map(|hw| {
+            crate::telemetry::hardware_sample(swarm.identity(), hw, None)
+        })
+    }) {
+        let text = serde_json::to_string(&sample).unwrap_or_default();
+        if socket.send(Message::Text(text.into())).await.is_err() {
+            return;
+        }
+    }
+    let mut rx = hub.subscribe();
+    loop {
+        let sample = match rx.recv().await {
+            Ok(sample) => sample,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        };
+        let text = match serde_json::to_string(&sample) {
+            Ok(text) => text,
+            Err(_) => continue,
+        };
+        if socket.send(Message::Text(text.into())).await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn node_identity(State(state): State<GatewayState>) -> Response {
+    match (state.beacon)() {
+        Some(beacon) => axum::Json(beacon).into_response(),
+        None => api_error(StatusCode::SERVICE_UNAVAILABLE, "node identity is not available"),
+    }
+}
+
+/// The link probe is unauthenticated, so it is smaller and slower than `/v1`.
+pub const PROBE_MAX_BYTES: usize = 1024 * 1024;
+pub const PROBE_RPS: u32 = 2;
+
+/// Count a body without keeping it. `Err` when it grows past `max`.
+pub async fn count_discarded(body: Body, max: usize) -> Result<usize, ()> {
+    let mut stream = body.into_data_stream();
+    let mut count = 0usize;
+    while let Some(frame) = stream.next().await {
+        let frame = frame.map_err(|_| ())?;
+        count = count.saturating_add(frame.len());
+        if count > max {
+            return Err(());
+        }
+    }
+    Ok(count)
+}
+
+/// Byte sink for the link probe. The body is counted and discarded, never echoed.
+async fn probe_sink(
+    State(state): State<GatewayState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    body: Body,
+) -> Response {
+    if !state.probe_limiter.allow(peer.ip()) {
+        return api_error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+    }
+    match count_discarded(body, PROBE_MAX_BYTES).await {
+        Ok(bytes) => axum::Json(serde_json::json!({ "bytes": bytes })).into_response(),
+        Err(()) => api_error(StatusCode::PAYLOAD_TOO_LARGE, "probe body exceeds 1 MiB"),
+    }
+}
+
+async fn set_role(
+    State(state): State<GatewayState>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> Response {
+    let role = body.get("role").and_then(|r| r.as_str()).map(str::trim).unwrap_or("");
+    let model = body.get("model").and_then(|m| m.as_str()).map(str::trim).unwrap_or("");
+    if role.is_empty() || role.contains('/') || model.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "body must be {\"role\":\"coder\",\"model\":\"<model id>\"}");
+    }
+    let registry = state.swarm.registry();
+    let mut reg = registry.write().unwrap();
+    match reg.assign_role(role, model) {
+        Ok(()) => axum::Json(serde_json::json!({ "role": role, "model": model })).into_response(),
+        Err(message) => api_error(StatusCode::NOT_FOUND, message),
+    }
+}
+
+async fn delete_role(State(state): State<GatewayState>, Path(role): Path<String>) -> Response {
+    state.swarm.registry().write().unwrap().clear_role(&role);
+    axum::Json(serde_json::json!({ "cleared": role })).into_response()
 }
 
 async fn root_redirect() -> axum::response::Redirect {
@@ -171,7 +441,25 @@ fn node_json(n: &crate::control::NodeInfo) -> serde_json::Value {
         "trust": format!("{:?}", n.trust).to_lowercase(),
         "online": n.online,
         "healthy": n.is_healthy(),
+        "vram_total_bytes": n.hardware.as_ref().and_then(|hw| hw.gpus.iter().filter_map(|g| g.vram_total_bytes).max()),
+        "vram_used_bytes": n.hardware.as_ref().and_then(|hw| {
+            hw.gpus.iter().max_by_key(|g| g.vram_total_bytes.unwrap_or(0)).and_then(|g| g.vram_used_bytes)
+        }),
+        "link_class": n.link.as_ref().filter(|l| l.error.is_none()).map(|l| link_class_name(l.class)),
+        "rpc_port": n.rpc_port,
+        "pending_address": n.pending_address.map(|(addr, _, _)| addr.to_string()),
+        "pending_api_port": n.pending_address.map(|(_, port, _)| port),
     })
+}
+
+fn link_class_name(class: LinkClass) -> &'static str {
+    match class {
+        LinkClass::TenGbE => "10GbE",
+        LinkClass::G2_5 => "2.5GbE",
+        LinkClass::GigE => "1GbE",
+        LinkClass::Wifi => "Wi-Fi",
+        LinkClass::Other => "other",
+    }
 }
 
 /// Approve (`trusted`) or revoke (`revoked`) a peer. Persisted; a revoked
@@ -192,6 +480,11 @@ async fn set_node_trust(
             StatusCode::NOT_FOUND,
             format!("unknown peer {id}; it has not been discovered yet"),
         );
+    }
+    if body.get("accept_move").and_then(|v| v.as_bool()).unwrap_or(false)
+        && !state.swarm.accept_pending_address(id)
+    {
+        return api_error(StatusCode::CONFLICT, "no address change is waiting for this peer");
     }
     let trust = match body.get("trust").and_then(|t| t.as_str()) {
         Some("trusted") => TrustState::Trusted,
@@ -280,6 +573,10 @@ async fn chat_completions_inner(
     let is_stream = req.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
     req["model"] = serde_json::json!(model);
 
+    if let Some(plan) = state.llama.plan_for(&model, &state.swarm) {
+        return llama_chat(state, &plan, req, is_stream).await;
+    }
+
     let target = state
         .router
         .route(&model)
@@ -353,6 +650,97 @@ fn gateway_error(e: LmsError) -> Response {
     };
     tracing::warn!(error = %e, "inference proxy failed");
     openai_error(status, "upstream LM Studio request failed").into_response()
+}
+
+async fn llama_chat(
+    state: &GatewayState,
+    plan: &LlamaPlan,
+    req: &serde_json::Value,
+    is_stream: bool,
+) -> Result<Response, Response> {
+    let argv = plan.argv.as_ref().ok_or_else(|| {
+        openai_error(StatusCode::SERVICE_UNAVAILABLE, plan.reason.clone()).into_response()
+    })?;
+    state.llama.ensure_started(argv).map_err(|e| {
+        openai_error(StatusCode::SERVICE_UNAVAILABLE, e).into_response()
+    })?;
+    let target = RouteTarget {
+        node_id: state.swarm.identity(),
+        inference_addr: format!("http://127.0.0.1:{}", state.llama.listen_port),
+        api_addr: SocketAddr::from(([127, 0, 0, 1], state.llama.listen_port)),
+        model: req.get("model").and_then(|m| m.as_str()).unwrap_or("").to_string(),
+        mode: crate::data::routing::RoutingMode::ModelAffinity,
+        score: 1.0,
+        reason: plan.reason.clone(),
+    };
+    if is_stream {
+        let body = state.proxy.stream_chat_completion(&target, req).await.map_err(gateway_error)?;
+        Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .header(header::CACHE_CONTROL, "no-cache")
+            .body(body)
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
+    } else {
+        let value = state.proxy.chat_completion(&target, req).await.map_err(gateway_error)?;
+        Ok(axum::Json(value).into_response())
+    }
+}
+
+async fn embeddings(
+    State(state): State<GatewayState>,
+    axum::extract::Json(mut req): axum::extract::Json<serde_json::Value>,
+) -> Response {
+    let requested = match req.get("model").and_then(|m| m.as_str()).filter(|m| !m.is_empty()) {
+        Some(model) => model.to_string(),
+        None => return openai_error(StatusCode::BAD_REQUEST, "missing field `model`").into_response(),
+    };
+    let model = match requested.strip_prefix("swarm/") {
+        Some(role) => match state.swarm.registry().read().unwrap().candidates_for_role(role).first().map(|m| m.id.clone()) {
+            Some(id) => id,
+            None => {
+                return openai_error(StatusCode::NOT_FOUND, format!("no model assigned to role {requested}")).into_response()
+            }
+        },
+        None => requested,
+    };
+    req["model"] = serde_json::json!(model);
+    if let Some(plan) = state.llama.plan_for(&model, &state.swarm) {
+        let argv = match plan.argv.as_ref() {
+            Some(argv) => argv.clone(),
+            None => return openai_error(StatusCode::SERVICE_UNAVAILABLE, plan.reason).into_response(),
+        };
+        if let Err(e) = state.llama.ensure_started(&argv) {
+            return openai_error(StatusCode::SERVICE_UNAVAILABLE, e).into_response();
+        }
+        let target = RouteTarget {
+            node_id: state.swarm.identity(),
+            inference_addr: format!("http://127.0.0.1:{}", state.llama.listen_port),
+            api_addr: SocketAddr::from(([127, 0, 0, 1], state.llama.listen_port)),
+            model: model.clone(),
+            mode: crate::data::routing::RoutingMode::ModelAffinity,
+            score: 1.0,
+            reason: plan.reason,
+        };
+        return match state.proxy.embeddings(&target, &req).await {
+            Ok(value) => axum::Json(value).into_response(),
+            Err(e) => gateway_error(e),
+        };
+    }
+    let target = match state.router.route(&model).await {
+        Ok(Some(target)) => target,
+        Ok(None) => {
+            return openai_error(StatusCode::NOT_FOUND, format!("no trusted node has model '{model}'")).into_response()
+        }
+        Err(e) => return openai_error(StatusCode::INTERNAL_SERVER_ERROR, format!("routing error: {e}")).into_response(),
+    };
+    if let Err(response) = ensure_loaded(&state, &target, &model).await {
+        return response;
+    }
+    match state.proxy.embeddings(&target, &req).await {
+        Ok(value) => axum::Json(value).into_response(),
+        Err(e) => gateway_error(e),
+    }
 }
 
 /// Make sure `model` is loaded on `target`, asking the node's own broker to
@@ -451,6 +839,17 @@ fn ensure_error_response(e: EnsureError) -> Response {
     };
     tracing::warn!(error = %e, "refusing to load model");
     api_error(status, e.to_string())
+}
+
+async fn node_trust_handler(State(state): State<GatewayState>, req: Request) -> Response {
+    let (caller, _) = match authenticated_node_body(&state, req).await {
+        Ok(ok) => ok,
+        Err(response) => return response,
+    };
+    axum::Json(serde_json::json!({
+        "trusts_caller": state.swarm.is_trusted_node(&caller),
+    }))
+    .into_response()
 }
 
 async fn node_status_handler(State(state): State<GatewayState>, req: Request) -> Response {
@@ -623,5 +1022,21 @@ mod tests {
             header::HeaderValue::from_static("Bearer  abc  "),
         );
         assert_eq!(bearer(&req), Some("abc"));
+    }
+
+    #[test]
+    fn telemetry_auth_is_a_json_message_not_a_query_string() {
+        assert_eq!(parse_telemetry_auth(r#"{"api_key":"secret"}"#).as_deref(), Some("secret"));
+        assert!(parse_telemetry_auth("api_key=secret").is_none());
+        assert!(parse_telemetry_auth(r#"{"api_key":""}"#).is_none());
+        assert!(parse_telemetry_auth("{}").is_none());
+    }
+
+    #[tokio::test]
+    async fn probe_count_stops_without_keeping_the_body() {
+        let body = Body::from(vec![1u8, 2, 3, 4]);
+        assert_eq!(super::count_discarded(body, 4).await.unwrap(), 4);
+        let body = Body::from(vec![1u8, 2, 3, 4, 5]);
+        assert!(super::count_discarded(body, 4).await.is_err());
     }
 }

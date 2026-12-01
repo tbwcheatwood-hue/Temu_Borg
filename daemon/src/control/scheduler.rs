@@ -192,6 +192,10 @@ impl SchedulingEngine {
         *self.concurrency_limit_per_node.write().unwrap() = limit;
     }
 
+    pub fn concurrency_limit(&self) -> usize {
+        *self.concurrency_limit_per_node.read().unwrap()
+    }
+
     pub fn set_excluded(&self, nodes: Vec<NodeId>) {
         *self.excluded_nodes.write().unwrap() = nodes.into_iter().collect();
     }
@@ -270,9 +274,12 @@ impl SchedulingEngine {
         // Node health.
         add(&w, &mut weighted_sum, &mut total_weight, cand.health_score as f64, w.node_health, "node_health", &mut reasons);
 
-        // Network latency (lower better; reference 50ms).
-        let lat_score = cand.latency_ms.map_or(0.5, |l| (1.0 - (l as f64 / 50.0)).clamp(0.0, 1.0));
-        add(&w, &mut weighted_sum, &mut total_weight, lat_score, w.network_latency, "network_latency", &mut reasons);
+        // Network latency is omitted until a probe measured it. A placeholder
+        // would make an unmeasured node look like a fixed 25 ms link.
+        if let Some(latency) = cand.latency_ms {
+            let lat_score = (1.0 - (latency as f64 / 50.0)).clamp(0.0, 1.0);
+            add(&w, &mut weighted_sum, &mut total_weight, lat_score, w.network_latency, "network_latency", &mut reasons);
+        }
 
         // Network throughput (normalize against 1000 Mbps).
         let bw_score = cand.bandwidth_mbps.map_or(0.5, |b| (b as f64 / 1000.0).clamp(0.0, 1.0));
@@ -372,5 +379,20 @@ mod tests {
         eng.set_profile(SchedulingProfile::ModelAffinity);
         assert!(matches!(eng.profile(), SchedulingProfile::ModelAffinity));
         eng.set_concurrency_limit(8);
+    }
+
+    #[test]
+    fn missing_latency_is_left_out_of_the_score() {
+        let eng = SchedulingEngine::new();
+        let mut unmeasured = candidate(1, true, true, 4_000_000_000, 8_000_000_000);
+        unmeasured.latency_ms = None;
+        let mut slow = unmeasured.clone();
+        slow.node_id = NodeId::from_bytes([2u8; 32]);
+        slow.latency_ms = Some(50.0);
+        let open = eng.score(&unmeasured);
+        let closed = eng.score(&slow);
+        assert!(open.reasons.iter().all(|r| !r.starts_with("network_latency=")));
+        assert!(closed.reasons.iter().any(|r| r.starts_with("network_latency=")));
+        assert!(open.score > closed.score);
     }
 }

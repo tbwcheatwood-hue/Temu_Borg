@@ -46,16 +46,23 @@ impl TcpLinkProber {
 #[async_trait::async_trait]
 impl LinkProbe for TcpLinkProber {
     async fn probe(&self, peer: NodeId, addr: SocketAddr) -> LinkProbeResult {
-        let _started = Instant::now();
-        // Latency: several small round-trips.
+        self.probe_blocking(peer, addr)
+    }
+}
+
+impl TcpLinkProber {
+    /// Measure the gateway at `addr`. Latency is the TCP handshake time.
+    /// Bandwidth is the upload rate of `POST /api/node/probe`. A failure is
+    /// reported in `error` and is not a speed.
+    pub fn probe_blocking(&self, peer: NodeId, addr: SocketAddr) -> LinkProbeResult {
         let mut rtts: Vec<f64> = Vec::with_capacity(PING_COUNT);
         for _ in 0..PING_COUNT {
-            match self.ping_once(addr) {
+            match self.connect_rtt(addr) {
                 Ok(ms) => rtts.push(ms),
                 Err(e) => {
                     return LinkProbeResult {
                         peer_node_id: peer,
-                        latency_ms: f32::NAN,
+                        latency_ms: 0.0,
                         bandwidth_mbps: 0.0,
                         class: LinkClass::Other,
                         error: Some(format!("latency probe failed: {e}")),
@@ -67,8 +74,7 @@ impl LinkProbe for TcpLinkProber {
         rtts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let median_rtt = rtts[rtts.len() / 2];
 
-        // Bandwidth: send a fixed payload and time the echo/ack round-trip.
-        let bandwidth_mbps = match self.bulk_probe(addr) {
+        let bandwidth_mbps = match self.upload_probe(addr) {
             Ok(bps) => bps,
             Err(e) => {
                 return LinkProbeResult {
@@ -91,45 +97,41 @@ impl LinkProbe for TcpLinkProber {
             measured_at: chrono::Utc::now().timestamp(),
         }
     }
-}
 
-impl TcpLinkProber {
-    fn ping_once(&self, addr: SocketAddr) -> Result<f64> {
+    fn connect_rtt(&self, addr: SocketAddr) -> Result<f64> {
         let start = Instant::now();
-        let mut stream = TcpStream::connect_timeout(&addr, self.timeout)
-            .with_context(|| format!("connecting to {addr} for ping"))?;
-        stream.set_read_timeout(Some(self.timeout))?;
-        stream.set_write_timeout(Some(self.timeout))?;
-        // Send a single byte; peer echo server replies with the same byte.
-        stream.write_all(&[0x00])?;
-        let mut buf = [0u8; 1];
-        stream.read_exact(&mut buf)?;
+        let stream = TcpStream::connect_timeout(&addr, self.timeout)
+            .with_context(|| format!("connecting to {addr}"))?;
+        drop(stream);
         Ok(start.elapsed().as_secs_f64() * 1000.0)
     }
 
-    fn bulk_probe(&self, addr: SocketAddr) -> Result<f32> {
+    /// Time an HTTP upload. The body is not echoed; throughput is bytes sent
+    /// divided by time until the peer answers.
+    fn upload_probe(&self, addr: SocketAddr) -> Result<f32> {
         let mut stream = TcpStream::connect_timeout(&addr, self.timeout)
             .with_context(|| format!("connecting to {addr} for bandwidth probe"))?;
         stream.set_read_timeout(Some(self.timeout))?;
         stream.set_write_timeout(Some(self.timeout))?;
         let payload = vec![0u8; PROBE_PAYLOAD_BYTES];
+        let header = format!(
+            "POST /api/node/probe HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
         let start = Instant::now();
+        stream.write_all(header.as_bytes())?;
         stream.write_all(&payload)?;
-        let mut buf = [0u8; 8192];
-        let mut received = 0usize;
-        while received < PROBE_PAYLOAD_BYTES {
-            let n = stream.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            received += n;
+        let mut buf = [0u8; 1024];
+        let n = stream.read(&mut buf)?;
+        let elapsed = start.elapsed().as_secs_f64();
+        let response = String::from_utf8_lossy(&buf[..n]);
+        if !response.starts_with("HTTP/1.1 200") && !response.starts_with("HTTP/1.0 200") {
+            anyhow::bail!("probe endpoint refused the upload");
         }
-        let elapsed = start.elapsed();
-        if elapsed.as_secs_f64() == 0.0 {
+        if elapsed == 0.0 {
             return Ok(0.0);
         }
-        let bytes = received as f64;
-        let mbps = (bytes * 8.0) / (elapsed.as_secs_f64() * 1_000_000.0);
+        let mbps = (payload.len() as f64 * 8.0) / (elapsed * 1_000_000.0);
         Ok(mbps as f32)
     }
 }

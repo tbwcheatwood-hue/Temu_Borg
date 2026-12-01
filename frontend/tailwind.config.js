@@ -7,19 +7,20 @@ export default {
   theme: {
     extend: {
       colors: {
-        bg: "#0E0F12",
-        copper: "#D97736",
-        sage: "#6B8E6B",
-        lavender: "#A78BFA",
-        obsidian: "#0E0F12",
-        charcoal: "#16181a",
-        surface: "#1C1F23",
-        border: "#272A30",
-        muted: "#8A8F98",
+        bg: "var(--bg)",
+        surface: "var(--surface)",
+        charcoal: "var(--raised)",
+        foreground: "var(--foreground)",
+        muted: "var(--muted)",
+        border: "var(--border)",
+        accent: "var(--accent)",
       },
       fontFamily: {
         sans: ["Inter", "system-ui", "sans-serif"],
         mono: ["ui-monospace", "SFMono-Regular", "monospace"],
+      },
+      transitionTimingFunction: {
+        tactile: "cubic-bezier(0.16, 1, 0.3, 1)",
       },
     },
   },

@@ -28,9 +28,14 @@ reqwest = { version = "0.12", features = ["json", "stream"] }
 
 # HTTP server for OpenAI-compatible gateway
 axum = { version = "0.8", features = ["ws"] }
+axum-server = { version = "0.7", features = ["tls-rustls"] }
 
 # Tower HTTP (trace layer)
 tower-http = { version = "0.5", features = ["trace"] }
+
+# Optional mDNS discovery. UDP remains the default.
+mdns-sd = "0.13"
+base64 = "0.22"
 
 # SQLite persistence (bundled, no system dependency)
 rusqlite = { version = "0.33", features = ["bundled", "chrono"] }

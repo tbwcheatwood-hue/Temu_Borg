@@ -1,74 +1,28 @@
 # Architecture
 
-## Control plane / data plane separation
+The daemon splits control-plane work (discovery, trust, scheduling, VRAM decisions, SQLite) from the inference path. Telemetry is published on a broadcast channel. A slow WebSocket subscriber is skipped and does not block a chat completion.
 
-The daemon is split so control-plane operations (discovery, health, telemetry, scheduling) never block active inference requests (data plane).
+## Control plane
 
-### Control plane responsibilities
-- Node discovery (UDP broadcast beacon; mDNS stub planned)
-- Node registration + identity (Ed25519, SHA-256 of public key)
-- Hardware telemetry (1000ms WebSocket stream)
-- Model inventory + registry
-- Role management (`swarm/coder`, `swarm/architect`, …)
-- Health monitoring + heartbeat + quarantine + recovery
-- Resource scheduling (weighted scoring engine)
-- VRAM broker (safe load/unload/swap)
-- Persistent configuration (SQLite)
+- UDP beacons on `discovery.broadcast_port` (default 9101), each signed with the node Ed25519 key. The node id is SHA-256 of the public key. The packet source is the peer address.
+- Optional mDNS (`discovery.mdns`) and `discovery.manual_peers` for peers UDP cannot see. Both still require a verified beacon and do not grant trust.
+- Hardware samples on `hardware.telemetry_interval_ms`, pushed to WebSocket `/telemetry`.
+- Model inventory from `lms`, refreshed every 5 seconds.
+- Scheduler with six profiles. Peer latency and bandwidth come from a TCP probe of the peer's gateway, run when the peer is new or its address changes.
+- VRAM broker. Idle models may be unloaded. A model with in-flight requests is not unloaded, and the safety margin is enforced.
+- Optional llama.cpp process for `.gguf` paths. See `docs/LIMITATIONS.md`. It does not replace LM Studio routing.
 
-### Data plane responsibilities
-- OpenAI-compatible API (`:8080/v1`)
-- Inference routing (model-affinity, load-balanced, role aliases)
-- Streaming responses (SSE proxy to node LM Studio)
-- Model-affinity decisions + load balancing
-- Request tracking + performance monitoring
+## Data plane
 
-## Node agent
+- `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/embeddings` on `gateway.bind_addr` (default `:8080`).
+- Chat bodies are forwarded, including fields the gateway does not interpret.
+- Embeddings are proxied. Vectors are never synthesized.
+- Streaming is an SSE relay. A stream that has started is not retried.
 
-Every machine runs the `lm-swarm` daemon. It:
-1. Detects local LM Studio (`lms` on PATH + common install dirs).
-2. Talks to local `lms` CLI (lifecycle) and `http://127.0.0.1:1234/v1` (inference).
-3. Reports hardware + model inventory via telemetry.
-4. Broadcasts a UDP beacon every 5s (identity, models, VRAM, listen addr).
-5. Maintains a heartbeat with the swarm.
-6. Accepts authenticated lifecycle commands (load/unload/prewarm).
+## Trust
 
-The daemon runs without a browser, frontend, or terminal (see `services/`).
+Operator approval makes a peer `trusted`. A signed check of the peer's `/api/node/trust` promotes that to `paired` when the peer also trusts us, and drops `paired` when it does not. `revoked` stays revoked.
 
-## Discovery & link awareness
+## Frontend
 
-- UDP beacon on a dedicated port; automatic subnet discovery.
-- Optional manual peers (VLANs, Tailscale).
-- Duplicate-node detection by NodeId.
-- 2-second micro-ping/bandwidth probe at handshake classifies links: 10GbE / 2.5GbE / 1GbE / Wi-Fi / Other.
-- Slow links are reserved for standalone parallel requests, draft models, embeddings, lightweight agent workloads — never for tensor/layer splitting.
-
-## Scheduling
-
-Weighted scoring over: model loaded, available VRAM, model fit, queue depth, GPU util, tokens/sec, health, latency, throughput, CPU, temperature, manual priority. Six profiles: Performance First, Lowest Latency, Balanced, VRAM Conservation, Model Affinity, Manual. Decisions logged to SQLite `routing_log` for inspection.
-
-## VRAM broker
-
-Before routing Model B to a node holding Model A:
-1. Estimate Model B memory (weights + KV cache + context + overhead).
-2. Check safety margin.
-3. If Model A can be unloaded (no active requests), `lms unload` then `lms load <model> --gpu max`.
-4. Verify availability; resume routing.
-Never unloads a model actively serving requests without admin override.
-
-## Reliability
-
-- Heartbeat + configurable timeout; offline detection + auto-reconnection.
-- Circuit breaker: 3 consecutive failures quarantines a node for 60s.
-- Safe retry: never retry after streaming has begun.
-- Graceful shutdown: stop new requests, finish active, persist state, close WS cleanly.
-
-## Security
-
-- Optional gateway API key + admin key.
-- Pairing approval for new nodes; trusted-node lists; revocation.
-- Rate limiting + request size limits (configurable).
-- Optional TLS; no cloud telemetry.
-
-## Hardware
-
-Normalized schema for NVIDIA (nvidia-smi), AMD (rocm-smi), Intel, Apple Silicon (system_profiler). Discrete vs unified memory distinguished. Unavailable metrics are `None` — never fabricated.
+Vite + React on `:5173` in development. It shows health, models, a streaming chat box, node trust and revoke, VRAM and link class, and a role assignment control. It is not a patch-bay.

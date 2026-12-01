@@ -155,6 +155,18 @@ impl NodeClient {
         Ok((status, value))
     }
 
+    /// Whether `addr` trusts us. A 401 or 403 means it does not.
+    pub async fn trusts_us(&self, addr: SocketAddr) -> Result<bool, BrokerError> {
+        let (status, value) = self.call(addr, Method::GET, "/api/node/trust", None, false).await?;
+        if status == 200 {
+            return Ok(value.get("trusts_caller").and_then(|v| v.as_bool()).unwrap_or(false));
+        }
+        if status == 401 || status == 403 {
+            return Ok(false);
+        }
+        Err(self.error_from(status, &value))
+    }
+
     /// Fetch a node's lifecycle status.
     pub async fn status(&self, addr: SocketAddr) -> Result<NodeStatus, BrokerError> {
         let (status, value) = self.call(addr, Method::GET, "/api/node/status", None, false).await?;

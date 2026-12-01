@@ -4,15 +4,15 @@ use crate::config::Config;
 use crate::control::scheduler::SchedulingEngine;
 use crate::control::vram_broker::VramBroker;
 use crate::discovery::{DiscoveryEvent, PeerInfo};
-use crate::hardware::traits::HardwareSnapshot;
+use crate::hardware::traits::{GpuInfo, GpuVendor, HardwareSnapshot};
 use crate::identity::{NodeId, TrustState};
 use crate::link::traits::LinkProbeResult;
 use crate::registry::ModelRegistry;
 use crate::store::Store;
+use crate::telemetry::{hardware_sample, TelemetryHub};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
-use std::sync::RwLock;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 
@@ -33,10 +33,16 @@ pub struct NodeInfo {
     pub last_heartbeat: Instant,
     pub hardware: Option<HardwareSnapshot>,
     pub link: Option<LinkProbeResult>,
+    /// llama.cpp rpc-server port advertised by a verified beacon. `0` means none.
+    pub rpc_port: u16,
+    /// LM Studio port from the signed beacon. `0` means 1234.
+    pub inference_port: u16,
     pub roles: Vec<String>,
     pub health_score: f32,
     pub consecutive_failures: u32,
     pub quarantined_until: Option<Instant>,
+    /// A later beacon from another address. It is not used until the operator accepts it.
+    pub pending_address: Option<(IpAddr, u16, u16)>,
 }
 
 impl NodeInfo {
@@ -62,6 +68,10 @@ pub struct SwarmControl {
     vram_broker: Arc<VramBroker>,
     store: Arc<Store>,
     registry: Arc<RwLock<ModelRegistry>>,
+    telemetry: Arc<TelemetryHub>,
+    /// Beacon signatures already accepted in this process, so a replay cannot
+    /// be applied a second time. The pinned address is what survives a restart.
+    seen_beacons: Mutex<HashMap<String, Instant>>,
 }
 
 impl SwarmControl {
@@ -73,7 +83,7 @@ impl SwarmControl {
         store: Arc<Store>,
         registry: Arc<RwLock<ModelRegistry>>,
     ) -> Self {
-        Self {
+        let control = Self {
             config,
             identity,
             nodes: RwLock::new(HashMap::new()),
@@ -81,7 +91,70 @@ impl SwarmControl {
             vram_broker,
             store,
             registry,
+            telemetry: Arc::new(TelemetryHub::new()),
+            seen_beacons: Mutex::new(HashMap::new()),
+        };
+        control.restore_pins();
+        control
+    }
+
+    /// Put saved trusted addresses in memory before any beacon arrives.
+    fn restore_pins(&self) {
+        let peers = match self.store.pinned_peers() {
+            Ok(peers) => peers,
+            Err(e) => {
+                warn!(error = %e, "could not load pinned peer addresses");
+                return;
+            }
+        };
+        let mut nodes = self.nodes.write().unwrap();
+        for peer in peers {
+            nodes.entry(peer.node_id).or_insert(NodeInfo {
+                node_id: peer.node_id,
+                name: peer.name,
+                address: peer.address,
+                api_port: peer.api_port,
+                os: "unknown".into(),
+                arch: "unknown".into(),
+                trust: peer.trust,
+                online: false,
+                last_seen: Instant::now(),
+                last_heartbeat: Instant::now(),
+                hardware: None,
+                link: None,
+                rpc_port: 0,
+                inference_port: peer.inference_port,
+                roles: Vec::new(),
+                health_score: 0.5,
+                consecutive_failures: 0,
+                quarantined_until: None,
+                pending_address: None,
+            });
         }
+    }
+
+    /// True when this exact signed beacon was already handled. A repeat is a replay.
+    fn remember_beacon(&self, sig: &str) -> bool {
+        if sig.is_empty() {
+            return false;
+        }
+        let mut seen = self.seen_beacons.lock().unwrap();
+        let now = Instant::now();
+        seen.retain(|_, seen_at| now.saturating_duration_since(*seen_at) < Duration::from_secs(120));
+        if seen.contains_key(sig) {
+            return true;
+        }
+        if seen.len() >= 4096 {
+            if let Some(oldest) = seen.iter().min_by_key(|(_, at)| *at).map(|(sig, _)| sig.clone()) {
+                seen.remove(&oldest);
+            }
+        }
+        seen.insert(sig.to_string(), now);
+        false
+    }
+
+    pub fn telemetry(&self) -> Arc<TelemetryHub> {
+        Arc::clone(&self.telemetry)
     }
 
     pub fn identity(&self) -> NodeId {
@@ -109,10 +182,13 @@ impl SwarmControl {
                 last_heartbeat: Instant::now(),
                 hardware: None,
                 link: None,
+                rpc_port: 0,
+                inference_port: self.config.node.inference_port,
                 roles: Vec::new(),
                 health_score: 1.0,
                 consecutive_failures: 0,
                 quarantined_until: None,
+                pending_address: None,
             },
         );
         drop(nodes);
@@ -121,7 +197,7 @@ impl SwarmControl {
         }
     }
 
-    pub fn handle_discovery_event(&self, event: DiscoveryEvent) {
+    pub fn handle_discovery_event(&self, event: DiscoveryEvent) -> Option<(NodeId, std::net::SocketAddr)> {
         match event {
             DiscoveryEvent::PeerDiscovered(peer) => self.peer_discovered(peer),
             DiscoveryEvent::PeerLost(node_id) => {
@@ -134,14 +210,16 @@ impl SwarmControl {
                 if let Err(e) = self.store.set_node_offline(&node_id) {
                     warn!(error = %e, "failed to mark peer offline in store");
                 }
+                None
             }
         }
     }
 
     /// Record a verified, freshly signed beacon. Trust is never granted here:
     /// it comes from what an operator previously decided (persisted), else
-    /// stays `Unknown` until approved.
-    fn peer_discovered(&self, peer: PeerInfo) {
+    /// stays `Unknown` until approved. Returns a probe target when the peer
+    /// is new or its observed address changed.
+    fn peer_discovered(&self, peer: PeerInfo) -> Option<(NodeId, std::net::SocketAddr)> {
         let stored = self.store.node_trust(&peer.node_id).unwrap_or_else(|e| {
             warn!(error = %e, "failed to read stored trust for peer");
             None
@@ -149,13 +227,46 @@ impl SwarmControl {
         if stored == Some(TrustState::Revoked) {
             info!(peer = %peer.node_id, "ignoring revoked peer");
             self.nodes.write().unwrap().remove(&peer.node_id);
-            return;
+            return None;
         }
+        // A stored Paired decision is restored, never created, by discovery.
         let trust = stored.unwrap_or(TrustState::Unknown);
+        if self.remember_beacon(&peer.sig) {
+            tracing::debug!(peer = %peer.node_id, "dropping a replayed beacon");
+            return None;
+        }
 
         let mut nodes = self.nodes.write().unwrap();
-        let is_new = !nodes.contains_key(&peer.node_id);
-        let hardware = nodes.get(&peer.node_id).and_then(|n| n.hardware.clone());
+        let previous = nodes.get(&peer.node_id).cloned();
+        let is_new = previous.is_none();
+        let address_changed = previous
+            .as_ref()
+            .map(|n| n.address != peer.address || n.api_port != peer.api_port)
+            .unwrap_or(true);
+        // A trusted or paired peer keeps the address it was approved at.
+        // A beacon from another source is recorded and left for the operator.
+        if Self::is_routable_trust(trust) {
+            if let Some(prev) = previous.as_ref() {
+                if prev.address != peer.address || prev.api_port != peer.api_port {
+                    if let Some(current) = nodes.get_mut(&peer.node_id) {
+                        current.pending_address = Some((peer.address, peer.api_port, peer.inference_port));
+                    }
+                    warn!(
+                        peer = %peer.node_id,
+                        pinned = %prev.address,
+                        observed = %peer.address,
+                        "ignoring beacon that would move a trusted peer"
+                    );
+                    return None;
+                }
+            }
+        }
+        let link = if address_changed {
+            None
+        } else {
+            previous.as_ref().and_then(|n| n.link.clone())
+        };
+        let hardware = beacon_hardware(previous.as_ref().and_then(|n| n.hardware.clone()), &peer);
         nodes.insert(
             peer.node_id,
             NodeInfo {
@@ -163,37 +274,79 @@ impl SwarmControl {
                 name: peer.name,
                 address: peer.address,
                 api_port: peer.api_port,
-                os: "unknown".into(),
-                arch: "unknown".into(),
+                os: previous.as_ref().map(|n| n.os.clone()).unwrap_or_else(|| "unknown".into()),
+                arch: previous.as_ref().map(|n| n.arch.clone()).unwrap_or_else(|| "unknown".into()),
                 trust,
                 online: true,
                 last_seen: Instant::now(),
                 last_heartbeat: Instant::now(),
-                hardware,
-                link: None,
-                roles: Vec::new(),
-                // Unknown peers are never routed to, so their score only matters once approved.
-                health_score: if is_new { 0.5 } else { 1.0 },
-                consecutive_failures: 0,
-                quarantined_until: None,
+                hardware: hardware.clone(),
+                link,
+                rpc_port: peer.rpc_port,
+                inference_port: peer.inference_port,
+                roles: previous.as_ref().map(|n| n.roles.clone()).unwrap_or_default(),
+                health_score: previous.as_ref().map(|n| n.health_score).unwrap_or(0.5),
+                consecutive_failures: previous.as_ref().map(|n| n.consecutive_failures).unwrap_or(0),
+                quarantined_until: previous.as_ref().and_then(|n| n.quarantined_until),
+                pending_address: None,
             },
         );
         drop(nodes);
         if is_new {
             info!(peer = %peer.node_id, addr = %peer.address, trust = ?trust, "peer discovered");
         }
+        if let Some(hw) = hardware {
+            self.telemetry.publish(hardware_sample(peer.node_id, hw, None));
+        }
 
         // Publish the peer's inventory so its models are routable once trusted.
-        let entries = peer
+        let entries: Vec<crate::registry::ModelEntry> = peer
             .models
-            .into_iter()
+            .iter()
             .map(|id| {
-                let mut entry = crate::registry::ModelEntry::new(id.clone(), id);
+                let mut entry = crate::registry::ModelEntry::new(id.clone(), id.clone());
                 entry.host_node = Some(peer.node_id);
+                if let Some(existing) = self.registry.read().unwrap().get(id) {
+                    entry.roles = existing.roles.clone();
+                }
                 entry
             })
             .collect();
         self.registry.write().unwrap().replace_node_models(peer.node_id, entries);
+
+        if Self::is_routable_trust(trust) {
+            self.persist_pin(peer.node_id, peer.address, peer.api_port, peer.inference_port);
+        }
+        address_changed.then_some((peer.node_id, std::net::SocketAddr::new(peer.address, peer.api_port)))
+    }
+
+    fn persist_pin(&self, node_id: NodeId, address: IpAddr, api_port: u16, inference_port: u16) {
+        if address.is_unspecified() || api_port == 0 {
+            return;
+        }
+        if let Err(e) = self.store.set_pinned_endpoint(&node_id, address, api_port, inference_port) {
+            warn!(error = %e, "failed to persist pinned peer address");
+        }
+    }
+
+    /// Apply the address recorded from a beacon that did not match the pin.
+    pub fn accept_pending_address(&self, node_id: NodeId) -> bool {
+        let accepted = {
+            let mut nodes = self.nodes.write().unwrap();
+            let Some(node) = nodes.get_mut(&node_id) else {
+                return false;
+            };
+            let Some((address, api_port, inference_port)) = node.pending_address.take() else {
+                return false;
+            };
+            node.address = address;
+            node.api_port = api_port;
+            node.inference_port = inference_port;
+            node.link = None;
+            (address, api_port, inference_port)
+        };
+        self.persist_pin(node_id, accepted.0, accepted.1, accepted.2);
+        true
     }
 
     pub fn heartbeat(&self, node_id: NodeId) {
@@ -212,16 +365,40 @@ impl SwarmControl {
     }
 
     pub fn update_hardware(&self, node_id: NodeId, hw: HardwareSnapshot) {
-        let mut nodes = self.nodes.write().unwrap();
-        if let Some(n) = nodes.get_mut(&node_id) {
-            n.hardware = Some(hw);
-        }
+        let link = {
+            let mut nodes = self.nodes.write().unwrap();
+            let Some(n) = nodes.get_mut(&node_id) else {
+                return;
+            };
+            n.hardware = Some(hw.clone());
+            n.link.clone()
+        };
+        self.telemetry.publish(hardware_sample(node_id, hw, link.as_ref()));
     }
 
     pub fn update_link(&self, node_id: NodeId, link: LinkProbeResult) {
-        let mut nodes = self.nodes.write().unwrap();
-        if let Some(n) = nodes.get_mut(&node_id) {
-            n.link = Some(link);
+        let hardware = {
+            let mut nodes = self.nodes.write().unwrap();
+            let Some(n) = nodes.get_mut(&node_id) else {
+                return;
+            };
+            n.link = Some(link.clone());
+            n.hardware.clone()
+        };
+        if let Some(hw) = hardware {
+            self.telemetry.publish(hardware_sample(node_id, hw, Some(&link)));
+        }
+    }
+
+    /// Move between Trusted and Paired from a signed answer. Revoked is left
+    /// alone, and this is never called from discovery.
+    pub fn note_reciprocal_trust(&self, node_id: NodeId, they_trust_us: bool) {
+        let current = self.node_info(&node_id).map(|n| n.trust);
+        match (current, they_trust_us) {
+            (Some(TrustState::Revoked), _) | (None, _) => {}
+            (Some(TrustState::Trusted), true) => self.set_trust(node_id, TrustState::Paired),
+            (Some(TrustState::Paired), false) => self.set_trust(node_id, TrustState::Trusted),
+            _ => {}
         }
     }
 
@@ -274,10 +451,13 @@ impl SwarmControl {
                             last_heartbeat: Instant::now(),
                             hardware: None,
                             link: None,
+                            rpc_port: 0,
+                            inference_port: 0,
                             roles: Vec::new(),
                             health_score: 0.0,
                             consecutive_failures: 0,
                             quarantined_until: None,
+                            pending_address: None,
                         },
                     );
                 }
@@ -292,6 +472,13 @@ impl SwarmControl {
         );
         if let Err(e) = self.store.upsert_node(&node_id, &name, &os, &arch, trust) {
             error!(error = %e, "failed to persist trust decision");
+        }
+        if Self::is_routable_trust(trust) {
+            if let Some(node) = self.node_info(&node_id) {
+                self.persist_pin(node_id, node.address, node.api_port, node.inference_port);
+            }
+        } else if let Err(e) = self.store.clear_pinned_endpoint(&node_id) {
+            warn!(error = %e, "failed to clear pinned peer address");
         }
         info!(node = %node_id, trust = ?trust, "peer trust updated");
     }
@@ -380,7 +567,37 @@ impl SwarmControl {
     pub fn registry(&self) -> Arc<RwLock<ModelRegistry>> {
         Arc::clone(&self.registry)
     }
+}
 
+/// Copy only the VRAM and vendor fields a beacon actually carries.
+/// Utilization and temperature stay unset.
+fn beacon_hardware(previous: Option<HardwareSnapshot>, peer: &PeerInfo) -> Option<HardwareSnapshot> {
+    if peer.gpu_vendor.is_none() && peer.vram_total_bytes.is_none() && peer.vram_used_bytes.is_none() {
+        return previous;
+    }
+    let mut hw = previous.unwrap_or_default();
+    if hw.gpus.is_empty() {
+        hw.gpus.push(GpuInfo::default());
+    }
+    let gpu = &mut hw.gpus[0];
+    if let Some(vendor) = peer.gpu_vendor.as_deref() {
+        gpu.vendor = match vendor.to_lowercase().as_str() {
+            "nvidia" => GpuVendor::Nvidia,
+            "amd" => GpuVendor::Amd,
+            "intel" => GpuVendor::Intel,
+            "apple" => GpuVendor::Apple,
+            _ => GpuVendor::Unknown,
+        };
+    }
+    if let Some(total) = peer.vram_total_bytes {
+        gpu.vram_total_bytes = Some(total);
+    }
+    if let Some(used) = peer.vram_used_bytes {
+        gpu.vram_used_bytes = Some(used);
+    }
+    gpu.utilization_percent = None;
+    gpu.temperature_c = None;
+    Some(hw)
 }
 
 #[cfg(test)]
@@ -388,22 +605,16 @@ mod tests {
     use super::*;
 
     fn test_control() -> SwarmControl {
-        let mut config = Config::default();
+        let config = Config::default();
         let identity = NodeId::from_bytes([1u8; 32]);
         let scheduler = Arc::new(SchedulingEngine::new());
         let vram_broker = Arc::new(VramBroker::new(config.vram.clone()));
         let registry = Arc::new(RwLock::new(ModelRegistry::new()));
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(&dir.path().join("t.db")).unwrap());
-            SwarmControl::new(
-            config,
-            identity,
-            scheduler,
-            vram_broker,
-            store,
-            registry,
-            telemetry,
-        )
+        // Keep the temp dir alive for the store.
+        std::mem::forget(dir);
+        SwarmControl::new(config, identity, scheduler, vram_broker, store, registry)
     }
 
     fn peer(id: u8) -> PeerInfo {
@@ -413,6 +624,12 @@ mod tests {
             address: "10.0.0.2".parse().unwrap(),
             api_port: 8080,
             models: vec!["llama-3.1-8b".into()],
+            gpu_vendor: Some("nvidia".into()),
+            vram_total_bytes: Some(8_000_000_000),
+            vram_used_bytes: Some(1_000_000_000),
+            rpc_port: 0,
+            inference_port: 1234,
+            sig: format!("sig-{id}"),
             last_seen: Instant::now(),
         }
     }
@@ -444,7 +661,7 @@ mod tests {
         c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(peer(2)));
         c.set_trust(id, TrustState::Trusted);
         // Same store, fresh in-memory state: the beacon restores persisted trust.
-        let mut config = Config::default();
+        let config = Config::default();
         let c2 = SwarmControl::new(
             config,
             NodeId::from_bytes([1u8; 32]),
@@ -467,7 +684,9 @@ mod tests {
         c.set_trust(id, TrustState::Revoked);
         assert!(c.schedulable_nodes().is_empty());
         // A valid-looking beacon from a revoked peer changes nothing.
-        c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(peer(2)));
+        let mut again = peer(2);
+        again.sig = "sig-2-revoked".into();
+        c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(again));
         assert!(c.node_info(&id).is_none());
         assert!(c.schedulable_nodes().is_empty());
     }
@@ -506,5 +725,111 @@ mod tests {
         );
         assert!(c.is_trusted_node(&NodeId::from_bytes([7u8; 32])));
         assert!(!c.is_trusted_node(&NodeId::from_bytes([8u8; 32])));
+    }
+
+    #[test]
+    fn rediscovery_keeps_a_probed_link_and_beacon_vram() {
+        let c = test_control();
+        let p = peer(2);
+        let id = p.node_id;
+        c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(p));
+        let hw = c.node_info(&id).unwrap().hardware.unwrap();
+        assert_eq!(hw.gpus[0].vram_total_bytes, Some(8_000_000_000));
+        assert_eq!(hw.gpus[0].utilization_percent, None);
+        assert_eq!(hw.gpus[0].temperature_c, None);
+        c.update_link(
+            id,
+            LinkProbeResult {
+                peer_node_id: id,
+                latency_ms: 1.5,
+                bandwidth_mbps: 900.0,
+                class: crate::hardware::traits::LinkClass::GigE,
+                error: None,
+                measured_at: 1,
+            },
+        );
+        let mut again = peer(2);
+        again.sig = "sig-2-again".into();
+        c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(again));
+        let stored = c.node_info(&id).unwrap().link.unwrap();
+        assert!((stored.latency_ms - 1.5).abs() < f32::EPSILON);
+        assert_eq!(stored.class, crate::hardware::traits::LinkClass::GigE);
+        assert_eq!(c.node_info(&id).unwrap().trust, TrustState::Unknown);
+    }
+
+    #[test]
+    fn replayed_beacon_does_not_move_a_trusted_peer() {
+        let c = test_control();
+        let id = NodeId::from_bytes([2u8; 32]);
+        c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(peer(2)));
+        c.set_trust(id, TrustState::Trusted);
+        let mut moved = peer(2);
+        moved.sig = "sig-2-moved".into();
+        moved.address = "10.9.9.9".parse().unwrap();
+        moved.api_port = 9090;
+        c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(moved));
+        let info = c.node_info(&id).unwrap();
+        assert_eq!(info.address, "10.0.0.2".parse::<IpAddr>().unwrap());
+        assert_eq!(info.api_port, 8080);
+        assert_eq!(info.trust, TrustState::Trusted);
+        assert_eq!(info.pending_address.map(|p| p.0), Some("10.9.9.9".parse().unwrap()));
+        assert!(c.accept_pending_address(id));
+        assert_eq!(c.node_info(&id).unwrap().address, "10.9.9.9".parse::<IpAddr>().unwrap());
+        assert!(c.node_info(&id).unwrap().pending_address.is_none());
+    }
+
+    #[test]
+    fn a_restart_keeps_the_pinned_address() {
+        let c = test_control();
+        let id = NodeId::from_bytes([2u8; 32]);
+        c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(peer(2)));
+        c.set_trust(id, TrustState::Trusted);
+        let c2 = SwarmControl::new(
+            Config::default(),
+            NodeId::from_bytes([1u8; 32]),
+            Arc::new(SchedulingEngine::new()),
+            Arc::new(VramBroker::new(Default::default())),
+            Arc::clone(&c.store()),
+            Arc::new(RwLock::new(ModelRegistry::new())),
+        );
+        let mut moved = peer(2);
+        moved.sig = "sig-2-after-restart".into();
+        moved.address = "10.9.9.9".parse().unwrap();
+        c2.handle_discovery_event(DiscoveryEvent::PeerDiscovered(moved));
+        let info = c2.node_info(&id).unwrap();
+        assert_eq!(info.address, "10.0.0.2".parse::<IpAddr>().unwrap());
+        assert_eq!(info.trust, TrustState::Trusted);
+        assert_eq!(info.pending_address.map(|p| p.0), Some("10.9.9.9".parse().unwrap()));
+    }
+
+    #[test]
+    fn an_untrusted_peer_can_still_change_address() {
+        let c = test_control();
+        let id = NodeId::from_bytes([2u8; 32]);
+        c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(peer(2)));
+        let mut moved = peer(2);
+        moved.sig = "sig-2-new-address".into();
+        moved.address = "10.9.9.9".parse().unwrap();
+        c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(moved));
+        assert_eq!(c.node_info(&id).unwrap().address, "10.9.9.9".parse::<IpAddr>().unwrap());
+        assert_eq!(c.node_info(&id).unwrap().trust, TrustState::Unknown);
+    }
+
+    #[test]
+    fn reciprocal_trust_pairs_and_discovery_never_does() {
+        let c = test_control();
+        let id = NodeId::from_bytes([2u8; 32]);
+        c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(peer(2)));
+        assert_eq!(c.node_info(&id).unwrap().trust, TrustState::Unknown);
+        c.note_reciprocal_trust(id, true);
+        assert_eq!(c.node_info(&id).unwrap().trust, TrustState::Unknown);
+        c.set_trust(id, TrustState::Trusted);
+        c.note_reciprocal_trust(id, true);
+        assert_eq!(c.node_info(&id).unwrap().trust, TrustState::Paired);
+        c.note_reciprocal_trust(id, false);
+        assert_eq!(c.node_info(&id).unwrap().trust, TrustState::Trusted);
+        c.set_trust(id, TrustState::Revoked);
+        c.note_reciprocal_trust(id, true);
+        assert!(c.node_info(&id).is_none() || c.node_info(&id).unwrap().trust == TrustState::Revoked);
     }
 }

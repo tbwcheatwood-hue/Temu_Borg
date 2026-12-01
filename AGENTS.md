@@ -17,12 +17,13 @@ This is the LM Studio Native LAN AI Swarm & Node Orchestrator.
 - `daemon/src/store.rs` — SQLite persistence.
 - `daemon/src/registry.rs` — model registry + role selection.
 - `daemon/src/lms/` — LM Studio CLI + REST adapter (real + mock).
-- `daemon/src/discovery/` — UDP beacon discovery.
-- `daemon/src/link/` — link latency + bandwidth prober.
-- `daemon/src/hardware/` — normalized hardware schema + adapters.
+- `daemon/src/discovery/` — UDP beacons, optional mDNS, manual peers.
+- `daemon/src/link/` — link latency and bandwidth probe.
+- `daemon/src/hardware/` — normalized hardware schema and adapters.
 - `daemon/src/control/` — swarm control, scheduler, VRAM broker.
-- `daemon/src/data/` — gateway, router, streaming proxy.
-- `daemon/src/telemetry/` — WebSocket telemetry fan-out.
+- `daemon/src/data/` — gateway, router, streaming proxy, rate limit.
+- `daemon/src/telemetry.rs` — WebSocket fan-out. Publishing does not block inference.
+- `daemon/src/llama.rs` — optional llama.cpp server and RPC planning. Off unless configured, and never claimed as LM Studio.
 
 ## Non-negotiable constraints
 

@@ -1,57 +1,66 @@
 # Configuration reference
 
-Config file: `lm-swarm.toml` (TOML). Defaults written with `--init-config`.
+`lm-swarm --init-config` writes `lm-swarm.toml`. Missing keys added in later versions use their defaults. Invalid values abort startup.
 
 ```toml
 [node]
-name = "lm-swarm-node"                 # node display name
-listen_addr = "0.0.0.0:9100"           # swarm control + discovery listen
-manual_peers = []                      # e.g. ["10.0.0.5:9100", "tailscale-ip:9100"]
-bind_interface = null                  # optional network interface name
+name = "lm-swarm-node"
+data_dir = null                         # CLI --data-dir overrides this
+inference_port = 1234                   # LM Studio port advertised to peers
 
 [gateway]
-bind_addr = "0.0.0.0:8080"             # OpenAI-compatible endpoint
-openai_prefix = "/v1"
+bind_addr = "127.0.0.1:8080"           # loopback until you choose a LAN address
 request_timeout_secs = 300
 max_request_body_bytes = 16777216
+rate_limit_rps = 0                      # 0 disables the /v1 limiter
+tls_cert = null                         # both empty: plaintext
+tls_key = null                          # both set and readable: HTTPS
+allow_plaintext_lan = false             # required to bind a non-loopback address without TLS
 
 [discovery]
 enabled = true
-broadcast_port = 9101
-m_dns_port = 5353
+broadcast_port = 9101                   # UDP beacon port, not the gateway
 broadcast_interval_secs = 5
 peer_timeout_secs = 30
-probe_timeout_ms = 5000
+probe_timeout_ms = 3000
+mdns = false
+manual_peers = []                       # ["10.0.0.5:8080"] gateway ip:port
 
 [scheduling]
-profile = "balanced"                   # performance-first|lowest-latency|balanced|vram-conservation|model-affinity|manual
+profile = "balanced"                    # performance-first | lowest-latency | balanced
+                                        # vram-conservation | model-affinity | manual
 concurrency_limit_per_node = 4
 excluded_nodes = []
-manual_priorities = []                 # [{ node_id = "...", priority = 5 }]
+manual_priorities = []                  # [{ node_id = "<64 hex>", priority = 5 }]
 
 [vram]
-safety_margin_bytes = 2147483648       # 2 GiB
-reserve_bytes = 1073741824             # 1 GiB
+safety_margin_bytes = 2147483648
 load_timeout_secs = 300
 unload_timeout_secs = 120
-oom_protection = true
 
 [auth]
-enabled = false
-gateway_api_key = null
-admin_api_key = null
+enabled = true
+gateway_api_key = "<generated>"
+admin_api_key = "<generated>"
 trusted_nodes = []
-require_pairing = true
 
 [hardware]
-enabled = true
 telemetry_interval_ms = 1000
-gpu_temperature_limit_c = null
 
-[telemetry]
-enabled = true
-interval_ms = 1000
-ws_path = "/telemetry"
+[llama]
+enabled = false                         # optional llama.cpp backend, not LM Studio
+server_bin = null
+rpc_bin = null
+rpc_port = 0                            # 0 does not start rpc-server
+listen_port = 18080
+draft_model = null                      # unused until a measured tokens/sec benefit exists
+model_dir = null                        # required existing directory when enabled
 ```
 
-Configuration is validated before application; invalid values abort startup. Changes persist in SQLite and survive daemon restarts.
+`--init-config` fills both API keys, leaves auth on, binds `127.0.0.1:8080`, and sets the file mode to `0600`. `node.inference_port` defaults to `1234` and is what peers are told to call for LM Studio.
+
+`gateway.tls_cert` and `gateway.tls_key` must both be set to readable PEM files, or both be empty. One of them, or a missing file, refuses to start. The daemon does not generate certificates.
+
+`discovery.manual_peers` entries are `ip:port` where the port is that peer's gateway port. A hostname is rejected. Listing an address does not trust it.
+
+`llama.enabled` does not turn on speculative decoding or distributed inference by itself. See `docs/LIMITATIONS.md`.

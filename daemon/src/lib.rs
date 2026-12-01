@@ -12,10 +12,12 @@ pub mod data;
 pub mod discovery;
 pub mod hardware;
 pub mod identity;
+pub mod llama;
 pub mod link;
 pub mod lms;
 pub mod registry;
 pub mod store;
+pub mod telemetry;
 
 pub use config::Config;
 pub use identity::{GatewayAuth, NodeId, NodeIdentity, TrustState};
@@ -27,8 +29,10 @@ use crate::control::swarm_broker::NodeClient;
 use crate::data::routing::Router as DataRouter;
 use crate::data::streaming::ProxyClient;
 use crate::data::{app, GatewayState};
-use crate::discovery::{build_own_beacon, BeaconFactory, UdpDiscovery};
+use crate::data::limit::RateLimiter;
+use crate::discovery::{build_own_beacon, peer_from_verified_beacon, Beacon, BeaconFactory, UdpDiscovery};
 use crate::hardware::CommonHardwareAdapter;
+use crate::llama::{locate, LlamaBins};
 use crate::registry::LoadState;
 use crate::lms::LmsAdapterImpl;
 use crate::store::Store;
@@ -128,6 +132,53 @@ pub async fn run(config: Config) -> Result<()> {
     // --- Hardware adapter ---
     let hardware: Arc<dyn HardwareAdapter> = Arc::new(CommonHardwareAdapter::new());
 
+    let (rpc_port, rpc_child) = advertise_rpc(&config);
+    let beacon_models_for_factory = Arc::clone(&beacon_models);
+    let swarm_for_factory = Arc::clone(&swarm);
+    let signing_key_for_beacon = signing_key.clone();
+    let pub_key_hex = identity.public_key_hex();
+    let node_id_for_beacon = node_id;
+    let api_port = gateway_port;
+    let name = config.node.name.clone();
+    let config_inference_port = config.node.inference_port;
+    let beacon_factory: Arc<dyn Fn() -> Option<Beacon> + Send + Sync> = Arc::new(move || {
+        let models: Vec<String> = beacon_models_for_factory.read().unwrap().clone();
+        let (gpu_vendor, vram_total, vram_used) = swarm_for_factory
+            .node_info(&node_id_for_beacon)
+            .and_then(|n| n.hardware)
+            .and_then(|hw| hw.gpus.into_iter().max_by_key(|g| g.vram_total_bytes.unwrap_or(0)))
+            .map(|g| (Some(g.vendor.to_string()), g.vram_total_bytes, g.vram_used_bytes))
+            .unwrap_or((None, None, None));
+        match build_own_beacon(
+            node_id_for_beacon,
+            pub_key_hex.clone(),
+            name.clone(),
+            api_port,
+            models,
+            gpu_vendor,
+            vram_total,
+            vram_used,
+            rpc_port,
+            config_inference_port,
+            &signing_key_for_beacon,
+        ) {
+            Ok(beacon) => Some(beacon),
+            Err(e) => {
+                warn!(error = %e, "could not build discovery beacon");
+                None
+            }
+        }
+    });
+
+    let llama_bins = LlamaBins {
+        server: locate(config.llama.server_bin.as_deref(), "llama-server"),
+        rpc: locate(config.llama.rpc_bin.as_deref(), "rpc-server"),
+    };
+    if config.llama.enabled && llama_bins.server.is_none() {
+        warn!("llama.enabled is set but llama-server was not found; GGUF requests stay on LM Studio");
+    }
+    let draft = config.llama.draft_model.as_ref().map(std::path::PathBuf::from);
+
     // Gateway HTTP state.
     let node_client = Arc::new(NodeClient::new(
         signing_key.clone(),
@@ -139,7 +190,7 @@ pub async fn run(config: Config) -> Result<()> {
         swarm: Arc::clone(&swarm),
         router: Arc::clone(&data_router),
         proxy,
-        node_client,
+        node_client: Arc::clone(&node_client),
         lms: Arc::clone(&lms),
         hardware: Arc::clone(&hardware),
         auth: Arc::new(GatewayAuth {
@@ -150,46 +201,27 @@ pub async fn run(config: Config) -> Result<()> {
         max_body_bytes: config.gateway.max_request_body_bytes,
         request_timeout: Duration::from_secs(config.gateway.request_timeout_secs),
         nonces: Arc::new(Default::default()),
+        telemetry: swarm.telemetry(),
+        limiter: Arc::new(RateLimiter::new(config.gateway.rate_limit_rps)),
+        probe_limiter: Arc::new(RateLimiter::new(crate::data::gateway::PROBE_RPS)),
+        beacon: Arc::clone(&beacon_factory),
+        llama: Arc::new(crate::data::gateway::LlamaRuntime::new(
+            config.llama.enabled,
+            llama_bins,
+            config.llama.listen_port,
+            draft,
+            config.llama.model_dir.as_ref().map(std::path::PathBuf::from),
+        )),
     };
 
-    // --- Discovery (UDP beacon) ---
-    let mut discovery_task: Option<tokio::task::JoinHandle<()>> = None;
-    if config.discovery.enabled {
-        let beacon_models_for_factory = Arc::clone(&beacon_models);
-        let swarm_for_factory = Arc::clone(&swarm);
-        let signing_key_for_beacon = signing_key.clone();
-        let pub_key_hex = identity.public_key_hex();
-        let node_id_for_beacon = node_id;
-        let api_port = gateway_port;
-        let name = config.node.name.clone();
-        let build_beacon: BeaconFactory = Box::new(move || {
-            let models: Vec<String> = beacon_models_for_factory.read().unwrap().clone();
-            let (gpu_vendor, vram_total, vram_used) = swarm_for_factory
-                .node_info(&node_id_for_beacon)
-                .and_then(|n| n.hardware)
-                .and_then(|hw| hw.gpus.into_iter().max_by_key(|g| g.vram_total_bytes.unwrap_or(0)))
-                .map(|g| (Some(g.vendor.to_string()), g.vram_total_bytes, g.vram_used_bytes))
-                .unwrap_or((None, None, None));
-            match build_own_beacon(
-                node_id_for_beacon,
-                pub_key_hex.clone(),
-                name.clone(),
-                api_port,
-                models,
-                gpu_vendor,
-                vram_total,
-                vram_used,
-                &signing_key_for_beacon,
-            ) {
-                Ok(beacon) => Some(beacon),
-                Err(e) => {
-                    warn!(error = %e, "could not build discovery beacon");
-                    None
-                }
-            }
-        });
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-        // Peers listen on the broadcast port, so that is also where our beacons go.
+    // --- Discovery (UDP beacon) ---
+    let mut background: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let probe_timeout = Duration::from_millis(config.discovery.probe_timeout_ms);
+    if config.discovery.enabled {
+        let factory_for_udp = Arc::clone(&beacon_factory);
+        let build_beacon: BeaconFactory = Box::new(move || factory_for_udp());
         let bind_addr: SocketAddr = format!("0.0.0.0:{}", config.discovery.broadcast_port)
             .parse()
             .context("parsing discovery bind address")?;
@@ -208,71 +240,324 @@ pub async fn run(config: Config) -> Result<()> {
         .await
         .context("binding discovery socket")?;
 
-        // Discovery events touch SQLite, so they run on the blocking pool.
         let swarm_evt = Arc::clone(&swarm);
-        tokio::spawn(async move {
-            while let Some(event) = discovery_rx.recv().await {
-                let swarm = Arc::clone(&swarm_evt);
-                let _ = tokio::task::spawn_blocking(move || swarm.handle_discovery_event(event)).await;
+        let mut discovery_shutdown = shutdown_rx.clone();
+        background.push(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    result = discovery_shutdown.changed() => {
+                        if result.is_err() || *discovery_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    event = discovery_rx.recv() => {
+                        let Some(event) = event else { break };
+                        let swarm = Arc::clone(&swarm_evt);
+                        let probe = tokio::task::spawn_blocking(move || swarm.handle_discovery_event(event)).await.ok().flatten();
+                        if let Some((id, addr)) = probe {
+                            spawn_probe(Arc::clone(&swarm_evt), id, addr, probe_timeout);
+                        }
+                    }
+                }
             }
-        });
-        discovery_task = Some(tokio::spawn(async move {
-            discovery.run(discovery_tx).await;
+        }));
+        let udp_shutdown = shutdown_rx.clone();
+        background.push(tokio::spawn(async move {
+            discovery.run(discovery_tx, udp_shutdown).await;
         }));
     } else {
-        info!("discovery disabled; only this node's models are routable");
+        info!("UDP discovery disabled");
     }
+
+    if config.discovery.mdns {
+        let factory = Arc::clone(&beacon_factory);
+        let swarm_mdns = Arc::clone(&swarm);
+        let mdns_shutdown = shutdown_rx.clone();
+        background.push(tokio::spawn(async move {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let browse = crate::discovery::mdns::run(factory, node_id, tx, mdns_shutdown);
+            tokio::pin!(browse);
+            loop {
+                tokio::select! {
+                    result = &mut browse => {
+                        if let Err(e) = result {
+                            warn!(error = %e, "mDNS discovery stopped");
+                        }
+                        break;
+                    }
+                    event = rx.recv() => {
+                        let Some(event) = event else { break };
+                        let swarm = Arc::clone(&swarm_mdns);
+                        let probe = tokio::task::spawn_blocking(move || swarm.handle_discovery_event(event)).await.ok().flatten();
+                        if let Some((id, addr)) = probe {
+                            spawn_probe(Arc::clone(&swarm_mdns), id, addr, probe_timeout);
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    let manual_peers: Vec<SocketAddr> = config
+        .discovery
+        .manual_peers
+        .iter()
+        .filter_map(|peer| crate::config::parse_manual_peer(peer).ok())
+        .collect();
+    if !manual_peers.is_empty() {
+        let swarm_manual = Arc::clone(&swarm);
+        let refresh = Duration::from_secs(config.discovery.peer_timeout_secs.max(15));
+        let mut manual_shutdown = shutdown_rx.clone();
+        background.push(tokio::spawn(async move {
+            loop {
+                refresh_manual_peers(manual_peers.clone(), Arc::clone(&swarm_manual), probe_timeout).await;
+                tokio::select! {
+                    biased;
+                    result = manual_shutdown.changed() => {
+                        if result.is_err() || *manual_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(refresh) => {}
+                }
+            }
+        }));
+    }
+
+    let swarm_pair = Arc::clone(&swarm);
+    let pair_client = Arc::clone(&node_client);
+    let mut pair_shutdown = shutdown_rx.clone();
+    background.push(tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            tokio::select! {
+                biased;
+                result = pair_shutdown.changed() => {
+                    if result.is_err() || *pair_shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    refresh_pairing(Arc::clone(&swarm_pair), Arc::clone(&pair_client)).await;
+                }
+            }
+        }
+    }));
 
     // --- Telemetry loop: hardware sample for this node ---
     let hw = Arc::clone(&hardware);
     let swarm_tel = Arc::clone(&swarm);
     let interval_ms = config.hardware.telemetry_interval_ms;
-    tokio::spawn(async move {
+    let mut hardware_shutdown = shutdown_rx.clone();
+    background.push(tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(interval_ms));
         loop {
-            interval.tick().await;
-            let snapshot = hw.snapshot().await;
-            swarm_tel.update_hardware(node_id, snapshot);
+            tokio::select! {
+                biased;
+                result = hardware_shutdown.changed() => {
+                    if result.is_err() || *hardware_shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    let snapshot = hw.snapshot().await;
+                    swarm_tel.update_hardware(node_id, snapshot);
+                }
+            }
         }
-    });
+    }));
 
     // --- Model registry refresh ---
     let lms_reg = Arc::clone(&state.lms);
     let reg = Arc::clone(&registry);
     let beacon_models_reg = Arc::clone(&beacon_models);
     let swarm_reg = Arc::clone(&swarm);
-    tokio::spawn(async move {
+    let mut registry_shutdown = shutdown_rx.clone();
+    background.push(tokio::spawn(async move {
         let mut interval = tokio::time::interval(MODEL_REFRESH_INTERVAL);
         loop {
-            interval.tick().await;
-            if let Err(e) = refresh_registry(lms_reg.as_ref(), &reg, &beacon_models_reg, swarm_reg.as_ref()).await {
-                warn!(error = %e, "could not refresh model registry from LM Studio");
+            tokio::select! {
+                biased;
+                result = registry_shutdown.changed() => {
+                    if result.is_err() || *registry_shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    if let Err(e) = refresh_registry(lms_reg.as_ref(), &reg, &beacon_models_reg, swarm_reg.as_ref()).await {
+                        warn!(error = %e, "could not refresh model registry from LM Studio");
+                    }
+                }
             }
         }
-    });
+    }));
 
     // --- Gateway HTTP server ---
     let gateway_app = app(state);
-    let listener = tokio::net::TcpListener::bind(config.gateway.bind_addr)
-        .await
-        .with_context(|| format!("binding gateway to {}", config.gateway.bind_addr))?;
-    info!(addr = %config.gateway.bind_addr, auth = config.auth.enabled, "OpenAI-compatible gateway listening");
+    let bind_addr = config.gateway.bind_addr;
+    let tls_cert = config.gateway.tls_cert.clone();
+    let tls_key = config.gateway.tls_key.clone();
+    info!(addr = %bind_addr, auth = config.auth.enabled, "OpenAI-compatible gateway listening");
 
-    // --- Serve until SIGINT or SIGTERM, then drain in-flight requests ---
-    let serve_task = tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, gateway_app)
-            .with_graceful_shutdown(shutdown_signal())
-            .await
-        {
-            error!(error = %e, "gateway server failed");
+    let serve_result = serve_gateway(bind_addr, gateway_app, tls_cert, tls_key).await;
+    if let Err(e) = serve_result {
+        error!(error = %e, "gateway server failed");
+    }
+    let _ = shutdown_tx.send(true);
+    for mut task in background {
+        tokio::select! {
+            _ = &mut task => {}
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                task.abort();
+                let _ = task.await;
+            }
         }
-    });
-    serve_task.await.ok();
-
-    if let Some(task) = discovery_task {
-        task.abort();
+    }
+    if let Some(mut child) = rpc_child {
+        let _ = child.kill();
+        let _ = child.wait();
     }
     info!("daemon shut down gracefully");
+    Ok(())
+}
+
+fn advertise_rpc(config: &Config) -> (u16, Option<std::process::Child>) {
+    if !config.llama.enabled || config.llama.rpc_port == 0 {
+        return (0, None);
+    }
+    let Some(bin) = locate(config.llama.rpc_bin.as_deref(), "rpc-server") else {
+        warn!("llama.rpc_port is set but rpc-server was not found; not advertising RPC");
+        return (0, None);
+    };
+    match std::process::Command::new(bin)
+        .args(crate::llama::rpc_listen_args(config.llama.rpc_port))
+        .spawn()
+    {
+        Ok(child) => (config.llama.rpc_port, Some(child)),
+        Err(e) => {
+            warn!(error = %e, "failed to start rpc-server; not advertising RPC");
+            (0, None)
+        }
+    }
+}
+
+fn spawn_probe(swarm: Arc<SwarmControl>, node: crate::identity::NodeId, addr: SocketAddr, timeout: Duration) {
+    tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(move || {
+            crate::link::TcpLinkProber::new(timeout).probe_blocking(node, addr)
+        })
+        .await;
+        match result {
+            Ok(result) if result.error.is_none() => swarm.update_link(node, result),
+            Ok(result) => warn!(node = %node, error = ?result.error, "link probe failed"),
+            Err(e) => warn!(error = %e, "link probe task failed"),
+        }
+    });
+}
+
+async fn refresh_manual_peers(peers: Vec<SocketAddr>, swarm: Arc<SwarmControl>, probe_timeout: Duration) {
+    let client = match reqwest::Client::builder().timeout(Duration::from_secs(5)).build() {
+        Ok(client) => client,
+        Err(e) => {
+            warn!(error = %e, "manual peer client could not be built");
+            return;
+        }
+    };
+    for addr in peers {
+        let url = format!("http://{addr}/api/node/identity");
+        let response = match client.get(&url).send().await {
+            Ok(response) => response,
+            Err(e) => {
+                warn!(%addr, error = %e, "manual peer unreachable");
+                continue;
+            }
+        };
+        if !response.status().is_success() {
+            warn!(%addr, status = %response.status(), "manual peer identity request failed");
+            continue;
+        }
+        let beacon = match response.json::<Beacon>().await {
+            Ok(beacon) => beacon,
+            Err(e) => {
+                warn!(%addr, error = %e, "manual peer identity was not a signed beacon");
+                continue;
+            }
+        };
+        let Some(mut peer) = peer_from_verified_beacon(&beacon, addr.ip()) else {
+            warn!(%addr, "manual peer beacon failed verification");
+            continue;
+        };
+        // The port we connected to is the observed gateway port.
+        peer.api_port = addr.port();
+        let swarm_probe = Arc::clone(&swarm);
+        let probe = tokio::task::spawn_blocking(move || {
+            swarm_probe.handle_discovery_event(crate::discovery::DiscoveryEvent::PeerDiscovered(peer))
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some((id, probe_addr)) = probe {
+            spawn_probe(Arc::clone(&swarm), id, probe_addr, probe_timeout);
+        }
+    }
+}
+
+async fn refresh_pairing(swarm: Arc<SwarmControl>, client: Arc<NodeClient>) {
+    use crate::identity::TrustState;
+    let peers: Vec<_> = swarm
+        .all_nodes()
+        .into_iter()
+        .filter(|n| {
+            n.node_id != swarm.identity()
+                && n.api_port != 0
+                && matches!(n.trust, TrustState::Trusted | TrustState::Paired)
+        })
+        .map(|n| (n.node_id, SocketAddr::new(n.address, n.api_port)))
+        .collect();
+    for (id, addr) in peers {
+        match client.trusts_us(addr).await {
+            Ok(trusts) => swarm.note_reciprocal_trust(id, trusts),
+            Err(e) => warn!(node = %id, error = %e, "could not ask peer whether it trusts us"),
+        }
+    }
+}
+
+async fn serve_gateway(
+    bind_addr: SocketAddr,
+    gateway_app: axum::Router,
+    tls_cert: Option<String>,
+    tls_key: Option<String>,
+) -> Result<()> {
+    let cert = tls_cert.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let key = tls_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let (Some(cert), Some(key)) = (cert, key) {
+        let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
+            .await
+            .with_context(|| format!("loading TLS material {cert} / {key}"))?;
+        let handle = axum_server::Handle::new();
+        let shutdown = handle.clone();
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            shutdown.graceful_shutdown(Some(Duration::from_secs(30)));
+        });
+        axum_server::bind_rustls(bind_addr, tls)
+            .handle(handle)
+            .serve(gateway_app.into_make_service_with_connect_info::<SocketAddr>())
+            .await
+            .context("serving https gateway")?;
+        return Ok(());
+    }
+    let listener = tokio::net::TcpListener::bind(bind_addr)
+        .await
+        .with_context(|| format!("binding gateway to {bind_addr}"))?;
+    axum::serve(
+        listener,
+        gateway_app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("serving gateway")?;
     Ok(())
 }
 
@@ -310,6 +595,13 @@ async fn refresh_registry(
     let models = lms.list_models().await.map_err(|e| anyhow::anyhow!("{e}"))?;
     // REST /v1/models reports `loaded: false` for everything; only the CLI knows.
     let loaded = lms.status().await.map(|s| s.models_loaded).unwrap_or_default();
+    let previous_roles: std::collections::HashMap<String, Vec<String>> = {
+        let reg = registry.read().unwrap();
+        models
+            .iter()
+            .filter_map(|m| reg.get(&m.identifier).map(|e| (m.identifier.clone(), e.roles.clone())))
+            .collect()
+    };
 
     let entries: Vec<ModelEntry> = models
         .iter()
@@ -325,6 +617,7 @@ async fn refresh_registry(
             entry.context_window = m.context_length;
             entry.format = m.format.clone();
             entry.memory_requirement_bytes = m.size_bytes;
+            entry.roles = previous_roles.get(&m.identifier).cloned().unwrap_or_default();
             entry.updated_at = chrono::Utc::now().timestamp();
             entry
         })

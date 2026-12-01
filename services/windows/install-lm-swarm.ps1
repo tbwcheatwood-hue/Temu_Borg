@@ -6,8 +6,9 @@
   Requires the WinSW (Windows Service Wrapper) executable.
   Download: https://github.com/winsw/winsw/releases
 .NOTES
-  The daemon binds to :8080 (gateway), :9100 (discovery/control).
-  Ensure Windows Firewall allows inbound on these ports for the subnet.
+  The daemon binds the gateway on gateway.bind_addr (default :8080) and UDP
+  discovery on discovery.broadcast_port (default :9101). There is no :9100 listener.
+  Ensure Windows Firewall allows inbound on those ports for the subnet.
 #>
 
 param(
@@ -20,6 +21,24 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+if (-not (Test-Path -LiteralPath $WinswExe)) {
+  Write-Error @"
+winsw.exe was not found at:
+  $WinswExe
+Download WinSW from https://github.com/winsw/winsw/releases and place winsw.exe next to this script.
+This installer does not download it.
+"@
+}
+
+$DaemonExe = Join-Path $InstallDir "lm-swarm.exe"
+if (-not (Test-Path -LiteralPath $DaemonExe)) {
+  Write-Error @"
+lm-swarm.exe was not found at:
+  $DaemonExe
+Build it on Windows first (cargo build --release). A Windows build needs the Windows SDK, or lld-link from the Rust toolchain plus the SDK libraries. This script does not cross-compile.
+"@
+}
 
 # Stop/remove existing service if present
 if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {

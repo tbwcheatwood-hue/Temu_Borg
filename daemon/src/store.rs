@@ -11,6 +11,30 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 use std::sync::Mutex;
 
+/// A trusted or paired peer restored from disk, including the address it was pinned to.
+#[derive(Debug, Clone)]
+pub struct PinnedPeer {
+    pub node_id: NodeId,
+    pub name: String,
+    pub trust: TrustState,
+    pub address: std::net::IpAddr,
+    pub api_port: u16,
+    pub inference_port: u16,
+}
+
+fn ensure_node_columns(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(nodes)")?;
+    let names: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for (column, kind) in [("address", "TEXT"), ("api_port", "INTEGER"), ("inference_port", "INTEGER")] {
+        if !names.iter().any(|name| name == column) {
+            conn.execute(&format!("ALTER TABLE nodes ADD COLUMN {column} {kind}"), [])?;
+        }
+    }
+    Ok(())
+}
+
 /// Wrapper around a synchronous SQLite connection for use from async tasks.
 pub struct Store {
     conn: Mutex<Connection>,
@@ -24,6 +48,7 @@ impl Store {
         let conn = Connection::open(path).context("opening sqlite database")?;
         conn.execute_batch(include_str!("schema.sql"))
             .context("applying schema")?;
+        ensure_node_columns(&conn).context("extending node table")?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -81,6 +106,74 @@ impl Store {
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Remember the address a trusted or paired peer was approved at.
+    pub fn set_pinned_endpoint(
+        &self,
+        id: &NodeId,
+        address: std::net::IpAddr,
+        api_port: u16,
+        inference_port: u16,
+    ) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE nodes SET address=?2, api_port=?3, inference_port=?4 WHERE node_id=?1",
+            params![id.to_hex(), address.to_string(), api_port, inference_port],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_pinned_endpoint(&self, id: &NodeId) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE nodes SET address=NULL, api_port=NULL, inference_port=NULL WHERE node_id=?1",
+            params![id.to_hex()],
+        )?;
+        Ok(())
+    }
+
+    /// Trusted and paired peers that have a stored address. Loaded before discovery
+    /// so the first beacon after a restart cannot choose a new address.
+    pub fn pinned_peers(&self) -> Result<Vec<PinnedPeer>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT node_id, name, trust, address, api_port, inference_port
+             FROM nodes
+             WHERE trust IN (1, 2) AND address IS NOT NULL AND api_port IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i32>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (hex, name, raw, address, api_port, inference_port) = row?;
+            let (Ok(id), Some(trust)) = (NodeId::try_from(hex.as_str()), TrustState::from_i32(raw)) else {
+                continue;
+            };
+            let Ok(address) = address.parse() else { continue };
+            let Ok(api_port) = u16::try_from(api_port) else { continue };
+            if api_port == 0 {
+                continue;
+            }
+            let inference_port = inference_port.and_then(|p| u16::try_from(p).ok()).unwrap_or(0);
+            out.push(PinnedPeer {
+                node_id: id,
+                name,
+                trust,
+                address,
+                api_port,
+                inference_port,
+            });
+        }
+        Ok(out)
     }
 
     /// Nodes whose trust was explicitly set (trusted, paired or revoked).

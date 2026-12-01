@@ -216,7 +216,6 @@ impl GatewayAuth {
         };
         // With auth on and no key configured, nothing can authenticate.
         constant_time_eq(self.api_key.as_deref(), provided)
-            || constant_time_eq(self.admin_key.as_deref(), provided)
     }
 
     pub fn check_admin_key(&self, provided: Option<&str>) -> bool {
@@ -230,20 +229,17 @@ impl GatewayAuth {
     }
 }
 
-/// Compare a configured secret with a supplied one without leaking its value
-/// through timing. Only the length is revealed.
+/// Compare a configured secret with a supplied one.
+///
+/// Both sides are hashed first so the compare does not return early on the
+/// secret's length. A missing configured key never matches.
 fn constant_time_eq(expected: Option<&str>, provided: &str) -> bool {
     let Some(expected) = expected else {
         return false;
     };
-    if expected.len() != provided.len() {
-        return false;
-    }
-    expected
-        .bytes()
-        .zip(provided.bytes())
-        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-        == 0
+    let left = Sha256::digest(expected.as_bytes());
+    let right = Sha256::digest(provided.as_bytes());
+    left.iter().zip(right.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
 #[cfg(test)]
@@ -279,6 +275,7 @@ mod tests {
         assert!(!auth.check_api_key(None));
         assert!(!auth.check_api_key(Some("wrong")));
         assert!(auth.check_api_key(Some("abc")));
+        assert!(!auth.check_api_key(Some("admin")));
         assert!(!auth.check_admin_key(Some("abc")));
         assert!(auth.check_admin_key(Some("admin")));
     }

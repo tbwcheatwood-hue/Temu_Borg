@@ -1,6 +1,7 @@
 //! TOML-based swarm configuration with validation.
 
 use anyhow::{Context, Result};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::net::SocketAddr;
@@ -16,6 +17,55 @@ pub struct Config {
     pub vram: VramConfig,
     pub auth: AuthConfig,
     pub hardware: HardwareConfig,
+    /// Optional llama.cpp backend. Off unless `llama.enabled` is true.
+    #[serde(default)]
+    pub llama: LlamaConfig,
+}
+
+/// Optional llama.cpp server. This is not LM Studio. Every flag stays off
+/// until the binary is present and a real measurement or trusted RPC peer exists.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlamaConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// `llama-server` binary. Empty means search `PATH`.
+    #[serde(default)]
+    pub server_bin: Option<String>,
+    /// `rpc-server` binary. Empty means search `PATH`.
+    #[serde(default)]
+    pub rpc_bin: Option<String>,
+    /// Port this node listens on with `rpc-server`. `0` does not listen.
+    #[serde(default)]
+    pub rpc_port: u16,
+    /// OpenAI-compatible port for a locally launched `llama-server`.
+    #[serde(default = "default_llama_port")]
+    pub listen_port: u16,
+    /// Local draft GGUF for speculative decoding. Ignored until a measured
+    /// tokens/sec benefit has been recorded from a real completion.
+    #[serde(default)]
+    pub draft_model: Option<String>,
+    /// Directory that may contain `.gguf` files llama-server is allowed to open.
+    /// Required when `enabled` is true. Paths outside it stay on LM Studio.
+    #[serde(default)]
+    pub model_dir: Option<String>,
+}
+
+fn default_llama_port() -> u16 {
+    18080
+}
+
+impl Default for LlamaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            server_bin: None,
+            rpc_bin: None,
+            rpc_port: 0,
+            listen_port: default_llama_port(),
+            draft_model: None,
+            model_dir: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,6 +74,14 @@ pub struct NodeConfig {
     /// Where the SQLite store lives. Defaults to the user's data directory.
     #[serde(default)]
     pub data_dir: Option<String>,
+    /// Port LM Studio listens on for this machine. Advertised in the beacon
+    /// and used for local inference. Peers use the port from their beacon.
+    #[serde(default = "default_inference_port")]
+    pub inference_port: u16,
+}
+
+fn default_inference_port() -> u16 {
+    1234
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,6 +89,19 @@ pub struct GatewayConfig {
     pub bind_addr: SocketAddr,
     pub request_timeout_secs: u64,
     pub max_request_body_bytes: usize,
+    /// Requests per second per client IP on `/v1`. `0` disables the limiter.
+    #[serde(default)]
+    pub rate_limit_rps: u32,
+    /// PEM certificate. Must be set together with `tls_key`, or both empty.
+    #[serde(default)]
+    pub tls_cert: Option<String>,
+    /// PEM private key. Must be set together with `tls_cert`, or both empty.
+    #[serde(default)]
+    pub tls_key: Option<String>,
+    /// Plaintext on a non-loopback address refuses to start unless this is set.
+    /// New configs leave it false and bind `127.0.0.1`.
+    #[serde(default)]
+    pub allow_plaintext_lan: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +110,20 @@ pub struct DiscoveryConfig {
     pub broadcast_port: u16,
     pub broadcast_interval_secs: u64,
     pub peer_timeout_secs: u64,
+    /// TCP link probe timeout. The probe runs once per new peer address.
+    #[serde(default = "default_probe_timeout_ms")]
+    pub probe_timeout_ms: u64,
+    /// Browse and advertise `_lm-swarm._tcp` in addition to UDP.
+    #[serde(default)]
+    pub mdns: bool,
+    /// `ip:port` gateway addresses for peers UDP cannot reach. Port is the
+    /// peer's gateway port (`gateway.bind_addr`), not the UDP beacon port.
+    #[serde(default)]
+    pub manual_peers: Vec<String>,
+}
+
+fn default_probe_timeout_ms() -> u64 {
+    3_000
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,7 +203,9 @@ pub struct VramConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthConfig {
     pub enabled: bool,
+    #[serde(default)]
     pub gateway_api_key: Option<String>,
+    #[serde(default)]
     pub admin_api_key: Option<String>,
     pub trusted_nodes: Vec<String>,
 }
@@ -134,17 +221,25 @@ impl Default for Config {
             node: NodeConfig {
                 name: hostname::get().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|_| "lm-swarm-node".to_string()),
                 data_dir: None,
+                inference_port: default_inference_port(),
             },
             gateway: GatewayConfig {
-                bind_addr: "0.0.0.0:8080".parse().unwrap(),
+                bind_addr: "127.0.0.1:8080".parse().unwrap(),
                 request_timeout_secs: 300,
                 max_request_body_bytes: 16 * 1024 * 1024,
+                rate_limit_rps: 0,
+                tls_cert: None,
+                tls_key: None,
+                allow_plaintext_lan: false,
             },
             discovery: DiscoveryConfig {
                 enabled: true,
                 broadcast_port: 9101,
                 broadcast_interval_secs: 5,
                 peer_timeout_secs: 30,
+                probe_timeout_ms: default_probe_timeout_ms(),
+                mdns: false,
+                manual_peers: Vec::new(),
             },
             scheduling: SchedulingConfig {
                 profile: SchedulingProfile::Balanced,
@@ -158,12 +253,13 @@ impl Default for Config {
                 unload_timeout_secs: 120,
             },
             auth: AuthConfig {
-                enabled: false,
+                enabled: true,
                 gateway_api_key: None,
                 admin_api_key: None,
                 trusted_nodes: Vec::new(),
             },
             hardware: HardwareConfig { telemetry_interval_ms: 1000 },
+            llama: LlamaConfig::default(),
         }
     }
 }
@@ -173,21 +269,28 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let text = fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
-        let cfg: Config = toml::from_str(&text)
-            .with_context(|| format!("parsing config {}", path.display()))?;
+        Self::load_str(&text).with_context(|| format!("parsing config {}", path.display()))
+    }
+
+    pub fn load_str(text: &str) -> Result<Self> {
+        let cfg: Config = toml::from_str(text).context("parsing config")?;
         cfg.validate()?;
         Ok(cfg)
     }
 
-    /// Write default configuration to a TOML file.
+    /// Write a new config. Auth is on, both keys are random, and the gateway
+    /// binds to loopback. The file is mode 0600 so the keys are not world-readable.
     pub fn write_default(path: &Path) -> Result<()> {
-        let cfg = Config::default();
+        let mut cfg = Config::default();
+        cfg.auth.gateway_api_key = Some(random_api_key());
+        cfg.auth.admin_api_key = Some(random_api_key());
         let text = toml::to_string_pretty(&cfg)
             .context("serializing default config")?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).context("creating config directory")?;
         }
         fs::write(path, text).context("writing config file")?;
+        restrict_config_file(path)?;
         Ok(())
     }
 
@@ -210,13 +313,101 @@ impl Config {
         if self.gateway.request_timeout_secs == 0 {
             anyhow::bail!("gateway.request_timeout_secs must be > 0");
         }
+        if self.discovery.probe_timeout_ms == 0 {
+            anyhow::bail!("discovery.probe_timeout_ms must be > 0");
+        }
+        for peer in &self.discovery.manual_peers {
+            parse_manual_peer(peer).with_context(|| format!("discovery.manual_peers entry '{peer}'"))?;
+        }
+        validate_tls(self.gateway.tls_cert.as_deref(), self.gateway.tls_key.as_deref())?;
+        let tls_on = self
+            .gateway
+            .tls_cert
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && self
+                .gateway
+                .tls_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        if !tls_on && !self.gateway.bind_addr.ip().is_loopback() && !self.gateway.allow_plaintext_lan {
+            anyhow::bail!(
+                "gateway.bind_addr {} is not loopback and TLS is off; set gateway.allow_plaintext_lan = true to serve plaintext on the LAN",
+                self.gateway.bind_addr
+            );
+        }
         // Auth with no key configured would lock out every client; refuse to start instead.
         if self.auth.enabled
-            && self.auth.gateway_api_key.as_deref().is_none_or(str::is_empty)
+            && (self.auth.gateway_api_key.as_deref().is_none_or(str::is_empty)
+                || self.auth.admin_api_key.as_deref().is_none_or(str::is_empty))
         {
-            anyhow::bail!("auth.enabled requires a non-empty auth.gateway_api_key");
+            anyhow::bail!(
+                "auth.enabled requires non-empty auth.gateway_api_key and auth.admin_api_key"
+            );
+        }
+        if self.llama.enabled {
+            match self.llama.model_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(dir) if Path::new(dir).is_dir() => {}
+                _ => anyhow::bail!("llama.enabled requires llama.model_dir to be an existing directory"),
+            }
         }
         Ok(())
+    }
+}
+
+fn random_api_key() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+fn restrict_config_file(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(path).context("reading config file mode")?.permissions();
+        perms.set_mode(0o600);
+        fs::set_permissions(path, perms).context("restricting config file to owner read/write")?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// `ip:port` where the port is the peer's gateway port.
+pub fn parse_manual_peer(value: &str) -> Result<SocketAddr> {
+    let addr: SocketAddr = value
+        .parse()
+        .with_context(|| format!("expected ip:port, got '{value}'"))?;
+    if addr.ip().is_unspecified() {
+        anyhow::bail!("manual peer address must be a specific ip, not {addr}");
+    }
+    if addr.port() == 0 {
+        anyhow::bail!("manual peer port must not be 0");
+    }
+    Ok(addr)
+}
+
+/// Both TLS paths empty means plaintext. One path, or a missing file, refuses to start.
+pub fn validate_tls(cert: Option<&str>, key: Option<&str>) -> Result<()> {
+    let cert = cert.map(str::trim).filter(|s| !s.is_empty());
+    let key = key.map(str::trim).filter(|s| !s.is_empty());
+    match (cert, key) {
+        (None, None) => Ok(()),
+        (Some(_), None) | (None, Some(_)) => {
+            anyhow::bail!("gateway.tls_cert and gateway.tls_key must both be set, or both be empty");
+        }
+        (Some(cert), Some(key)) => {
+            if !Path::new(cert).is_file() {
+                anyhow::bail!("gateway.tls_cert is not a readable file: {cert}");
+            }
+            if !Path::new(key).is_file() {
+                anyhow::bail!("gateway.tls_key is not a readable file: {key}");
+            }
+            Ok(())
+        }
     }
 }
 
@@ -246,5 +437,102 @@ mod tests {
         Config::write_default(&path).unwrap();
         let loaded = Config::load(&path).unwrap();
         assert!(!loaded.node.name.is_empty());
+        assert_eq!(loaded.gateway.bind_addr.to_string(), "127.0.0.1:8080");
+        assert!(loaded.auth.enabled);
+        let gateway_key = loaded.auth.gateway_api_key.as_deref().unwrap_or("");
+        let admin_key = loaded.auth.admin_api_key.as_deref().unwrap_or("");
+        assert_eq!(gateway_key.len(), 64);
+        assert_eq!(admin_key.len(), 64);
+        assert_ne!(gateway_key, admin_key);
+        assert_eq!(loaded.gateway.rate_limit_rps, 0);
+        assert!(loaded.gateway.tls_cert.is_none());
+        assert!(!loaded.discovery.mdns);
+        assert!(!loaded.llama.enabled);
+        assert_eq!(loaded.node.inference_port, 1234);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn older_config_without_new_keys_still_loads() {
+        let toml = r#"
+[node]
+name = "n"
+[gateway]
+bind_addr = "127.0.0.1:8080"
+request_timeout_secs = 30
+max_request_body_bytes = 1024
+[discovery]
+enabled = true
+broadcast_port = 9101
+broadcast_interval_secs = 5
+peer_timeout_secs = 30
+[scheduling]
+profile = "balanced"
+concurrency_limit_per_node = 1
+excluded_nodes = []
+manual_priorities = []
+[vram]
+safety_margin_bytes = 1
+load_timeout_secs = 10
+unload_timeout_secs = 10
+[auth]
+enabled = false
+trusted_nodes = []
+[hardware]
+telemetry_interval_ms = 1000
+"#;
+        let cfg = Config::load_str(toml).unwrap();
+        assert_eq!(cfg.gateway.rate_limit_rps, 0);
+        assert!(cfg.discovery.manual_peers.is_empty());
+        assert!(!cfg.llama.enabled);
+    }
+
+    #[test]
+    fn tls_fails_closed_when_misconfigured() {
+        let mut cfg = Config::default();
+        assert!(validate_tls(None, None).is_ok());
+        cfg.gateway.tls_cert = Some("missing-cert.pem".into());
+        assert!(cfg.validate().is_err());
+        cfg.gateway.tls_key = Some("missing-key.pem".into());
+        assert!(cfg.validate().is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let cert = dir.path().join("cert.pem");
+        let key = dir.path().join("key.pem");
+        std::fs::write(&cert, b"cert").unwrap();
+        std::fs::write(&key, b"key").unwrap();
+        cfg.gateway.tls_cert = Some(cert.display().to_string());
+        cfg.gateway.tls_key = Some(key.display().to_string());
+        cfg.auth.gateway_api_key = Some("gateway-key".into());
+        cfg.auth.admin_api_key = Some("admin-key".into());
+        assert!(cfg.validate().is_ok());
+        cfg.auth.admin_api_key = None;
+        assert!(cfg.validate().is_err());
+        let model_dir = dir.path().join("models");
+        std::fs::create_dir(&model_dir).unwrap();
+        cfg.auth.admin_api_key = Some("admin-key".into());
+        cfg.llama.enabled = true;
+        assert!(cfg.validate().is_err());
+        cfg.llama.model_dir = Some(model_dir.display().to_string());
+        assert!(cfg.validate().is_ok());
+        cfg.llama.enabled = false;
+        cfg.gateway.tls_cert = None;
+        cfg.gateway.tls_key = None;
+        cfg.gateway.bind_addr = "0.0.0.0:8080".parse().unwrap();
+        assert!(cfg.validate().is_err());
+        cfg.gateway.allow_plaintext_lan = true;
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn manual_peer_requires_an_ip_and_port() {
+        assert!(parse_manual_peer("10.1.2.3:8080").is_ok());
+        assert!(parse_manual_peer("10.1.2.3:9100").is_ok());
+        assert!(parse_manual_peer("peer.local:8080").is_err());
+        assert!(parse_manual_peer("0.0.0.0:8080").is_err());
+        assert!(parse_manual_peer("10.1.2.3:0").is_err());
     }
 }

@@ -26,6 +26,20 @@ const MAX_BEACON_AGE: Duration = Duration::from_secs(120);
 /// One datagram at a time; large model inventories fit comfortably.
 const RECV_BUFFER: usize = 64 * 1024;
 
+fn default_inference_port() -> u16 {
+    1234
+}
+
+/// Which signed shape produced this beacon. Older peers omit fields that were
+/// added later; verification has to use the shape that was actually signed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum BeaconWire {
+    #[default]
+    Current,
+    WithoutInferencePort,
+    WithoutRpcPort,
+}
+
 /// UDP discovery beacon payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Beacon {
@@ -39,10 +53,19 @@ pub struct Beacon {
     pub gpu_vendor: Option<String>,
     pub vram_total_bytes: Option<u64>,
     pub vram_used_bytes: Option<u64>,
+    /// llama.cpp `rpc-server` port. `0` means this node is not serving RPC.
+    #[serde(default)]
+    pub rpc_port: u16,
+    /// LM Studio port. Missing on an older beacon means 1234.
+    #[serde(default = "default_inference_port")]
+    pub inference_port: u16,
     pub timestamp: i64,
     /// Hex Ed25519 signature over the canonical JSON of every other field
     /// (with `sig` empty).
     pub sig: String,
+    /// Set from the JSON that arrived. In-memory beacons use the current shape.
+    #[serde(skip)]
+    wire: BeaconWire,
 }
 
 impl Beacon {
@@ -51,13 +74,30 @@ impl Beacon {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        Ok(serde_json::from_slice(bytes)?)
+        let value: serde_json::Value = serde_json::from_slice(bytes)?;
+        let mut beacon: Self = serde_json::from_value(value.clone())?;
+        let has_rpc = value.get("rpc_port").is_some();
+        let has_inference = value.get("inference_port").is_some();
+        beacon.wire = if !has_rpc {
+            BeaconWire::WithoutRpcPort
+        } else if !has_inference {
+            BeaconWire::WithoutInferencePort
+        } else {
+            BeaconWire::Current
+        };
+        Ok(beacon)
     }
 
     fn signing_bytes(&self) -> Result<Vec<u8>> {
-        let mut unsigned = self.clone();
-        unsigned.sig.clear();
-        Ok(serde_json::to_vec(&unsigned)?)
+        match self.wire {
+            BeaconWire::Current => {
+                let mut unsigned = self.clone();
+                unsigned.sig.clear();
+                Ok(serde_json::to_vec(&unsigned)?)
+            }
+            BeaconWire::WithoutInferencePort => Ok(serde_json::to_vec(&self.legacy_inference(""))?),
+            BeaconWire::WithoutRpcPort => Ok(serde_json::to_vec(&self.legacy_rpc(""))?),
+        }
     }
 
     /// Sign this beacon in place.
@@ -76,7 +116,71 @@ impl Beacon {
             .map(|id| verify_signed(&id, &self.pub_key, &self.sig, &bytes))
             .unwrap_or(false)
     }
+
+    fn legacy_inference<'a>(&'a self, sig: &'a str) -> BeaconWithoutInference<'a> {
+        BeaconWithoutInference {
+            node_id: &self.node_id,
+            pub_key: &self.pub_key,
+            name: &self.name,
+            api_port: self.api_port,
+            models: &self.models,
+            gpu_vendor: self.gpu_vendor.as_deref(),
+            vram_total_bytes: self.vram_total_bytes,
+            vram_used_bytes: self.vram_used_bytes,
+            rpc_port: self.rpc_port,
+            timestamp: self.timestamp,
+            sig,
+        }
+    }
+
+    fn legacy_rpc<'a>(&'a self, sig: &'a str) -> BeaconWithoutRpc<'a> {
+        BeaconWithoutRpc {
+            node_id: &self.node_id,
+            pub_key: &self.pub_key,
+            name: &self.name,
+            api_port: self.api_port,
+            models: &self.models,
+            gpu_vendor: self.gpu_vendor.as_deref(),
+            vram_total_bytes: self.vram_total_bytes,
+            vram_used_bytes: self.vram_used_bytes,
+            timestamp: self.timestamp,
+            sig,
+        }
+    }
 }
+
+/// Signed shape from before `inference_port` was added. Field order is the
+/// order those builds signed.
+#[derive(Serialize)]
+struct BeaconWithoutInference<'a> {
+    node_id: &'a str,
+    pub_key: &'a str,
+    name: &'a str,
+    api_port: u16,
+    models: &'a [String],
+    gpu_vendor: Option<&'a str>,
+    vram_total_bytes: Option<u64>,
+    vram_used_bytes: Option<u64>,
+    rpc_port: u16,
+    timestamp: i64,
+    sig: &'a str,
+}
+
+/// Signed shape from before `rpc_port` was added.
+#[derive(Serialize)]
+struct BeaconWithoutRpc<'a> {
+    node_id: &'a str,
+    pub_key: &'a str,
+    name: &'a str,
+    api_port: u16,
+    models: &'a [String],
+    gpu_vendor: Option<&'a str>,
+    vram_total_bytes: Option<u64>,
+    vram_used_bytes: Option<u64>,
+    timestamp: i64,
+    sig: &'a str,
+}
+
 
 /// A discovered peer.
 #[derive(Debug, Clone)]
@@ -87,6 +191,14 @@ pub struct PeerInfo {
     pub address: IpAddr,
     pub api_port: u16,
     pub models: Vec<String>,
+    pub gpu_vendor: Option<String>,
+    pub vram_total_bytes: Option<u64>,
+    pub vram_used_bytes: Option<u64>,
+    pub rpc_port: u16,
+    /// LM Studio port taken from the signed beacon. `0` is treated as 1234.
+    pub inference_port: u16,
+    /// Signature of the beacon that produced this peer. A repeat is a replay.
+    pub sig: String,
     pub last_seen: Instant,
 }
 
@@ -148,11 +260,21 @@ impl UdpDiscovery {
     }
 
     /// Run the discovery loop: send beacons and process incoming packets.
-    pub async fn run(mut self, tx: tokio::sync::mpsc::UnboundedSender<DiscoveryEvent>) {
+    pub async fn run(
+        mut self,
+        tx: tokio::sync::mpsc::UnboundedSender<DiscoveryEvent>,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) {
         let mut interval = tokio::time::interval(self.broadcast_interval);
         let mut buf = vec![0u8; RECV_BUFFER];
         loop {
             tokio::select! {
+                biased;
+                result = shutdown.changed() => {
+                    if result.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
                 _ = interval.tick() => {
                     if let Some(beacon) = (self.build_beacon)() {
                         if let Err(e) = self.send_beacon(&beacon).await {
@@ -230,6 +352,11 @@ impl UdpDiscovery {
                 || p.api_port != beacon.api_port
                 || p.name != beacon.name
                 || p.models != beacon.models
+                || p.gpu_vendor != beacon.gpu_vendor
+                || p.vram_total_bytes != beacon.vram_total_bytes
+                || p.vram_used_bytes != beacon.vram_used_bytes
+                || p.rpc_port != beacon.rpc_port
+                || p.inference_port != beacon.inference_port
         });
         let peer = PeerInfo {
             node_id,
@@ -237,6 +364,12 @@ impl UdpDiscovery {
             address,
             api_port: beacon.api_port,
             models: beacon.models,
+            gpu_vendor: beacon.gpu_vendor,
+            vram_total_bytes: beacon.vram_total_bytes,
+            vram_used_bytes: beacon.vram_used_bytes,
+            rpc_port: beacon.rpc_port,
+            inference_port: beacon.inference_port,
+            sig: beacon.sig.clone(),
             last_seen: Instant::now(),
         };
         self.peers.insert(node_id, peer.clone());
@@ -273,6 +406,8 @@ pub fn build_own_beacon(
     gpu_vendor: Option<String>,
     vram_total: Option<u64>,
     vram_used: Option<u64>,
+    rpc_port: u16,
+    inference_port: u16,
     signing_key: &SigningKey,
 ) -> Result<Beacon> {
     let mut beacon = Beacon {
@@ -284,20 +419,46 @@ pub fn build_own_beacon(
         gpu_vendor,
         vram_total_bytes: vram_total,
         vram_used_bytes: vram_used,
+        rpc_port,
+        inference_port,
         timestamp: chrono::Utc::now().timestamp(),
         sig: String::new(),
+        wire: BeaconWire::Current,
     };
     beacon.sign(signing_key)?;
     Ok(beacon)
+}
+
+/// A beacon is a peer only when its signature checks out. The address is the
+/// one the packet or connection was observed on, never a field inside the beacon.
+pub fn peer_from_verified_beacon(beacon: &Beacon, observed: IpAddr) -> Option<PeerInfo> {
+    if observed.is_unspecified() || !beacon.verify() {
+        return None;
+    }
+    let node_id = NodeId::try_from(beacon.node_id.as_str()).ok()?;
+    Some(PeerInfo {
+        node_id,
+        name: beacon.name.clone(),
+        address: observed,
+        api_port: beacon.api_port,
+        models: beacon.models.clone(),
+        gpu_vendor: beacon.gpu_vendor.clone(),
+        vram_total_bytes: beacon.vram_total_bytes,
+        vram_used_bytes: beacon.vram_used_bytes,
+        rpc_port: beacon.rpc_port,
+        inference_port: beacon.inference_port,
+        sig: beacon.sig.clone(),
+        last_seen: Instant::now(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::identity::NodeIdentity;
-    use std::net::Ipv4Addr;
+    use std::net::IpAddr;
 
-    fn signed_beacon(ident: &NodeIdentity, addr: &str) -> Beacon {
+    fn signed_beacon(ident: &NodeIdentity, _addr: &str) -> Beacon {
         build_own_beacon(
             ident.id(),
             ident.public_key_hex(),
@@ -307,6 +468,8 @@ mod tests {
             Some("nvidia".into()),
             Some(8_000_000_000),
             Some(1_000_000_000),
+            0,
+            1234,
             &ident.signing_key().unwrap(),
         )
         .unwrap()
@@ -352,6 +515,12 @@ mod tests {
             address: addr,
             api_port: 8080,
             models: vec![],
+            gpu_vendor: None,
+            vram_total_bytes: None,
+            vram_used_bytes: None,
+            rpc_port: 0,
+            inference_port: 1234,
+            sig: "peer-expiry".into(),
             last_seen: Instant::now() - Duration::from_secs(60),
         };
         assert!(p.expired(Duration::from_secs(30)));
@@ -365,5 +534,34 @@ mod tests {
         let b = signed_beacon(&ident, "10.0.0.1:9100");
         assert_eq!(b.name, "alpha");
         assert_eq!(b.api_port, 8080);
+    }
+
+    #[test]
+    fn verified_beacon_uses_the_observed_address_only() {
+        let ident = NodeIdentity::generate("alpha".into()).unwrap();
+        let beacon = signed_beacon(&ident, "10.0.0.5:9100");
+        let observed: IpAddr = "192.168.9.9".parse().unwrap();
+        let peer = peer_from_verified_beacon(&beacon, observed).unwrap();
+        assert_eq!(peer.address, observed);
+        assert_eq!(peer.vram_total_bytes, Some(8_000_000_000));
+        assert!(peer_from_verified_beacon(&beacon, "0.0.0.0".parse().unwrap()).is_none());
+        let mut tampered = beacon.clone();
+        tampered.name = "nope".into();
+        assert!(peer_from_verified_beacon(&tampered, observed).is_none());
+    }
+
+    #[test]
+    fn an_older_beacon_without_inference_port_still_verifies_as_1234() {
+        let ident = NodeIdentity::generate("old".into()).unwrap();
+        let mut beacon = signed_beacon(&ident, "10.0.0.5:9100");
+        beacon.wire = BeaconWire::WithoutInferencePort;
+        beacon.sign(&ident.signing_key().unwrap()).unwrap();
+        let bytes = serde_json::to_vec(&beacon.legacy_inference(&beacon.sig)).unwrap();
+        assert!(!bytes.windows(15).any(|w| w == b"inference_port"));
+        let parsed = Beacon::from_bytes(&bytes).unwrap();
+        assert!(parsed.verify());
+        assert_eq!(parsed.inference_port, 1234);
+        let peer = peer_from_verified_beacon(&parsed, "10.1.1.1".parse().unwrap()).unwrap();
+        assert_eq!(peer.inference_port, 1234);
     }
 }

@@ -113,6 +113,29 @@ impl ProxyClient {
         Ok(response.into_body())
     }
 
+    /// Forward an embeddings request unchanged and return the upstream JSON.
+    /// This never builds a vector of its own.
+    pub async fn embeddings(
+        &self,
+        target: &RouteTarget,
+        req: &ChatCompletionRequest,
+    ) -> LmsResult<serde_json::Value> {
+        let url = format!("{}/v1/embeddings", target.inference_addr);
+        let resp = self
+            .client
+            .post(&url)
+            .json(req)
+            .send()
+            .await
+            .map_err(|e| LmsError::Unavailable(format!("embeddings proxy failed: {e}")))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(LmsError::ApiError(status.as_u16(), text));
+        }
+        serde_json::from_str(&text).map_err(|e| LmsError::CliError(format!("parse: {e}")))
+    }
+
     /// Request body with `stream` forced to the mode the caller selected.
     fn body(req: &ChatCompletionRequest, stream: bool) -> ChatCompletionRequest {
         let mut body = req.clone();
@@ -142,5 +165,40 @@ mod tests {
         assert_eq!(non_stream["seed"], 7);
         // The caller's value is left untouched.
         assert_eq!(req["stream"], serde_json::json!(true));
+    }
+
+    #[tokio::test]
+    async fn embeddings_proxy_returns_upstream_json_and_does_not_invent_vectors() {
+        let app = axum::Router::new().route(
+            "/v1/embeddings",
+            axum::routing::post(|body: axum::Json<serde_json::Value>| async move {
+                assert_eq!(body["model"], "embed");
+                axum::Json(serde_json::json!({
+                    "object": "list",
+                    "data": [{ "embedding": [0.25, 0.5], "index": 0 }]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let proxy = ProxyClient::new(Duration::from_secs(5));
+        let target = RouteTarget {
+            node_id: crate::identity::NodeId::from_bytes([1u8; 32]),
+            inference_addr: format!("http://{addr}"),
+            api_addr: addr,
+            model: "embed".into(),
+            mode: crate::data::routing::RoutingMode::ModelAffinity,
+            score: 1.0,
+            reason: "test".into(),
+        };
+        let got = proxy
+            .embeddings(&target, &serde_json::json!({"model": "embed", "input": "hi"}))
+            .await
+            .unwrap();
+        assert_eq!(got["data"][0]["embedding"][0], 0.25);
+        assert_eq!(got["data"][0]["embedding"].as_array().unwrap().len(), 2);
     }
 }

@@ -269,6 +269,44 @@ impl ModelRegistry {
         entries
     }
 
+    /// Tag `model` with `role` so `swarm/<role>` resolves to it.
+    pub fn assign_role(&mut self, role: &str, model: &str) -> Result<(), String> {
+        if !self.models.contains_key(model) {
+            return Err(format!("unknown model {model}"));
+        }
+        if let Some(entry) = self.models.get_mut(model) {
+            if !entry.roles.iter().any(|r| r == role) {
+                entry.roles.push(role.to_string());
+            }
+        }
+        let list = self.role_models.entry(role.to_string()).or_default();
+        if !list.contains(&model.to_string()) {
+            list.push(model.to_string());
+        }
+        self.role_selection.insert(
+            role.to_string(),
+            RoleSelection {
+                role: role.to_string(),
+                capability_hint: None,
+                priority: 0,
+                preferred_models: vec![model.to_string()],
+                excluded_models: Vec::new(),
+            },
+        );
+        Ok(())
+    }
+
+    pub fn clear_role(&mut self, role: &str) {
+        self.role_selection.remove(role);
+        if let Some(ids) = self.role_models.remove(role) {
+            for id in ids {
+                if let Some(entry) = self.models.get_mut(&id) {
+                    entry.roles.retain(|r| r != role);
+                }
+            }
+        }
+    }
+
     pub fn estimate_memory_for_node(&self, _node_id: &NodeId, model_id: &str) -> Option<u64> {
         self.models.get(model_id).and_then(|m| m.memory_requirement_bytes)
     }
@@ -335,5 +373,16 @@ mod tests {
         let ids: Vec<&str> = cands.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["a", "b"]);
         assert!(!ids.contains(&"c"));
+    }
+
+    #[test]
+    fn assign_role_resolves_swarm_alias_and_rejects_unknown_models() {
+        let mut reg = ModelRegistry::new();
+        reg.upsert(ModelEntry::new("llama".into(), "Llama".into()));
+        assert!(reg.assign_role("coder", "missing").is_err());
+        reg.assign_role("coder", "llama").unwrap();
+        assert_eq!(reg.candidates_for_role("coder")[0].id, "llama");
+        reg.clear_role("coder");
+        assert!(reg.candidates_for_role("coder").is_empty());
     }
 }

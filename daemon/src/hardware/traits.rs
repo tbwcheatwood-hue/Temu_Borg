@@ -68,11 +68,16 @@ pub struct LinkSample {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum LinkClass {
+    #[serde(rename = "10GbE")]
     TenGbE,
+    #[serde(rename = "2.5GbE")]
     G2_5,
+    #[serde(rename = "1GbE")]
     GigE,
+    #[serde(rename = "Wi-Fi")]
     Wifi,
     #[default]
+    #[serde(rename = "other")]
     Other,
 }
 

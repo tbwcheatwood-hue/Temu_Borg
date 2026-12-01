@@ -1,22 +1,34 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   ApiError,
+  assignRole,
   chatCompletion,
+  clearRole,
   endpointUrl,
+  getAdminKey,
   getApiKey,
   health,
   listModels,
   listNodes,
+  setAdminKey,
   setApiKey,
   setTrust,
+  telemetryUrl,
   type ModelInfo,
   type NodeInfo,
 } from "./lib/api";
 
 const AUTO_MODEL = "(auto: first loaded)";
 
+function formatVram(used: number | null, total: number | null): string {
+  if (total == null) return "VRAM unknown";
+  const gib = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+  return used == null ? gib(total) : `${gib(used)} / ${gib(total)}`;
+}
+
 export default function App() {
   const [apiKey, setApiKeyState] = useState(getApiKey);
+  const [adminKey, setAdminKeyState] = useState(getAdminKey);
   const [status, setStatus] = useState("checking…");
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [nodes, setNodes] = useState<NodeInfo[] | null>(null);
@@ -25,6 +37,26 @@ export default function App() {
   const [output, setOutput] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [role, setRole] = useState("coder");
+  const [roleModel, setRoleModel] = useState("");
+
+  const applyTelemetry = useCallback((frame: { node_id?: string; hardware?: { gpus?: { vram_total_bytes?: number | null; vram_used_bytes?: number | null }[] }; link?: { class?: string } | null }) => {
+    if (!frame.node_id) return;
+    const gpu = frame.hardware?.gpus?.[0];
+    setNodes((current) => {
+      if (!current) return current;
+      return current.map((node) =>
+        node.node_id === frame.node_id
+          ? {
+              ...node,
+              vram_total_bytes: gpu?.vram_total_bytes ?? node.vram_total_bytes,
+              vram_used_bytes: gpu?.vram_used_bytes ?? node.vram_used_bytes,
+              link_class: frame.link?.class ?? node.link_class,
+            }
+          : node,
+      );
+    });
+  }, []);
 
   const refreshModels = useCallback(async () => {
     try {
@@ -48,12 +80,25 @@ export default function App() {
     void refreshModels();
     const healthTimer = setInterval(poll, 10_000);
     const modelTimer = setInterval(refreshModels, 5_000);
+    const ws = new WebSocket(telemetryUrl());
+    ws.onopen = () => {
+      const key = getApiKey();
+      if (key) ws.send(JSON.stringify({ api_key: key }));
+    };
+    ws.onmessage = (event) => {
+      try {
+        applyTelemetry(JSON.parse(event.data));
+      } catch {
+        // ignore a malformed sample
+      }
+    };
     return () => {
       cancelled = true;
       clearInterval(healthTimer);
       clearInterval(modelTimer);
+      ws.close();
     };
-  }, [refreshModels]);
+  }, [refreshModels, apiKey, applyTelemetry]);
 
   const refreshNodes = async () => {
     try {
@@ -91,9 +136,18 @@ export default function App() {
     }
   };
 
-  const change = async (nodeId: string, trust: "trusted" | "revoked") => {
+  const saveRole = async () => {
     try {
-      await setTrust(nodeId, trust);
+      await assignRole(role.trim(), roleModel.trim());
+      setError("");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const change = async (nodeId: string, trust: "trusted" | "revoked", acceptMove = false) => {
+    try {
+      await setTrust(nodeId, trust, acceptMove);
       await refreshNodes();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -102,76 +156,91 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col text-sm">
-      <header className="flex items-center gap-4 px-6 py-3 border-b border-border">
+      <header className="flex flex-wrap items-center gap-4 px-6 py-3 border-b border-border">
         <h1 className="font-semibold tracking-wide">Temu Borg</h1>
-        <span className={`text-xs px-2 py-0.5 rounded border ${status.startsWith("ok") ? "text-sage border-sage/40" : "text-ef4444 border-ef4444/40"}`}>
-          {status}
-        </span>
+        <span className={`pill text-xs px-2 py-0.5 ${status.startsWith("ok") ? "" : "pill-alert"}`}>{status}</span>
         <span className="ml-auto text-xs text-muted">
-          endpoint <code className="text-lavender">{endpointUrl()}</code>
+          endpoint <code className="text-foreground">{endpointUrl()}</code>
         </span>
         <input
           type="password"
-          placeholder="API key"
+          placeholder="gateway key"
+          aria-label="gateway key"
           value={apiKey}
           onChange={(e) => {
             setApiKeyState(e.target.value.trim());
             setApiKey(e.target.value.trim());
             void refreshModels();
           }}
-          className="w-56 px-2 py-1 bg-surface border border-border rounded text-xs"
+          className="field w-44 px-2 py-1 text-xs"
+        />
+        <input
+          type="password"
+          placeholder="admin key"
+          aria-label="admin key"
+          value={adminKey}
+          onChange={(e) => {
+            setAdminKeyState(e.target.value.trim());
+            setAdminKey(e.target.value.trim());
+          }}
+          className="field w-44 px-2 py-1 text-xs"
         />
       </header>
 
-      <main className="flex-1 grid grid-cols-[320px_1fr] gap-6 p-6">
+      <main className="flex-1 grid grid-cols-1 lg:grid-cols-[320px_1fr] gap-6 p-6">
         <aside className="space-y-4">
-          <section className="bg-surface border border-border rounded p-4">
+          <section className="panel p-4">
             <h2 className="text-xs uppercase tracking-wider text-muted mb-2">Models ({models.length})</h2>
             <ul className="max-h-72 overflow-y-auto space-y-1 font-mono text-xs">
               {models.map((m) => (
-                <li key={m.id} className="flex items-center gap-2">
-                  <span
-                    className={`w-2 h-2 rounded-full shrink-0 ${m.loaded ? "bg-sage" : "bg-charcoal border border-border"}`}
-                    title={m.loaded ? "loaded" : "not loaded"}
-                  />
+                <li key={m.id} className="model-row flex items-center gap-2 px-1 py-0.5">
+                  <span className={m.loaded ? "dot dot-on" : "dot"} title={m.loaded ? "loaded" : "not loaded"} />
                   <span className="truncate" title={m.id}>
                     {m.id}
                   </span>
-                  {!m.local && <span className="ml-auto text-[10px] text-copper">peer</span>}
+                  {!m.local && <span className="ml-auto text-[10px] text-muted">peer</span>}
                 </li>
               ))}
               {models.length === 0 && <li className="text-muted">none yet</li>}
             </ul>
           </section>
 
-          <section className="bg-surface border border-border rounded p-4">
+          <section className="panel p-4">
             <div className="flex items-center justify-between mb-2">
               <h2 className="text-xs uppercase tracking-wider text-muted">Nodes</h2>
-              <button onClick={refreshNodes} className="text-xs border border-border rounded px-2 py-0.5 hover:bg-charcoal">
+              <button onClick={refreshNodes} className="btn text-xs px-2 py-0.5">
                 load
               </button>
             </div>
-            <p className="text-[11px] text-muted mb-2">Loading nodes needs the admin API key.</p>
+            <p className="text-[11px] text-muted mb-2">Loading nodes needs the admin key. Chat uses the gateway key.</p>
             {nodes && (
               <ul className="space-y-2 text-xs">
                 {nodes.map((n) => (
-                  <li key={n.node_id} className="border border-border rounded p-2">
+                  <li key={n.node_id} className="card">
                     <div className="flex items-center gap-2">
-                      <span className={`w-2 h-2 rounded-full ${n.online ? "bg-sage" : "bg-ef4444"}`} />
+                      <span className={n.online ? "dot dot-on" : "dot"} />
                       <span className="truncate">{n.name || n.node_id.slice(0, 12)}</span>
                       <span className="ml-auto text-muted">{n.trust}</span>
                     </div>
+                    <div className="mt-1 text-[11px] text-muted">
+                      {formatVram(n.vram_used_bytes, n.vram_total_bytes)}
+                      {n.link_class ? ` · ${n.link_class}` : ""}
+                    </div>
+                    {n.pending_address && (
+                      <div className="mt-1 flex items-center gap-1 text-[11px]">
+                        <span className="text-muted">
+                          observed {n.pending_address}:{n.pending_api_port}
+                        </span>
+                        <button onClick={() => change(n.node_id, "trusted", true)} className="btn px-2 py-0.5">
+                          use this address
+                        </button>
+                      </div>
+                    )}
                     <div className="mt-1 flex gap-1">
-                      <button
-                        onClick={() => change(n.node_id, "trusted")}
-                        className="border border-border rounded px-2 py-0.5 hover:bg-charcoal"
-                      >
+                      <button onClick={() => change(n.node_id, "trusted")} className="btn px-2 py-0.5">
                         trust
                       </button>
-                      <button
-                        onClick={() => change(n.node_id, "revoked")}
-                        className="border border-border rounded px-2 py-0.5 hover:bg-charcoal"
-                      >
+                      <button onClick={() => change(n.node_id, "revoked")} className="btn px-2 py-0.5">
                         revoke
                       </button>
                     </div>
@@ -180,15 +249,50 @@ export default function App() {
               </ul>
             )}
           </section>
+
+          <section className="panel p-4">
+            <h2 className="text-xs uppercase tracking-wider text-muted mb-2">Role</h2>
+            <p className="text-[11px] text-muted mb-2">Admin key. `swarm/coder` then routes to the chosen model.</p>
+            <div className="flex flex-col gap-2">
+              <input
+                value={role}
+                onChange={(e) => setRole(e.target.value)}
+                className="field px-2 py-1 text-xs"
+              />
+              <select
+                value={roleModel}
+                onChange={(e) => setRoleModel(e.target.value)}
+                className="field px-2 py-1 text-xs"
+              >
+                <option value="">model</option>
+                {models.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.id}
+                  </option>
+                ))}
+              </select>
+              <div className="flex gap-1">
+                <button onClick={saveRole} className="btn px-2 py-0.5">
+                  assign
+                </button>
+                <button
+                  onClick={() => clearRole(role.trim()).catch((e) => setError(e instanceof Error ? e.message : String(e)))}
+                  className="btn px-2 py-0.5"
+                >
+                  clear
+                </button>
+              </div>
+            </div>
+          </section>
         </aside>
 
-        <section className="flex flex-col bg-surface border border-border rounded">
+        <section className="panel flex flex-col">
           <div className="px-4 py-2 border-b border-border flex items-center gap-2">
             <span className="text-muted text-xs">model</span>
             <select
               value={model}
               onChange={(e) => setModel(e.target.value)}
-              className="bg-charcoal border border-border rounded px-2 py-1 text-xs max-w-md"
+              className="field px-2 py-1 text-xs max-w-md"
             >
               <option value={AUTO_MODEL}>{AUTO_MODEL}</option>
               {models.map((m) => (
@@ -206,7 +310,7 @@ export default function App() {
                 <span className="text-muted">Ask the swarm something.</span>
               ))}
           </div>
-          {error && <div className="px-4 py-2 text-xs text-ef4444 border-t border-border">error: {error}</div>}
+          {error && <div className="notice px-4 py-2 text-xs border-t border-border">error: {error}</div>}
           <div className="p-4 border-t border-border flex gap-2">
             <textarea
               value={prompt}
@@ -220,13 +324,9 @@ export default function App() {
               placeholder="Prompt (Enter to send, Shift+Enter for a new line)"
               rows={3}
               disabled={busy}
-              className="flex-1 bg-charcoal border border-border rounded p-2 resize-none focus:border-copper outline-none disabled:opacity-50"
+              className="field flex-1 p-2 resize-none"
             />
-            <button
-              onClick={send}
-              disabled={busy || !prompt.trim()}
-              className="self-end px-4 py-2 bg-copper text-black rounded font-semibold hover:brightness-110 disabled:opacity-50"
-            >
+            <button onClick={send} disabled={busy || !prompt.trim()} className="btn btn-primary self-end px-4 py-2">
               {busy ? "streaming…" : "send"}
             </button>
           </div>

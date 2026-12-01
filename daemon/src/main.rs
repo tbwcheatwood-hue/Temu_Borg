@@ -48,8 +48,8 @@ async fn main() -> anyhow::Result<()> {
         None => default_config_path()?,
     };
 
-    // Fail closed: the built-in defaults bind 0.0.0.0 with auth disabled, so a
-    // missing config is an error rather than a silent fallback.
+    // A missing file is an error. `--init-config` is what writes the loopback,
+    // authenticated default. Do not start from an implicit config.
     anyhow::ensure!(
         config_path.exists(),
         "config not found at {} (run lm-swarm --init-config {})",

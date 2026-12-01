@@ -58,6 +58,7 @@ init_config_if_missing() {
   else
     mkdir -p "$(dirname "$cfg")"
     "$bin" --init-config "$cfg"
+    chmod 600 "$cfg"
     echo "[lm-swarm-install] wrote default config $cfg"
   fi
 }
