@@ -2,7 +2,6 @@
 //!
 //! Metrics that are unavailable on a platform are `None`, never fabricated.
 
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 /// Normalized hardware snapshot reported by a node every telemetry interval.

@@ -1,80 +1,153 @@
-import type {
-  ChatRequest,
-  TelemetrySample,
-} from "./types";
+// Gateway API client.
+//
+// Requests are same-origin by default, so the Vite proxy (dev and preview)
+// routes them to the daemon. Set VITE_API_BASE to point somewhere else.
+// The API key is kept in localStorage and sent as a bearer token.
 
-const API_BASE = import.meta.env.VITE_API_BASE || "http://127.0.0.1:8080";
+const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) ?? "";
+const KEY_STORAGE = "lm-swarm.api-key";
 
-export async function listModels() {
-  const res = await fetch(`${API_BASE}/v1/models`);
-  return res.json();
+export function getApiKey(): string {
+  return localStorage.getItem(KEY_STORAGE) ?? "";
 }
 
-export async function chatCompletion(req: ChatRequest, onChunk?: (t: string) => void) {
-  const res = await fetch(`${API_BASE}/v1/chat/completions`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ...req, stream: !!onChunk }),
-  });
-  if (!res.ok) throw new Error(await res.text());
-  if (onChunk && res.body) {
-    const reader = res.body.getReader();
-    const dec = new TextDecoder();
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const text = dec.decode(value, { stream: true });
-      for (const line of text.split("\n")) {
-        const m = line.match(/^data:\s*(.+)$/);
-        if (m && m[1] !== "[DONE]") {
-          try {
-            const data = JSON.parse(m[1]);
-            const content =
-              data.choices?.[0]?.delta?.content ??
-              data.choices?.[0]?.message?.content;
-            if (content) onChunk(content);
-          } catch {
-            /* ignore malformed lines */
-          }
-        }
-      }
-    }
+export function setApiKey(key: string) {
+  if (key) localStorage.setItem(KEY_STORAGE, key);
+  else localStorage.removeItem(KEY_STORAGE);
+}
+
+/** URL clients should use as their OpenAI `base_url`. */
+export function endpointUrl(): string {
+  return `${API_BASE || location.origin}/v1`;
+}
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
   }
-  return res.json();
 }
 
-export async function loadModel(nodeId: string, model: string) {
-  const res = await fetch(`${API_BASE}/api/nodes/${nodeId}/models/load`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ model }),
-  });
-  return res.json();
+function withAuth(headers: Record<string, string>): Record<string, string> {
+  const key = getApiKey();
+  return key ? { ...headers, Authorization: `Bearer ${key}` } : headers;
 }
 
-export async function unloadModel(nodeId: string, model: string) {
-  const res = await fetch(`${API_BASE}/api/nodes/${nodeId}/models/unload`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ model }),
+async function request(path: string, init: RequestInit = {}): Promise<Response> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    headers: withAuth({ ...(init.headers as Record<string, string> | undefined) }),
   });
-  return res.json();
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    let message = text;
+    try {
+      message = JSON.parse(text)?.error?.message ?? text;
+    } catch {
+      // plain-text error body
+    }
+    throw new ApiError(res.status, message || `HTTP ${res.status}`);
+  }
+  return res;
 }
 
-export async function setNodeRole(nodeId: string, role: string, add: boolean) {
-  const res = await fetch(`${API_BASE}/api/nodes/${nodeId}/roles`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ role, add }),
-  });
-  return res.json();
+export interface Health {
+  status: string;
+  service: string;
+  node_id: string;
 }
 
-export async function setNodeExcluded(nodeId: string, excluded: boolean) {
-  const res = await fetch(`${API_BASE}/api/nodes/${nodeId}/exclude`, {
+export async function health(): Promise<Health> {
+  return (await request("/health")).json();
+}
+
+export interface ModelInfo {
+  id: string;
+  loaded: boolean;
+  local: boolean;
+  node: string;
+}
+
+export async function listModels(): Promise<ModelInfo[]> {
+  const body = await (await request("/v1/models")).json();
+  return (body.data ?? []) as ModelInfo[];
+}
+
+export interface NodeInfo {
+  node_id: string;
+  name: string;
+  listen_addr: string;
+  trust: string;
+  online: boolean;
+  healthy: boolean;
+}
+
+/** Needs the admin API key; fails with 401 otherwise. */
+export async function listNodes(): Promise<NodeInfo[]> {
+  const body = await (await request("/api/nodes")).json();
+  return (body.nodes ?? []) as NodeInfo[];
+}
+
+export async function setTrust(nodeId: string, trust: "trusted" | "revoked"): Promise<void> {
+  await request(`/api/nodes/${nodeId}/trust`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ excluded }),
+    body: JSON.stringify({ trust }),
   });
-  return res.json();
+}
+
+export interface ChatMessage {
+  role: string;
+  content: string;
+}
+
+export interface ChatRequest {
+  model: string;
+  messages: ChatMessage[];
+  temperature?: number;
+  max_tokens?: number;
+}
+
+/**
+ * Stream a chat completion, calling `onChunk` with each piece of assistant
+ * text. SSE lines are buffered across chunk boundaries, so a token split
+ * between two network reads is not lost.
+ */
+export async function chatCompletion(
+  req: ChatRequest,
+  onChunk: (text: string) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const res = await request("/v1/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...req, stream: true }),
+    signal,
+  });
+  if (!res.body) throw new ApiError(res.status, "no response body");
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const handle = (line: string) => {
+    const match = line.match(/^data:\s*(.*)$/);
+    if (!match || match[1] === "[DONE]") return;
+    try {
+      const content = JSON.parse(match[1])?.choices?.[0]?.delta?.content;
+      if (content) onChunk(content);
+    } catch {
+      // ignore malformed events
+    }
+  };
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    lines.forEach(handle);
+  }
+  buffer += decoder.decode();
+  if (buffer) handle(buffer);
 }

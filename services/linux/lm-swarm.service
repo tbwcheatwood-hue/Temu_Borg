@@ -7,16 +7,17 @@ Wants=network-online.target
 Type=simple
 User=lm-swarm
 Group=lm-swarm
-WorkingDirectory=/opt/lm-swarm
-ExecStartPre=/bin/mkdir -p /var/lib/lm-swarm /etc/lm-swarm
-ExecStart=/opt/lm-swarm/target/release/lm-swarm --config /etc/lm-swarm/lm-swarm.toml --data-dir /var/lib/lm-swarm
+WorkingDirectory=/var/lib/lm-swarm
+# Identity and SQLite state live under the service user's data directory
+# (~/.config/lm-swarm, ~/.local/share/lm-swarm); --data-dir is not honoured by the daemon.
+ExecStart=/opt/lm-swarm/lm-swarm --config /etc/lm-swarm/lm-swarm.toml
 Restart=always
 RestartSec=5
 Environment=RUST_LOG=info
+TimeoutStopSec=10
 
-# Firewall-friendly binding: gateway on :8080, discovery on :9100, node control on :9100
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+# Ports 8080/9100/9101 are unprivileged; the daemon needs no capabilities.
+CapabilityBoundingSet=
 NoNewPrivileges=true
 
 [Install]

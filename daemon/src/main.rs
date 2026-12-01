@@ -7,7 +7,6 @@
 
 use clap::Parser;
 use lm_swarm_daemon::config::{Config, default_config_path};
-use lm_swarm_daemon::identity::NodeIdentity;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[derive(Parser, Debug)]
@@ -44,17 +43,23 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let config_path = args
-        .config
-        .clone()
-        .unwrap_or_else(|| default_config_path().unwrap());
-
-    let config = if config_path.exists() {
-        Config::load(&config_path)?
-    } else {
-        tracing::warn!(path = %config_path.display(), "config not found, using defaults");
-        Config::default()
+    let config_path = match args.config {
+        Some(path) => path,
+        None => default_config_path()?,
     };
+
+    // Fail closed: the built-in defaults bind 0.0.0.0 with auth disabled, so a
+    // missing config is an error rather than a silent fallback.
+    anyhow::ensure!(
+        config_path.exists(),
+        "config not found at {} (run lm-swarm --init-config {})",
+        config_path.display(),
+        config_path.display()
+    );
+    let mut config = Config::load(&config_path)?;
+    if let Some(dir) = args.data_dir {
+        config.node.data_dir = Some(dir.display().to_string());
+    }
 
     tracing::info!(node = %config.node.name, "starting lm-swarm daemon");
     lm_swarm_daemon::run(config).await

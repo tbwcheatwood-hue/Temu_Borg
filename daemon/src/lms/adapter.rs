@@ -2,13 +2,9 @@
 //! REST API (inference + model listing).
 
 use crate::lms::cli::LmsCli;
-use crate::lms::lms_trait::{
-    BackendCapabilities, CompletionResponse, InferenceRequest, LmsAdapter, LmsError, LmsModel,
-    LmsResult, LmsStatus, StreamChunk,
-};
+use crate::lms::lms_trait::{BackendCapabilities, LmsAdapter, LmsModel, LmsResult, LmsStatus};
 use crate::lms::rest::LmsRest;
 use async_trait::async_trait;
-use futures_util::Stream;
 
 pub struct LmsAdapterImpl {
     cli: LmsCli,
@@ -49,10 +45,11 @@ impl LmsAdapter for LmsAdapterImpl {
     }
 
     async fn list_models(&self) -> LmsResult<Vec<LmsModel>> {
-        // Prefer the version-stable REST API; fall back to the CLI.
-        match self.rest.list_models().await {
+        // Prefer the CLI: `ls --json` carries size, quantization and context
+        // length, which the REST /v1/models list does not. Fall back to REST.
+        match self.cli.list_models().await {
             Ok(models) => Ok(models),
-            Err(_) => self.cli.list_models().await,
+            Err(_) => self.rest.list_models().await,
         }
     }
 
@@ -71,17 +68,6 @@ impl LmsAdapter for LmsAdapterImpl {
     async fn is_loaded(&self, identifier: &str) -> LmsResult<bool> {
         let status = self.cli.status().await?;
         Ok(status.models_loaded.iter().any(|m| m == identifier))
-    }
-
-    async fn chat_completion(&self, req: &InferenceRequest) -> LmsResult<CompletionResponse> {
-        self.rest.chat_completion(req).await
-    }
-
-    async fn stream_chat_completion(
-        &self,
-        req: &InferenceRequest,
-    ) -> LmsResult<Box<dyn Stream<Item = LmsResult<StreamChunk>> + Unpin + Send>> {
-        self.rest.stream_chat_completion(req).await
     }
 
     async fn capabilities(&self) -> LmsResult<BackendCapabilities> {

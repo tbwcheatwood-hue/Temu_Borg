@@ -6,7 +6,7 @@
 use crate::config::SchedulingProfile;
 use crate::identity::{NodeId, TrustState};
 use anyhow::{Context, Result};
-use chrono::{NaiveDateTime, Utc};
+use chrono::Utc;
 use rusqlite::{params, Connection};
 use std::path::Path;
 use std::sync::Mutex;
@@ -43,7 +43,7 @@ impl Store {
         arch: &str,
         trust: TrustState,
     ) -> Result<()> {
-        let mut conn = self.conn();
+        let conn = self.conn();
         conn.execute(
             "INSERT INTO nodes (node_id, name, os, arch, trust, last_seen)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -63,7 +63,7 @@ impl Store {
     }
 
     pub fn set_node_trust(&self, id: &NodeId, trust: TrustState) -> Result<()> {
-        let mut conn = self.conn();
+        let conn = self.conn();
         conn.execute(
             "UPDATE nodes SET trust=?2 WHERE node_id=?1",
             params![id.to_hex(), trust as i32],
@@ -71,8 +71,45 @@ impl Store {
         Ok(())
     }
 
+    /// Persisted trust for a node, or `None` if it has never been seen.
+    pub fn node_trust(&self, id: &NodeId) -> Result<Option<TrustState>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT trust FROM nodes WHERE node_id=?1")?;
+        let row = stmt.query_row(params![id.to_hex()], |r| r.get::<_, i32>(0));
+        match row {
+            Ok(raw) => Ok(TrustState::from_i32(raw)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Nodes whose trust was explicitly set (trusted, paired or revoked).
+    pub fn nodes_with_trust(&self) -> Result<Vec<(NodeId, TrustState)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT node_id, trust FROM nodes WHERE trust != 0")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (hex, raw) = row?;
+            if let (Ok(id), Some(trust)) = (NodeId::try_from(hex.as_str()), TrustState::from_i32(raw)) {
+                out.push((id, trust));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Keep only the newest `keep` routing-log rows so the table cannot grow forever.
+    pub fn prune_routing_log(&self, keep: usize) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM routing_log WHERE id NOT IN (SELECT id FROM routing_log ORDER BY id DESC LIMIT ?1)",
+            params![keep as i64],
+        )?;
+        Ok(())
+    }
+
     pub fn set_node_offline(&self, id: &NodeId) -> Result<()> {
-        let mut conn = self.conn();
+        let conn = self.conn();
         conn.execute(
             "UPDATE nodes SET online=0 WHERE node_id=?1",
             params![id.to_hex()],
@@ -81,7 +118,7 @@ impl Store {
     }
 
     pub fn touch_node(&self, id: &NodeId) -> Result<()> {
-        let mut conn = self.conn();
+        let conn = self.conn();
         conn.execute(
             "UPDATE nodes SET last_seen=?2, online=1 WHERE node_id=?1",
             params![id.to_hex(), Utc::now().timestamp()],
@@ -92,7 +129,7 @@ impl Store {
     // ---- Roles ----
 
     pub fn upsert_role(&self, role: &str, description: Option<&str>) -> Result<()> {
-        let mut conn = self.conn();
+        let conn = self.conn();
         conn.execute(
             "INSERT INTO roles (role, description) VALUES (?1, ?2)
              ON CONFLICT(role) DO UPDATE SET description=excluded.description",
@@ -102,7 +139,7 @@ impl Store {
     }
 
     pub fn assign_role(&self, node_id: &NodeId, role: &str) -> Result<()> {
-        let mut conn = self.conn();
+        let conn = self.conn();
         conn.execute(
             "INSERT OR REPLACE INTO node_roles (node_id, role) VALUES (?1, ?2)",
             params![node_id.to_hex(), role],
@@ -111,7 +148,7 @@ impl Store {
     }
 
     pub fn revoke_role(&self, node_id: &NodeId, role: &str) -> Result<()> {
-        let mut conn = self.conn();
+        let conn = self.conn();
         conn.execute(
             "DELETE FROM node_roles WHERE node_id=?1 AND role=?2",
             params![node_id.to_hex(), role],
@@ -122,7 +159,7 @@ impl Store {
     // ---- Scheduling config ----
 
     pub fn set_scheduling_profile(&self, profile: SchedulingProfile) -> Result<()> {
-        let mut conn = self.conn();
+        let conn = self.conn();
         let ser = serde_json::to_string(&profile).unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO kv (k, v) VALUES ('scheduling_profile', ?1)",
@@ -147,7 +184,7 @@ impl Store {
         value: f64,
         at: i64,
     ) -> Result<()> {
-        let mut conn = self.conn();
+        let conn = self.conn();
         conn.execute(
             "INSERT INTO metrics (node_id, metric, value, recorded_at) VALUES (?1,?2,?3,?4)",
             params![node_id.to_hex(), metric, value, at],
@@ -163,7 +200,7 @@ impl Store {
         score: f64,
         reason: &str,
     ) -> Result<()> {
-        let mut conn = self.conn();
+        let conn = self.conn();
         conn.execute(
             "INSERT INTO routing_log (request_id, model, selected_node, score, reason, decided_at)
              VALUES (?1,?2,?3,?4,?5,?6)",
@@ -177,12 +214,6 @@ impl Store {
             ],
         )?;
         Ok(())
-    }
-}
-
-impl Drop for Store {
-    fn drop(&mut self) {
-        // Close is implicit when the MutexGuard/Connection drop; nothing extra needed.
     }
 }
 

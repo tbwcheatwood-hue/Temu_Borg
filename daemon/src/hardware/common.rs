@@ -4,8 +4,6 @@
 //! vendor tooling that is probed at runtime; missing tooling yields `None`.
 
 use crate::hardware::traits::{GpuInfo, GpuVendor, HardwareAdapter, HardwareSnapshot};
-use async_trait::async_trait;
-use std::collections::HashMap;
 use sysinfo::System;
 
 pub struct CommonHardwareAdapter;
@@ -19,19 +17,21 @@ impl CommonHardwareAdapter {
 #[async_trait::async_trait]
 impl HardwareAdapter for CommonHardwareAdapter {
     async fn snapshot(&self) -> HardwareSnapshot {
-        let mut sys = System::new_all();
-        sys.refresh_all();
-        let cpu_util = sys.global_cpu_usage();
-        let ram_used = sys.used_memory();
-        let ram_total = sys.total_memory();
-        let gpus = probe_gpus();
-        HardwareSnapshot {
-            cpu_utilization_percent: Some(cpu_util),
-            ram_used_bytes: Some(ram_used as u64),
-            ram_total_bytes: Some(ram_total as u64),
-            gpus,
-            uptime_seconds: None,
-        }
+        // Probing spawns `nvidia-smi` and walks /proc: keep that off the
+        // async worker threads.
+        tokio::task::block_in_place(|| {
+            let mut sys = System::new_all();
+            sys.refresh_all();
+            let cpu_util = sys.global_cpu_usage();
+            let gpus = probe_gpus();
+            HardwareSnapshot {
+                cpu_utilization_percent: Some(cpu_util),
+                ram_used_bytes: Some(sys.used_memory() as u64),
+                ram_total_bytes: Some(sys.total_memory() as u64),
+                gpus,
+                uptime_seconds: None,
+            }
+        })
     }
 
     fn name(&self) -> &'static str {
@@ -185,6 +185,7 @@ fn probe_macos_gpu() -> Vec<GpuInfo> {
     out
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn guess_vendor(name: &str) -> GpuVendor {
     let lower = name.to_lowercase();
     if lower.contains("nvidia") || lower.contains("geforce") || lower.contains("quadro") || lower.contains("tesla") {

@@ -169,15 +169,6 @@ pub trait LmsAdapter: Send + Sync + 'static {
     /// Check whether a specific model is currently loaded.
     async fn is_loaded(&self, identifier: &str) -> LmsResult<bool>;
 
-    /// Submit a non-streaming chat completion to local LM Studio.
-    async fn chat_completion(&self, req: &InferenceRequest) -> LmsResult<CompletionResponse>;
-
-    /// Submit a streaming chat completion; caller consumes the byte stream.
-    async fn stream_chat_completion(
-        &self,
-        req: &InferenceRequest,
-    ) -> LmsResult<Box<dyn futures_util::Stream<Item = LmsResult<StreamChunk>> + Unpin + Send>>;
-
     /// Backend capability report (version-verified).
     async fn capabilities(&self) -> LmsResult<BackendCapabilities>;
 
@@ -190,6 +181,8 @@ pub struct MockLmsAdapter {
     pub installed: bool,
     pub models: std::sync::RwLock<Vec<LmsModel>>,
     pub loaded: std::sync::RwLock<Vec<String>>,
+    /// Size estimates returned by `estimate_model_memory`.
+    pub sizes: std::sync::RwLock<HashMap<String, u64>>,
     pub fail_load: std::sync::atomic::AtomicBool,
     pub fail_unload: std::sync::atomic::AtomicBool,
 }
@@ -200,6 +193,7 @@ impl Default for MockLmsAdapter {
             installed: true,
             models: std::sync::RwLock::new(vec![]),
             loaded: std::sync::RwLock::new(vec![]),
+            sizes: std::sync::RwLock::new(HashMap::new()),
             fail_load: std::sync::atomic::AtomicBool::new(false),
             fail_unload: std::sync::atomic::AtomicBool::new(false),
         }
@@ -263,60 +257,6 @@ impl LmsAdapter for MockLmsAdapter {
         Ok(self.loaded.read().unwrap().contains(&identifier.to_string()))
     }
 
-    async fn chat_completion(
-        &self,
-        _req: &InferenceRequest,
-    ) -> LmsResult<CompletionResponse> {
-        Ok(CompletionResponse {
-            id: "chatcmpl-mock".into(),
-            model: "mock".into(),
-            created: chrono::Utc::now().timestamp(),
-            choices: vec![CompletionChoice {
-                index: 0,
-                message: Message {
-                    role: "assistant".into(),
-                    content: "mock completion".into(),
-                },
-                finish_reason: Some("stop".into()),
-            }],
-            usage: Some(CompletionUsage::default()),
-        })
-    }
-
-    async fn stream_chat_completion(
-        &self,
-        _req: &InferenceRequest,
-    ) -> LmsResult<
-        Box<dyn futures_util::Stream<Item = LmsResult<StreamChunk>> + Unpin + Send>,
-    > {
-        let mut chunks = vec![StreamChunk {
-            id: "chatcmpl-mock".into(),
-            model: "mock".into(),
-            created: chrono::Utc::now().timestamp(),
-            choices: vec![StreamChoice {
-                index: 0,
-                delta: StreamDelta {
-                    role: Some("assistant".into()),
-                    content: Some("mock ".into()),
-                },
-                finish_reason: None,
-            }],
-        }];
-        chunks.push(StreamChunk {
-            id: "chatcmpl-mock".into(),
-            model: "mock".into(),
-            created: chrono::Utc::now().timestamp(),
-            choices: vec![StreamChoice {
-                index: 0,
-                delta: StreamDelta::default(),
-                finish_reason: Some("stop".into()),
-            }],
-        });
-        Ok(Box::new(futures_util::stream::iter(
-            chunks.into_iter().map(Ok),
-        )))
-    }
-
     async fn capabilities(&self) -> LmsResult<BackendCapabilities> {
         Ok(BackendCapabilities {
             supports_distributed_inference: false,
@@ -328,7 +268,7 @@ impl LmsAdapter for MockLmsAdapter {
         })
     }
 
-    async fn estimate_model_memory(&self, _identifier: &str) -> LmsResult<Option<u64>> {
-        Ok(None)
+    async fn estimate_model_memory(&self, identifier: &str) -> LmsResult<Option<u64>> {
+        Ok(self.sizes.read().unwrap().get(identifier).copied())
     }
 }

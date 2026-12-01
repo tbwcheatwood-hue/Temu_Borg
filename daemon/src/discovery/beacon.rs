@@ -3,27 +3,46 @@
 //! Each node periodically broadcasts a small beacon containing its identity,
 //! listen address, model summary, and hardware summary. Peers that broadcast
 //! on the same subnet are discovered without manual IP entry.
+//!
+//! Every beacon is signed with the node's Ed25519 key and the advertised
+//! address is ignored in favour of the packet's source address, so a forged
+//! or replayed beacon is dropped rather than trusted. Discovery still never
+//! implies trust: a discovered peer is only schedulable once an operator
+//! approves it.
 
-use crate::identity::NodeId;
+use crate::identity::{NodeId, sign_hex, verify_signed};
 use anyhow::{Context, Result};
+use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
-use tokio::time::sleep;
 use tracing::{debug, warn};
+
+/// Upper bound on the in-memory peer table (memory-safety against floods).
+const MAX_PEERS: usize = 256;
+/// Beacons older or further in the future than this are dropped as replays.
+const MAX_BEACON_AGE: Duration = Duration::from_secs(120);
+/// One datagram at a time; large model inventories fit comfortably.
+const RECV_BUFFER: usize = 64 * 1024;
 
 /// UDP discovery beacon payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Beacon {
     pub node_id: String,
+    /// Hex Ed25519 public key. `node_id` must equal SHA-256 of it.
+    pub pub_key: String,
     pub name: String,
-    pub listen_addr: String,
+    /// Port of the node's gateway (signed node API).
+    pub api_port: u16,
     pub models: Vec<String>,
     pub gpu_vendor: Option<String>,
     pub vram_total_bytes: Option<u64>,
     pub vram_used_bytes: Option<u64>,
     pub timestamp: i64,
+    /// Hex Ed25519 signature over the canonical JSON of every other field
+    /// (with `sig` empty).
+    pub sig: String,
 }
 
 impl Beacon {
@@ -34,6 +53,29 @@ impl Beacon {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         Ok(serde_json::from_slice(bytes)?)
     }
+
+    fn signing_bytes(&self) -> Result<Vec<u8>> {
+        let mut unsigned = self.clone();
+        unsigned.sig.clear();
+        Ok(serde_json::to_vec(&unsigned)?)
+    }
+
+    /// Sign this beacon in place.
+    pub fn sign(&mut self, signing_key: &SigningKey) -> Result<()> {
+        let bytes = self.signing_bytes()?;
+        self.sig = sign_hex(signing_key, &bytes);
+        Ok(())
+    }
+
+    /// True when the signature is valid and `node_id` is derived from `pub_key`.
+    pub fn verify(&self) -> bool {
+        let Ok(bytes) = self.signing_bytes() else {
+            return false;
+        };
+        NodeId::try_from(self.node_id.as_str())
+            .map(|id| verify_signed(&id, &self.pub_key, &self.sig, &bytes))
+            .unwrap_or(false)
+    }
 }
 
 /// A discovered peer.
@@ -41,7 +83,9 @@ impl Beacon {
 pub struct PeerInfo {
     pub node_id: NodeId,
     pub name: String,
-    pub listen_addr: SocketAddr,
+    /// Where the beacon arrived from; a beacon never states its own address.
+    pub address: IpAddr,
+    pub api_port: u16,
     pub models: Vec<String>,
     pub last_seen: Instant,
 }
@@ -60,11 +104,12 @@ pub enum DiscoveryEvent {
 }
 
 /// Factory that builds the node's own current beacon (refreshed each tick).
-pub type BeaconFactory = Box<dyn Fn() -> Beacon + Send + Sync>;
+pub type BeaconFactory = Box<dyn Fn() -> Option<Beacon> + Send + Sync>;
 
 /// UDP-based discovery: broadcasts own beacon, listens for peers.
 pub struct UdpDiscovery {
-    socket: std::net::UdpSocket,
+    socket: tokio::net::UdpSocket,
+    self_id: NodeId,
     peers: HashMap<NodeId, PeerInfo>,
     broadcast_interval: Duration,
     peer_timeout: Duration,
@@ -73,21 +118,23 @@ pub struct UdpDiscovery {
 }
 
 impl UdpDiscovery {
-    pub fn new(
-        listen_addr: SocketAddr,
+    pub async fn new(
+        self_id: NodeId,
+        bind_addr: SocketAddr,
         broadcast_addr: SocketAddr,
         interval: Duration,
         peer_timeout: Duration,
         build_beacon: BeaconFactory,
     ) -> Result<Self> {
-        let socket = std::net::UdpSocket::bind(listen_addr)
-            .with_context(|| format!("binding UDP discovery socket to {listen_addr}"))?;
-        socket.set_broadcast(true).context("enabling broadcast on UDP socket")?;
+        let socket = tokio::net::UdpSocket::bind(bind_addr)
+            .await
+            .with_context(|| format!("binding UDP discovery socket to {bind_addr}"))?;
         socket
-            .set_read_timeout(Some(Duration::from_millis(200)))
-            .context("setting UDP read timeout")?;
+            .set_broadcast(true)
+            .context("enabling broadcast on UDP socket")?;
         Ok(Self {
             socket,
+            self_id,
             peers: HashMap::new(),
             broadcast_interval: interval,
             peer_timeout,
@@ -100,151 +147,210 @@ impl UdpDiscovery {
         self.peers.values().cloned().collect()
     }
 
-    pub fn peer_by_id(&self, node_id: &NodeId) -> Option<&PeerInfo> {
-        self.peers.get(node_id)
-    }
-
     /// Run the discovery loop: send beacons and process incoming packets.
-    pub async fn run(mut self, mut tx: tokio::sync::mpsc::UnboundedSender<DiscoveryEvent>) {
+    pub async fn run(mut self, tx: tokio::sync::mpsc::UnboundedSender<DiscoveryEvent>) {
         let mut interval = tokio::time::interval(self.broadcast_interval);
+        let mut buf = vec![0u8; RECV_BUFFER];
         loop {
             tokio::select! {
                 _ = interval.tick() => {
-                    let beacon = (self.build_beacon)();
-                    if let Err(e) = self.send_beacon(&beacon) {
-                        warn!(error = %e, "failed to send discovery beacon");
-                    }
-                    self.expire_peers(&mut tx);
-                }
-                result = futures_util::future::ready(self.recv_once()) => {
-                    match result {
-                        Ok(Some((peer, addr))) => {
-                            if let Some(event) = self.ingest(peer, addr) {
-                                let _ = tx.send(event);
-                            }
+                    if let Some(beacon) = (self.build_beacon)() {
+                        if let Err(e) = self.send_beacon(&beacon).await {
+                            warn!(error = %e, "failed to send discovery beacon");
                         }
-                        Ok(None) => {}, // timeout, no packet
-                        Err(e) => debug!(error = %e, "discovery recv error"),
+                    }
+                    for event in self.expire_peers() {
+                        let _ = tx.send(event);
                     }
                 }
+                received = self.socket.recv_from(&mut buf) => match received {
+                    Ok((n, addr)) => {
+                        let beacon: Beacon = match Beacon::from_bytes(&buf[..n]) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                debug!(error = %e, %addr, "ignoring malformed beacon");
+                                continue;
+                            }
+                        };
+                        if let Some(event) = self.ingest(beacon, addr) {
+                            let _ = tx.send(event);
+                        }
+                    }
+                    Err(e) => debug!(error = %e, "discovery recv error"),
+                },
             }
         }
     }
 
-    fn send_beacon(&self, beacon: &Beacon) -> Result<()> {
+    async fn send_beacon(&self, beacon: &Beacon) -> Result<()> {
         let bytes = beacon.to_bytes()?;
         self.socket
             .send_to(&bytes, self.broadcast_addr)
+            .await
             .context("sending beacon")?;
         Ok(())
     }
 
-    fn recv_once(&self) -> Result<Option<(Beacon, SocketAddr)>> {
-        let mut buf = [0u8; 4096];
-        match self.socket.recv_from(&mut buf) {
-            Ok((n, addr)) => {
-                let beacon = Beacon::from_bytes(&buf[..n])?;
-                Ok(Some((beacon, addr)))
+    fn ingest(&mut self, beacon: Beacon, addr: SocketAddr) -> Option<DiscoveryEvent> {
+        // Our own broadcast can come back to us on some interfaces.
+        if beacon.node_id == self.self_id.to_hex() {
+            return None;
+        }
+        let node_id = NodeId::try_from(beacon.node_id.as_str()).ok()?;
+        let age = chrono::Utc::now().timestamp() - beacon.timestamp;
+        if age.unsigned_abs() > MAX_BEACON_AGE.as_secs() {
+            debug!(peer = %node_id, "dropping stale or future-dated beacon");
+            return None;
+        }
+        if !beacon.verify() {
+            warn!(peer = %node_id, %addr, "rejecting beacon with invalid signature");
+            return None;
+        }
+        // The address is taken from the packet, never from beacon content.
+        let address = addr.ip();
+        if address.is_unspecified() {
+            return None;
+        }
+
+        // Bound memory: evict the stalest peer once the table is full.
+        if !self.peers.contains_key(&node_id) && self.peers.len() >= MAX_PEERS {
+            let oldest = self
+                .peers
+                .iter()
+                .min_by_key(|(_, p)| p.last_seen)
+                .map(|(id, _)| *id);
+            if let Some(oldest) = oldest {
+                self.peers.remove(&oldest);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Ok(None),
-            Err(e) => Err(e.into()),
         }
-    }
 
-    fn ingest(&mut self, beacon: Beacon, _addr: SocketAddr) -> Option<DiscoveryEvent> {
-        let node_id = match NodeId::try_from(beacon.node_id.as_str()) {
-            Ok(id) => id,
-            Err(_) => return None,
-        };
-        let listen_addr: SocketAddr = beacon.listen_addr.parse().ok()?;
-        let is_new = !self.peers.contains_key(&node_id);
-        self.peers.insert(
+        let previous = self.peers.get(&node_id).cloned();
+        let changed = previous.as_ref().map_or(true, |p| {
+            p.address != address
+                || p.api_port != beacon.api_port
+                || p.name != beacon.name
+                || p.models != beacon.models
+        });
+        let peer = PeerInfo {
             node_id,
-            PeerInfo {
-                node_id,
-                name: beacon.name,
-                listen_addr,
-                models: beacon.models,
-                last_seen: Instant::now(),
-            },
-        );
-        if is_new {
-            Some(DiscoveryEvent::PeerDiscovered(self.peers[&node_id].clone()))
-        } else {
-            None
-        }
+            name: beacon.name,
+            address,
+            api_port: beacon.api_port,
+            models: beacon.models,
+            last_seen: Instant::now(),
+        };
+        self.peers.insert(node_id, peer.clone());
+        // Announce on first sight and whenever something routing-relevant
+        // changed, so a restarted or moved peer is picked up again.
+        changed.then_some(DiscoveryEvent::PeerDiscovered(peer))
     }
 
-    fn expire_peers(&mut self, tx: &mut tokio::sync::mpsc::UnboundedSender<DiscoveryEvent>) {
+    fn expire_peers(&mut self) -> Vec<DiscoveryEvent> {
         let expired: Vec<NodeId> = self
             .peers
             .iter()
             .filter(|(_, p)| p.expired(self.peer_timeout))
             .map(|(id, _)| *id)
             .collect();
-        for id in expired {
-            self.peers.remove(&id);
-            let _ = tx.send(DiscoveryEvent::PeerLost(id));
-        }
+        expired
+            .iter()
+            .map(|id| {
+                self.peers.remove(id);
+                DiscoveryEvent::PeerLost(*id)
+            })
+            .collect()
     }
 }
 
-/// Build a beacon from the node's own state (static helper).
+/// Build and sign a beacon describing this node. `None` when the node has no
+/// signing key (an unsigned beacon would be rejected by every peer anyway).
 pub fn build_own_beacon(
     node_id: NodeId,
+    pub_key_hex: String,
     name: String,
-    listen_addr: SocketAddr,
+    api_port: u16,
     models: Vec<String>,
     gpu_vendor: Option<String>,
     vram_total: Option<u64>,
     vram_used: Option<u64>,
-) -> Beacon {
-    Beacon {
+    signing_key: &SigningKey,
+) -> Result<Beacon> {
+    let mut beacon = Beacon {
         node_id: node_id.to_hex(),
+        pub_key: pub_key_hex,
         name,
-        listen_addr: listen_addr.to_string(),
+        api_port,
         models,
         gpu_vendor,
         vram_total_bytes: vram_total,
         vram_used_bytes: vram_used,
         timestamp: chrono::Utc::now().timestamp(),
-    }
+        sig: String::new(),
+    };
+    beacon.sign(signing_key)?;
+    Ok(beacon)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::SystemTime;
+    use crate::identity::NodeIdentity;
+    use std::net::Ipv4Addr;
+
+    fn signed_beacon(ident: &NodeIdentity, addr: &str) -> Beacon {
+        build_own_beacon(
+            ident.id(),
+            ident.public_key_hex(),
+            "alpha".into(),
+            8080,
+            vec!["llama-3.1-8b".into()],
+            Some("nvidia".into()),
+            Some(8_000_000_000),
+            Some(1_000_000_000),
+            &ident.signing_key().unwrap(),
+        )
+        .unwrap()
+    }
 
     #[test]
-    fn beacon_serialization_round_trip() {
-        let b = Beacon {
-            node_id: "deadbeef".repeat(8),
-            name: "alpha".into(),
-            listen_addr: "10.0.0.5:9100".into(),
-            models: vec!["llama-3.1-8b".into()],
-            gpu_vendor: Some("nvidia".into()),
-            vram_total_bytes: Some(8_000_000_000),
-            vram_used_bytes: Some(1_000_000_000),
-            timestamp: SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_secs() as i64,
-        };
+    fn signed_beacon_round_trips_and_verifies() {
+        let ident = NodeIdentity::generate("alpha".into()).unwrap();
+        let b = signed_beacon(&ident, "10.0.0.5:9100");
         let bytes = b.to_bytes().unwrap();
         let b2 = Beacon::from_bytes(&bytes).unwrap();
-        assert_eq!(b.name, b2.name);
-        assert_eq!(b.models, b2.models);
+        assert_eq!(b2.name, "alpha");
+        assert_eq!(b2.models, vec!["llama-3.1-8b"]);
+        assert!(b2.verify());
+    }
+
+    #[test]
+    fn tampered_beacon_fails_verification() {
+        let ident = NodeIdentity::generate("alpha".into()).unwrap();
+        let mut b = signed_beacon(&ident, "10.0.0.5:9100");
+        b.models = vec!["evil-model".into()];
+        assert!(!b.verify());
+        let mut other = signed_beacon(&ident, "10.0.0.5:9100");
+        other.name = "impersonator".into();
+        assert!(!other.verify());
+    }
+
+    #[test]
+    fn unsigned_beacon_fails_verification() {
+        let ident = NodeIdentity::generate("alpha".into()).unwrap();
+        let mut b = signed_beacon(&ident, "10.0.0.5:9100");
+        b.sig.clear();
+        assert!(!b.verify());
     }
 
     #[test]
     fn peer_expiry() {
         let id = NodeId::from_bytes([4u8; 32]);
-        let addr: SocketAddr = "10.0.0.5:9100".parse().unwrap();
+        let addr: IpAddr = "10.0.0.5".parse().unwrap();
         let p = PeerInfo {
             node_id: id,
             name: "beta".into(),
-            listen_addr: addr,
+            address: addr,
+            api_port: 8080,
             models: vec![],
             last_seen: Instant::now() - Duration::from_secs(60),
         };
@@ -253,13 +359,11 @@ mod tests {
     }
 
     #[test]
-    fn build_beacon_has_fields() {
-        let id = NodeId::from_bytes([5u8; 32]);
-        let addr: SocketAddr = "10.0.0.1:9100".parse().unwrap();
-        let b = build_own_beacon(id, "gamma".into(), addr, vec![], None, None, None);
-        assert_eq!(b.name, "gamma");
-        assert_eq!(b.listen_addr, "10.0.0.1:9100");
-        let ip: IpAddr = Ipv4Addr::new(10, 0, 0, 1).into();
-        assert!(b.listen_addr.starts_with(&ip.to_string()));
+    fn beacon_has_fields() {
+        let ident = NodeIdentity::generate("gamma".into()).unwrap();
+        let _addr: SocketAddr = "10.0.0.1:9100".parse().unwrap();
+        let b = signed_beacon(&ident, "10.0.0.1:9100");
+        assert_eq!(b.name, "alpha");
+        assert_eq!(b.api_port, 8080);
     }
 }

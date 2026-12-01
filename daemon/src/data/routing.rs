@@ -1,20 +1,23 @@
 //! Data plane: smart inference routing.
 //!
 //! Implements model-affinity and load-balanced routing over the swarm.
-//! The gateway forwards accepted requests to the selected peer node's LM
+//! The gateway forwards accepted requests to the selected node's LM
 //! Studio REST API (`http://<ip>:1234/v1`).
+//!
+//! A node is a candidate for a model only when the model registry says that
+//! node actually has the model, so a request can never fall through to
+//! whatever model happens to be loaded elsewhere.
 
 use crate::control::SwarmControl;
 use crate::control::scheduler::{NodeCandidate, SchedulingEngine};
 use crate::identity::NodeId;
-use crate::lms::{InferenceRequest, LmsAdapter, LmsResult};
-use crate::registry::ModelEntry;
+use crate::registry::LoadState;
 use anyhow::Result;
-use axum::extract::State;
-use axum::http::StatusCode;
-use std::net::IpAddr;
-use std::sync::Arc;
-use std::sync::RwLock;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, RwLock};
+
+/// Port LM Studio's REST API listens on, on every node.
+pub const LMS_PORT: u16 = 1234;
 
 /// Routing mode selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +30,8 @@ pub enum RoutingMode {
 pub struct RouteTarget {
     pub node_id: NodeId,
     pub inference_addr: String, // e.g. "http://10.0.0.5:1234"
+    /// Where the node's signed lifecycle API is reached (this node: loopback).
+    pub api_addr: SocketAddr,
     pub model: String,
     pub mode: RoutingMode,
     pub score: f64,
@@ -57,7 +62,8 @@ impl Router {
         *self.mode.read().unwrap()
     }
 
-    /// Select the best node to serve `model` for `request`.
+    /// Select the best node to serve `model`. `None` when no node the
+    /// operator trusts has the model.
     pub async fn route(&self, model: &str) -> Result<Option<RouteTarget>> {
         let mode = *self.mode.read().unwrap();
         let candidates = self.candidate_nodes(model).await?;
@@ -65,118 +71,114 @@ impl Router {
             return Ok(None);
         }
 
-        // Build scored candidates.
-        let mut scored: Vec<(crate::control::scheduler::NodeScore, NodeCandidate)> = Vec::new();
-        for cand in &candidates {
-            let score = self.scheduling.score(cand);
-            scored.push((score, cand.clone()));
-        }
+        // For model-affinity, strongly prefer loaded models; both modes then
+        // order by the scheduler's weighted score.
+        let mut scored: Vec<(crate::control::scheduler::NodeScore, NodeCandidate)> = candidates
+            .iter()
+            .map(|cand| (self.scheduling.score(cand), cand.clone()))
+            .collect();
+        scored.sort_by(|a, b| {
+            let loaded_first = match mode {
+                RoutingMode::ModelAffinity => b.1.model_loaded.cmp(&a.1.model_loaded),
+                RoutingMode::LoadBalanced => std::cmp::Ordering::Equal,
+            };
+            loaded_first.then_with(|| {
+                b.0.score
+                    .partial_cmp(&a.0.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        });
 
-        // For model-affinity, strongly prefer loaded models.
-        let best = match mode {
-            RoutingMode::ModelAffinity => {
-                scored.sort_by(|a, b| {
-                    // loaded first, then score
-                    let a_loaded = a.1.model_loaded;
-                    let b_loaded = b.1.model_loaded;
-                    b_loaded.cmp(&a_loaded).then_with(|| {
-                        b.0.score
-                            .partial_cmp(&a.0.score)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                });
-                scored.into_iter().next()
-            }
-            RoutingMode::LoadBalanced => {
-                scored.sort_by(|a, b| {
-                    b.0.score
-                        .partial_cmp(&a.0.score)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                scored.into_iter().next()
-            }
+        let Some((score, cand)) = scored.into_iter().next() else {
+            return Ok(None);
         };
-
-        match best {
-            Some((score, cand)) => {
-                let node_info = self.swarm.node_info(&cand.node_id);
-                // Peers expose LM Studio on port 1234; the swarm listen port is 9100.
-                let ip = node_info
-                    .as_ref()
-                    .map(|n| n.listen_addr.ip().to_string())
-                    .unwrap_or_else(|| "127.0.0.1".to_string());
-                let inference_addr = format!("http://{ip}:1234");
-                Ok(Some(RouteTarget {
-                    node_id: cand.node_id,
-                    inference_addr,
-                    model: model.to_string(),
-                    mode,
-                    score: score.score,
-                    reason: score.reasons.join(", "),
-                }))
-            }
-            None => Ok(None),
+        let Some(info) = self.swarm.node_info(&cand.node_id) else {
+            return Ok(None);
+        };
+        let is_local = cand.node_id == self.swarm.identity();
+        // Local inference always goes over loopback. Peers expose LM Studio on
+        // port 1234 at the address their beacons arrived from.
+        let (lms_ip, api_addr) = if is_local {
+            (
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), info.api_port),
+            )
+        } else {
+            (
+                info.address,
+                SocketAddr::new(info.address, info.api_port),
+            )
+        };
+        if info.api_port == 0 {
+            // Peer is still on a beacon format without the API port.
+            return Ok(None);
         }
+        Ok(Some(RouteTarget {
+            node_id: cand.node_id,
+            inference_addr: format!("http://{lms_ip}:{LMS_PORT}"),
+            api_addr,
+            model: model.to_string(),
+            mode,
+            score: score.score,
+            reason: score.reasons.join(", "),
+        }))
     }
 
-    /// Gather candidate nodes that can serve `model`, including local node.
+    /// Nodes that hold `model`: this node plus trusted, healthy peers.
     async fn candidate_nodes(&self, model: &str) -> Result<Vec<NodeCandidate>> {
-        let mut out: Vec<NodeCandidate> = Vec::new();
         let local_id = self.swarm.identity();
+        let peers = self.swarm.schedulable_nodes();
 
-        // Local node candidate.
-        let local = self.build_local_candidate(model, local_id).await?;
-        out.push(local);
+        let (local_has, peer_has) = {
+            let registry_arc = self.swarm.registry();
+            let registry = registry_arc.read().unwrap();
+            let local_has = registry.models_on_node(&local_id).iter().any(|m| m.id == model);
+            let peer_has: Vec<bool> = peers
+                .iter()
+                .map(|p| registry.models_on_node(&p.node_id).iter().any(|m| m.id == model))
+                .collect();
+            (local_has, peer_has)
+        };
 
-        // Remote schedulable peers.
-        for peer in self.swarm.schedulable_nodes() {
-            let cand = self.build_peer_candidate(model, &peer).await?;
-            out.push(cand);
+        let mut out: Vec<NodeCandidate> = Vec::new();
+        if local_has {
+            out.push(self.build_local_candidate(model, local_id).await);
         }
-
+        for (peer, has) in peers.into_iter().zip(peer_has) {
+            if has {
+                out.push(self.build_peer_candidate(model, &peer).await?);
+            }
+        }
         Ok(out)
     }
 
-    async fn build_local_candidate(&self, model: &str, node_id: NodeId) -> Result<NodeCandidate> {
-        // Local hardware + model state from registry.
-        let hw = self.local_hardware_snapshot().await;
-        let vram_total = hw
-            .gpus
-            .iter()
-            .map(|g| g.vram_total_bytes.unwrap_or(0))
-            .max()
-            .unwrap_or(0);
-        let vram_used = hw
-            .gpus
-            .iter()
-            .map(|g| g.vram_used_bytes.unwrap_or(0))
-            .max()
-            .unwrap_or(0);
+    async fn build_local_candidate(&self, model: &str, node_id: NodeId) -> NodeCandidate {
+        // Real telemetry, as refreshed by the hardware loop. Empty until the
+        // first sample arrives.
+        let hw = self
+            .swarm
+            .node_info(&node_id)
+            .and_then(|n| n.hardware)
+            .unwrap_or_default();
+        let (vram_total, vram_used) = largest_gpu(&hw);
         let available = vram_total.saturating_sub(vram_used);
 
-        let model_entry = self
-            .swarm
-            .registry()
-            .read()
-            .unwrap()
-            .get(model)
-            .cloned();
+        let model_entry = self.swarm.registry().read().unwrap().get(model).cloned();
         let loaded = model_entry
             .as_ref()
-            .map_or(false, |m| m.load_state == crate::registry::LoadState::Loaded);
-        let model_mem = model_entry
-            .as_ref()
-            .and_then(|m| m.memory_requirement_bytes);
-        let fits = model_mem.map_or(true, |m| m <= available.saturating_add(0));
+            .map_or(false, |m| m.load_state == LoadState::Loaded);
+        let model_mem = model_entry.as_ref().and_then(|m| m.memory_requirement_bytes);
+        // The broker enforces the real margin before loading; this only ranks.
+        let fits = model_mem.map_or(true, |m| m <= available);
 
-        Ok(NodeCandidate {
+        NodeCandidate {
             node_id,
             model_loaded: loaded,
             model_fits_vram: fits,
             vram_available_bytes: available,
             vram_total_bytes: vram_total,
             model_memory_bytes: model_mem,
-            queue_depth: 0, // local queue not yet tracked
+            queue_depth: 0, // per-node queue depth is not reported yet
             gpu_utilization: hw.gpus.first().and_then(|g| g.utilization_percent),
             cpu_utilization: hw.cpu_utilization_percent,
             gpu_temperature: hw.gpus.first().and_then(|g| g.temperature_c),
@@ -185,44 +187,18 @@ impl Router {
             bandwidth_mbps: None,
             health_score: 1.0,
             manual_priority: self.scheduling.manual_priority(&node_id),
-        })
+        }
     }
 
-    async fn build_peer_candidate(
-        &self,
-        model: &str,
-        peer: &crate::control::NodeInfo,
-    ) -> Result<NodeCandidate> {
+    async fn build_peer_candidate(&self, model: &str, peer: &crate::control::NodeInfo) -> Result<NodeCandidate> {
         let hw = peer.hardware.clone().unwrap_or_default();
-        let vram_total = hw
-            .gpus
-            .iter()
-            .map(|g| g.vram_total_bytes.unwrap_or(0))
-            .max()
-            .unwrap_or(0);
-        let vram_used = hw
-            .gpus
-            .iter()
-            .map(|g| g.vram_used_bytes.unwrap_or(0))
-            .max()
-            .unwrap_or(0);
+        let (vram_total, vram_used) = largest_gpu(&hw);
         let available = vram_total.saturating_sub(vram_used);
 
-        // Check if peer has the model loaded via registry (reported by peer telemetry).
-        let model_entry = self
-            .swarm
-            .registry()
-            .read()
-            .unwrap()
-            .get(model)
-            .cloned();
+        let model_entry = self.swarm.registry().read().unwrap().get(model).cloned();
         let loaded = model_entry
             .as_ref()
-            .and_then(|m| m.host_node)
-            .map_or(false, |h| h == peer.node_id)
-            && model_entry
-                .as_ref()
-                .map_or(false, |m| m.load_state == crate::registry::LoadState::Loaded);
+            .map_or(false, |m| m.host_node == Some(peer.node_id) && m.load_state == LoadState::Loaded);
         let model_mem = model_entry.as_ref().and_then(|m| m.memory_requirement_bytes);
         let fits = model_mem.map_or(true, |m| m <= available);
 
@@ -233,7 +209,7 @@ impl Router {
             vram_available_bytes: available,
             vram_total_bytes: vram_total,
             model_memory_bytes: model_mem,
-            queue_depth: 0, // peer queue depth tracked via telemetry (Phase 3+)
+            queue_depth: 0, // peer queue depth is not reported yet
             gpu_utilization: hw.gpus.first().and_then(|g| g.utilization_percent),
             cpu_utilization: hw.cpu_utilization_percent,
             gpu_temperature: hw.gpus.first().and_then(|g| g.temperature_c),
@@ -244,14 +220,31 @@ impl Router {
             manual_priority: self.scheduling.manual_priority(&peer.node_id),
         })
     }
+}
 
-    async fn local_hardware_snapshot(&self) -> crate::hardware::traits::HardwareSnapshot {
-        crate::hardware::traits::HardwareSnapshot::default()
-    }
+/// (total, used) of the GPU with the most VRAM, or (0, 0) without one.
+fn largest_gpu(hw: &crate::hardware::traits::HardwareSnapshot) -> (u64, u64) {
+    hw.gpus
+        .iter()
+        .max_by_key(|g| g.vram_total_bytes.unwrap_or(0))
+        .map(|g| (g.vram_total_bytes.unwrap_or(0), g.vram_used_bytes.unwrap_or(0)))
+        .unwrap_or((0, 0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    // Routing tests require a full SwarmControl; covered by integration tests.
+
+    #[test]
+    fn largest_gpu_ignores_missing_values() {
+        let mut hw = crate::hardware::traits::HardwareSnapshot::default();
+        assert_eq!(largest_gpu(&hw), (0, 0));
+        hw.gpus.push(crate::hardware::traits::GpuInfo::default());
+        hw.gpus.push(crate::hardware::traits::GpuInfo {
+            vram_total_bytes: Some(8),
+            vram_used_bytes: Some(3),
+            ..Default::default()
+        });
+        assert_eq!(largest_gpu(&hw), (8, 3));
+    }
 }

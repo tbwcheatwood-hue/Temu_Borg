@@ -4,7 +4,6 @@
 //! historical performance. Honest about what is known vs. unknown.
 
 use crate::identity::NodeId;
-use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -17,6 +16,7 @@ pub struct ModelCapabilities {
 }
 
 /// Quantization format (unknown when LM Studio does not report it).
+#[allow(non_camel_case_types)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Quantization {
     Q4_0,
@@ -144,21 +144,53 @@ impl ModelRegistry {
         let roles = entry.roles.clone();
         self.models.insert(id.clone(), entry);
         if let Some(node) = node {
-            self.node_models
-                .entry(node)
-                .or_default()
-                .push(id.clone());
+            // Called once per tick: append only when missing so lists cannot grow forever.
+            let list = self.node_models.entry(node).or_default();
+            if !list.contains(&id) {
+                list.push(id.clone());
+            }
         }
         for role in &roles {
-            self.role_models
-                .entry(role.clone())
-                .or_default()
-                .push(id.clone());
+            let list = self.role_models.entry(role.clone()).or_default();
+            if !list.contains(&id) {
+                list.push(id.clone());
+            }
+        }
+    }
+
+    /// Remove a model and its node index entry.
+    pub fn remove(&mut self, id: &str) {
+        if let Some(old_node) = self.models.remove(id).and_then(|e| e.host_node) {
+            if let Some(list) = self.node_models.get_mut(&old_node) {
+                list.retain(|m| m != id);
+            }
+        }
+    }
+
+    /// Set a node's inventory to exactly `entries`: models that node no longer
+    /// has are removed, so a refresh can never grow the registry.
+    pub fn replace_node_models(&mut self, node: NodeId, entries: Vec<ModelEntry>) {
+        let keep: std::collections::HashSet<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        let stale: Vec<String> = self
+            .models_on_node(&node)
+            .into_iter()
+            .filter(|e| !keep.contains(e.id.as_str()))
+            .map(|e| e.id.clone())
+            .collect();
+        for id in stale {
+            self.remove(&id);
+        }
+        for entry in entries {
+            self.upsert(entry);
         }
     }
 
     pub fn get(&self, id: &str) -> Option<&ModelEntry> {
         self.models.get(id)
+    }
+
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut ModelEntry> {
+        self.models.get_mut(id)
     }
 
     pub fn models_on_node(&self, node_id: &NodeId) -> Vec<&ModelEntry> {
@@ -210,7 +242,7 @@ impl ModelRegistry {
                 .enumerate()
                 .map(|(i, m)| (-(i as i32), m.as_str()))
                 .collect();
-            entries.sort_by_cached_key(|e| {
+            entries.sort_by_cached_key(|_e| {
                 preferred
                     .get(&0)
                     .map(|_| 0)
@@ -265,9 +297,26 @@ mod tests {
     }
 
     #[test]
+    fn repeated_upserts_do_not_grow_index() {
+        let mut reg = ModelRegistry::new();
+        let id = NodeId::from_bytes([3u8; 32]);
+        for _ in 0..1000 {
+            let mut m = ModelEntry::new("m".into(), "m".into());
+            m.host_node = Some(id);
+            m.roles = vec!["swarm/coder".into()];
+            reg.upsert(m);
+        }
+        assert_eq!(reg.models_on_node(&id).len(), 1);
+        assert_eq!(reg.models_for_role("swarm/coder").len(), 1);
+        reg.remove("m");
+        assert!(reg.get("m").is_none());
+        assert!(reg.models_on_node(&id).is_empty());
+    }
+
+    #[test]
     fn role_candidates_preferred_first() {
         let mut reg = ModelRegistry::new();
-        for (i, mid) in ["c", "a", "b"].iter().enumerate() {
+        for mid in ["c", "a", "b"] {
             let mut m = ModelEntry::new(mid.to_string(), mid.to_string());
             m.roles = vec!["swarm/draft".into()];
             reg.upsert(m);

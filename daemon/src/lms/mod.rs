@@ -1,8 +1,8 @@
 //! LM Studio adapter module.
 //!
-//! `trait.rs`      - `LmsAdapter` trait + `MockLmsAdapter` test double.
+//! `adapter_trait.rs` - `LmsAdapter` trait + `MockLmsAdapter` test double.
 //! `cli.rs`        - `lms` CLI wrapper (lifecycle: load/unload/status/list).
-//! `rest.rs`       - LM Studio local REST API client (inference + models).
+//! `rest.rs`       - LM Studio local REST API client (model list fallback).
 //! `adapter.rs`    - Combined real adapter (CLI + REST) implementing `LmsAdapter`.
 
 pub mod adapter;

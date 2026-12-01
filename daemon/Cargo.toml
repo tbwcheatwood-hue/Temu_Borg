@@ -1,7 +1,8 @@
 [package]
 name = "lm-swarm-daemon"
-version = "0.1.0"
-edition = "2024"
+version = { workspace = true }
+edition = { workspace = true }
+authors = { workspace = true }
 description = "LM Studio native LAN AI swarm node daemon and gateway"
 
 [[bin]]
@@ -31,12 +32,6 @@ axum = { version = "0.8", features = ["ws"] }
 # Tower HTTP (trace layer)
 tower-http = { version = "0.5", features = ["trace"] }
 
-# WebSocket
-tokio-tungstenite = "0.21"
-
-# Stream utilities
-tokio-stream = "0.1"
-
 # SQLite persistence (bundled, no system dependency)
 rusqlite = { version = "0.33", features = ["bundled", "chrono"] }
 
@@ -47,9 +42,6 @@ uuid = { version = "1", features = ["v4"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand = "0.8"
 
-# Networking / discovery
-socket2 = "0.5"
-
 # Hardware telemetry
 sysinfo = "0.33"
 
@@ -58,7 +50,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # Error handling
-thiserror = "1"
 anyhow = "1"
 
 # Async utilities

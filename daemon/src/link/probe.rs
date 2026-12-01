@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 
 const PROBE_PAYLOAD_BYTES: usize = 1 << 20; // 1 MiB bulk transfer
 const PING_COUNT: usize = 5;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Concrete link prober using TCP ping + bulk transfer.
 pub struct TcpLinkProber {
@@ -47,7 +46,7 @@ impl TcpLinkProber {
 #[async_trait::async_trait]
 impl LinkProbe for TcpLinkProber {
     async fn probe(&self, peer: NodeId, addr: SocketAddr) -> LinkProbeResult {
-        let started = Instant::now();
+        let _started = Instant::now();
         // Latency: several small round-trips.
         let mut rtts: Vec<f64> = Vec::with_capacity(PING_COUNT);
         for _ in 0..PING_COUNT {

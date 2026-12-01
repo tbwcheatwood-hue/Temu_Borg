@@ -1,23 +1,75 @@
 //! VRAM broker: safe model loading/unloading with active-request protection.
+//!
+//! Runs on the node that owns the LM Studio instance. Loading a model may
+//! require evicting what is resident; a resident model is only ever unloaded
+//! when it has no active requests, and a load only proceeds when the target
+//! fits in VRAM alongside the configured safety margin.
 
 use crate::config::VramConfig;
+use crate::hardware::traits::HardwareAdapter;
 use crate::identity::NodeId;
-use crate::lms::{LmsAdapter, LmsError, LmsResult};
-use anyhow::Result;
-use async_trait::async_trait;
+use crate::lms::{LmsAdapter, LmsError};
 use std::collections::HashMap;
-use tokio::sync::Mutex as TokioMutex;
+use std::sync::Arc;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
-use tracing;
+use tokio::sync::Mutex as TokioMutex;
+use tracing::info;
 
 /// Per-node lifecycle lock serializing load/unload operations.
 type NodeLock = Arc<TokioMutex<()>>;
 
 /// Tracks how many requests are actively being served for a model on a node.
 type ActiveRefs = Arc<RwLock<HashMap<(NodeId, String), Arc<AtomicU32>>>>;
+
+/// Why a model could not be made ready on a node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnsureError {
+    /// A resident model is serving requests and cannot be evicted.
+    Busy(String),
+    /// Even with every idle resident evicted, the target does not fit.
+    DoesNotFit { required: u64, available: u64 },
+    /// Larger than the whole accelerator: no amount of eviction could help.
+    TooLargeForNode { required: u64, total: u64 },
+    /// No size estimate for the target, so the margin cannot be checked.
+    UnknownSize(String),
+    /// Upstream LM Studio failure.
+    Lms(LmsError),
+}
+
+impl std::fmt::Display for EnsureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EnsureError::Busy(m) => write!(f, "node is serving '{m}'; cannot evict it right now"),
+            EnsureError::DoesNotFit { required, available } => write!(
+                f,
+                "model needs {required} bytes including the safety margin but only {available} bytes of VRAM are free"
+            ),
+            EnsureError::TooLargeForNode { required, total } => write!(
+                f,
+                "model needs {required} bytes including the safety margin but this node's GPU only has {total} bytes"
+            ),
+            EnsureError::UnknownSize(m) => write!(f, "no size estimate for '{m}'; refusing to load blind"),
+            EnsureError::Lms(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for EnsureError {}
+
+impl From<LmsError> for EnsureError {
+    fn from(e: LmsError) -> Self {
+        EnsureError::Lms(e)
+    }
+}
+
+/// What `ensure_model` had to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnsureOutcome {
+    AlreadyLoaded,
+    Loaded { evicted: Vec<String> },
+}
 
 pub struct VramBroker {
     config: VramConfig,
@@ -46,7 +98,7 @@ impl VramBroker {
     }
 
     pub fn release_active_request(&self, node_id: NodeId, model: &str) {
-        let mut map = self.active_requests.write().unwrap();
+        let map = self.active_requests.write().unwrap();
         if let Some(counter) = map.get(&(node_id, model.to_string())) {
             counter.fetch_sub(1, Ordering::SeqCst);
         }
@@ -61,14 +113,20 @@ impl VramBroker {
         self.active_request_count(node_id, model) > 0
     }
 
-    /// Estimate whether `model_memory` can safely be added to a node given
-    /// current usage and configured safety margins.
-    pub fn can_fit(
-        &self,
-        vram_total: u64,
-        vram_used: u64,
-        model_memory: u64,
-    ) -> bool {
+    /// Models on `node_id` with in-flight requests, with their counts.
+    pub fn active_requests_on(&self, node_id: NodeId) -> Vec<(String, u32)> {
+        self.active_requests
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|((n, _), _)| *n == node_id)
+            .map(|((_, m), c)| (m.clone(), c.load(Ordering::SeqCst)))
+            .filter(|(_, c)| *c > 0)
+            .collect()
+    }
+
+    /// Whether `model_memory` plus the safety margin fits in free VRAM.
+    pub fn can_fit(&self, vram_total: u64, vram_used: u64, model_memory: u64) -> bool {
         let available = vram_total.saturating_sub(vram_used);
         let required = model_memory.saturating_add(self.config.safety_margin_bytes);
         available >= required
@@ -79,104 +137,149 @@ impl VramBroker {
         self.config.safety_margin_bytes
     }
 
-    /// Ensure `target` is loaded on `node`. If a different model is loaded and
-    /// VRAM is insufficient, evict the resident model (only if it has no active
-    /// requests), then load the target.
+    /// Make sure `target` is loaded on this node's LM Studio instance.
     ///
-    /// Returns the model that is now loaded on the node.
+    /// Idle resident models are evicted one at a time until the target fits
+    /// with the safety margin; a resident with active requests is never
+    /// touched and fails the attempt with `Busy`. Unloads and loads are
+    /// time-bounded and verified afterwards. Without a GPU there is no VRAM
+    /// budget to protect, so the fit check is skipped.
     pub async fn ensure_model(
         &self,
         node_id: NodeId,
         target: &str,
         lms: &dyn LmsAdapter,
-    ) -> LmsResult<String> {
+        hardware: &dyn HardwareAdapter,
+    ) -> Result<EnsureOutcome, EnsureError> {
         let lock = self.node_lock(node_id);
         let _lock = lock.lock().await;
 
-        let loaded = lms.is_loaded(target).await?;
-        if loaded {
-            return Ok(target.to_string());
+        let status = lms.status().await?;
+        if status.models_loaded.iter().any(|m| m == target) {
+            return Ok(EnsureOutcome::AlreadyLoaded);
         }
 
-        // Check what is currently loaded.
-        let status = lms.status().await?;
-        let resident = status.models_loaded.first().cloned();
+        let model_mem = lms.estimate_model_memory(target).await?;
+        let Some(model_mem) = model_mem else {
+            return Err(EnsureError::UnknownSize(target.to_string()));
+        };
 
-        let model_mem = lms
-            .estimate_model_memory(target)
-            .await?
-            .unwrap_or(self.config.reserve_bytes);
+        // Never evict for a lost cause: if the model cannot fit on an empty
+        // GPU, refuse before touching anything that is resident.
+        let (vram_total, _) = accelerator_vram(hardware).await;
+        if vram_total > 0 && !self.can_fit(vram_total, 0, model_mem) {
+            return Err(EnsureError::TooLargeForNode {
+                required: model_mem.saturating_add(self.config.safety_margin_bytes),
+                total: vram_total,
+            });
+        }
 
-        let vram_total = status
-            .server_port
-            .map(|_| 0u64) // placeholder; real VRAM comes from hardware telemetry
-            .unwrap_or(0);
+        let mut residents: Vec<String> = status
+            .models_loaded
+            .into_iter()
+            .filter(|m| m != target)
+            .collect();
+        let mut evicted = Vec::new();
 
-        // If resident model differs and won't fit, attempt safe eviction.
-        if let Some(cur) = &resident {
-            if cur != target {
-                if !self.has_active_requests(node_id, cur) {
-                    tracing::info!(node = %node_id, from = %cur, to = %target, "evicting resident model for VRAM");
-                    self.swap_model(node_id, cur, target, lms).await?;
-                    return Ok(target.to_string());
+        // Decide before touching anything: if eviction is needed and the idle
+        // residents together cannot free enough, refuse now rather than evict
+        // some of them and fail halfway.
+        let (vram_total, vram_used) = accelerator_vram(hardware).await;
+        if vram_total > 0 && !self.can_fit(vram_total, vram_used, model_mem) {
+            let needed = model_mem
+                .saturating_add(self.config.safety_margin_bytes)
+                .saturating_sub(vram_total.saturating_sub(vram_used));
+            let mut idle_free = 0u64;
+            let mut first_busy: Option<String> = None;
+            for resident in &residents {
+                if self.has_active_requests(node_id, resident) {
+                    first_busy.get_or_insert_with(|| resident.clone());
                 } else {
-                    return Err(LmsError::Unavailable(format!(
-                        "node holds {cur} with active requests; cannot evict for {target}"
-                    )));
+                    idle_free = idle_free.saturating_add(
+                        lms.estimate_model_memory(resident).await?.unwrap_or(0),
+                    );
+                }
+            }
+            if idle_free < needed {
+                if let Some(busy) = first_busy {
+                    return Err(EnsureError::Busy(busy));
                 }
             }
         }
 
-        // No conflicting resident: load directly.
-        lms.load_model(target, Some("max")).await?;
-        Ok(target.to_string())
+        while !residents.is_empty() {
+            // Re-measure before every decision: eviction frees what it frees.
+            let (vram_total, vram_used) = accelerator_vram(hardware).await;
+            if vram_total == 0 || self.can_fit(vram_total, vram_used, model_mem) {
+                break;
+            }
+            let resident = residents.remove(0);
+            if self.has_active_requests(node_id, &resident) {
+                continue; // never touched; the pre-check made sure the idle ones suffice
+            }
+            self.unload_verified(node_id, &resident, lms).await?;
+            evicted.push(resident);
+        }
+
+        let (vram_total, vram_used) = accelerator_vram(hardware).await;
+        if vram_total > 0 && !self.can_fit(vram_total, vram_used, model_mem) {
+            return Err(EnsureError::DoesNotFit {
+                required: model_mem.saturating_add(self.config.safety_margin_bytes),
+                available: vram_total.saturating_sub(vram_used),
+            });
+        }
+
+        let load_fut = lms.load_model(target, Some("max"));
+        match tokio::time::timeout(Duration::from_secs(self.config.load_timeout_secs), load_fut).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => return Err(LmsError::TimedOut.into()),
+        }
+        if !lms.is_loaded(target).await.unwrap_or(false) {
+            return Err(LmsError::LoadFailed(format!("{target} not available after load")).into());
+        }
+
+        info!(node = %node_id, model = %target, evicted = ?evicted, "model loaded");
+        Ok(EnsureOutcome::Loaded { evicted })
     }
 
-    /// Swap `from` for `to` on a node: unload then load, with verification.
-    pub async fn swap_model(
+    /// Unload `model` from this node. Refused while it is serving requests.
+    pub async fn unload_model(
         &self,
         node_id: NodeId,
-        from: &str,
-        to: &str,
+        model: &str,
         lms: &dyn LmsAdapter,
-    ) -> LmsResult<()> {
-        if self.has_active_requests(node_id, from) {
-            return Err(LmsError::Unavailable(format!(
-                "refusing to unload {from} with active inference requests"
-            )));
+    ) -> Result<(), EnsureError> {
+        let lock = self.node_lock(node_id);
+        let _lock = lock.lock().await;
+        self.unload_verified(node_id, model, lms).await
+    }
+
+    async fn unload_verified(&self, node_id: NodeId, model: &str, lms: &dyn LmsAdapter) -> Result<(), EnsureError> {
+        if self.has_active_requests(node_id, model) {
+            return Err(EnsureError::Busy(model.to_string()));
         }
-
-        let unload_timeout = Duration::from_secs(self.config.unload_timeout_secs);
-        let load_timeout = Duration::from_secs(self.config.load_timeout_secs);
-
-        // Unload.
-        let unload_fut = lms.unload_model(from);
-        match tokio::time::timeout(unload_timeout, unload_fut).await {
+        let unload_fut = lms.unload_model(model);
+        match tokio::time::timeout(Duration::from_secs(self.config.unload_timeout_secs), unload_fut).await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(LmsError::UnloadFailed(format!("{from}: {e}"))),
-            Err(_) => return Err(LmsError::TimedOut),
+            Ok(Err(e)) => return Err(LmsError::UnloadFailed(format!("{model}: {e}")).into()),
+            Err(_) => return Err(LmsError::TimedOut.into()),
         }
-
-        // Verify VRAM released by re-checking loaded state.
-        if lms.is_loaded(from).await.unwrap_or(false) {
-            return Err(LmsError::UnloadFailed(format!("{from} still reported loaded")));
+        if lms.is_loaded(model).await.unwrap_or(false) {
+            return Err(LmsError::UnloadFailed(format!("{model} still reported loaded")).into());
         }
-
-        // Load target.
-        let load_fut = lms.load_model(to, Some("max"));
-        match tokio::time::timeout(load_timeout, load_fut).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(LmsError::LoadFailed(format!("{to}: {e}"))),
-            Err(_) => return Err(LmsError::TimedOut),
-        }
-
-        if !lms.is_loaded(to).await.unwrap_or(false) {
-            return Err(LmsError::LoadFailed(format!("{to} not available after load")));
-        }
-
-        tracing::info!(node = %node_id, from, to, "model swap complete");
+        info!(node = %node_id, model, "model unloaded");
         Ok(())
     }
+}
+
+/// (total, used) bytes of the GPU with the largest VRAM, or (0, 0) without a GPU.
+async fn accelerator_vram(hardware: &dyn HardwareAdapter) -> (u64, u64) {
+    let gpus = hardware.snapshot().await.gpus;
+    let Some(gpu) = gpus.iter().max_by_key(|g| g.vram_total_bytes.unwrap_or(0)) else {
+        return (0, 0);
+    };
+    (gpu.vram_total_bytes.unwrap_or(0), gpu.vram_used_bytes.unwrap_or(0))
 }
 
 impl Default for VramBroker {
@@ -188,7 +291,47 @@ impl Default for VramBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lms::MockLmsAdapter;
+    use crate::hardware::traits::{GpuInfo, GpuVendor, HardwareSnapshot};
+    use crate::lms::{LmsResult, MockLmsAdapter};
+    use async_trait::async_trait;
+    use std::sync::atomic::AtomicU64;
+
+    /// Reports a fixed GPU, optionally driven by a shared used-bytes counter.
+    struct FixedGpu {
+        total: u64,
+        used: Arc<AtomicU64>,
+    }
+
+    #[async_trait]
+    impl HardwareAdapter for FixedGpu {
+        async fn snapshot(&self) -> HardwareSnapshot {
+            HardwareSnapshot {
+                gpus: vec![GpuInfo {
+                    index: 0,
+                    vendor: GpuVendor::Nvidia,
+                    name: Some("test".into()),
+                    vram_total_bytes: Some(self.total),
+                    vram_used_bytes: Some(self.used.load(Ordering::SeqCst)),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+        }
+        fn name(&self) -> &'static str {
+            "fixed"
+        }
+    }
+
+    fn mock_with(sizes: &[(&str, u64)], loaded: &[&str]) -> MockLmsAdapter {
+        let mock = MockLmsAdapter::default();
+        for (id, size) in sizes {
+            mock.sizes.write().unwrap().insert(id.to_string(), *size);
+        }
+        *mock.loaded.write().unwrap() = loaded.iter().map(|s| s.to_string()).collect();
+        mock
+    }
+
+    const GB: u64 = 1024 * 1024 * 1024;
 
     #[tokio::test]
     async fn can_fit_logic() {
@@ -201,22 +344,168 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuse_evict_with_active_requests() {
+    async fn active_request_tracking() {
         let b = VramBroker::new(Default::default());
         let id = NodeId::from_bytes([7u8; 32]);
         b.record_active_request(id, "model-a".into());
-        assert!(b.has_active_requests(id, "model-a"));
+        b.record_active_request(id, "model-a".into());
+        assert_eq!(b.active_request_count(id, "model-a"), 2);
+        assert_eq!(b.active_requests_on(id), vec![("model-a".to_string(), 2)]);
+        b.release_active_request(id, "model-a");
         b.release_active_request(id, "model-a");
         assert!(!b.has_active_requests(id, "model-a"));
     }
 
     #[tokio::test]
-    async fn swap_refused_when_active() {
+    async fn unload_refused_while_model_is_serving() {
         let b = VramBroker::new(Default::default());
-        let lms = MockLmsAdapter::default();
+        let lms = mock_with(&[], &["model-a"]);
         let id = NodeId::from_bytes([8u8; 32]);
         b.record_active_request(id, "model-a".into());
-        let res = b.swap_model(id, "model-a", "model-b", &lms).await;
-        assert!(res.is_err());
+        let res = b.unload_model(id, "model-a", &lms).await;
+        assert_eq!(res, Err(EnsureError::Busy("model-a".into())));
+        assert!(lms.loaded.read().unwrap().contains(&"model-a".to_string()));
+    }
+
+    #[tokio::test]
+    async fn unload_idle_model_succeeds() {
+        let b = VramBroker::new(Default::default());
+        let lms = mock_with(&[], &["model-a"]);
+        let id = NodeId::from_bytes([8u8; 32]);
+        b.unload_model(id, "model-a", &lms).await.unwrap();
+        assert!(lms.loaded.read().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn already_loaded_needs_no_work() {
+        let b = VramBroker::new(Default::default());
+        let lms = mock_with(&[("model-b", 4 * GB)], &["model-b"]);
+        let hw = FixedGpu { total: 8 * GB, used: Arc::new(AtomicU64::new(4 * GB)) };
+        let id = NodeId::from_bytes([8u8; 32]);
+        let out = b.ensure_model(id, "model-b", &lms, &hw).await;
+        assert_eq!(out, Ok(EnsureOutcome::AlreadyLoaded));
+    }
+
+    #[tokio::test]
+    async fn loads_when_it_fits_without_eviction() {
+        let b = VramBroker::new(VramConfig { safety_margin_bytes: GB, ..Default::default() });
+        let lms = mock_with(&[("model-b", 3 * GB)], &["model-a"]);
+        let hw = FixedGpu { total: 8 * GB, used: Arc::new(AtomicU64::new(2 * GB)) };
+        let id = NodeId::from_bytes([8u8; 32]);
+        let out = b.ensure_model(id, "model-b", &lms, &hw).await;
+        assert_eq!(out, Ok(EnsureOutcome::Loaded { evicted: vec![] }));
+        // The idle resident was left alone because everything fit.
+        assert_eq!(*lms.loaded.read().unwrap(), vec!["model-a".to_string(), "model-b".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn evicts_idle_resident_when_needed() {
+        let b = VramBroker::new(VramConfig { safety_margin_bytes: GB, ..Default::default() });
+        // 8G total, 4G held by model-a. model-b (4G) + 1G margin cannot fit
+        // beside it, so the idle model-a has to go first.
+        let inner = mock_with(&[("model-a", 4 * GB), ("model-b", 4 * GB)], &["model-a"]);
+        let used = Arc::new(AtomicU64::new(4 * GB));
+        let hw = FixedGpu { total: 8 * GB, used: Arc::clone(&used) };
+        let lms = EvictingMock { inner, used: Arc::clone(&used) };
+        let id = NodeId::from_bytes([8u8; 32]);
+        let out = b.ensure_model(id, "model-b", &lms, &hw).await;
+        assert_eq!(out, Ok(EnsureOutcome::Loaded { evicted: vec!["model-a".to_string()] }));
+        assert_eq!(*lms.inner.loaded.read().unwrap(), vec!["model-b".to_string()]);
+    }
+
+    /// Delegates to `MockLmsAdapter` and frees the GPU when a model unloads.
+    struct EvictingMock {
+        inner: MockLmsAdapter,
+        used: Arc<AtomicU64>,
+    }
+
+    #[async_trait]
+    impl LmsAdapter for EvictingMock {
+        async fn is_installed(&self) -> bool { self.inner.is_installed().await }
+        async fn status(&self) -> LmsResult<crate::lms::LmsStatus> { self.inner.status().await }
+        async fn list_models(&self) -> LmsResult<Vec<crate::lms::LmsModel>> { self.inner.list_models().await }
+        async fn load_model(&self, identifier: &str, gpu_allocation: Option<&str>) -> LmsResult<()> {
+            self.inner.load_model(identifier, gpu_allocation).await
+        }
+        async fn unload_model(&self, identifier: &str) -> LmsResult<()> {
+            self.inner.unload_model(identifier).await?;
+            self.used.store(0, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn is_loaded(&self, identifier: &str) -> LmsResult<bool> { self.inner.is_loaded(identifier).await }
+        async fn capabilities(&self) -> LmsResult<crate::lms::BackendCapabilities> { self.inner.capabilities().await }
+        async fn estimate_model_memory(&self, identifier: &str) -> LmsResult<Option<u64>> { self.inner.estimate_model_memory(identifier).await }
+    }
+
+    #[tokio::test]
+    async fn refuses_to_evict_a_busy_resident() {
+        let b = VramBroker::new(VramConfig { safety_margin_bytes: GB, ..Default::default() });
+        let lms = mock_with(&[("model-a", 4 * GB), ("model-b", 4 * GB)], &["model-a"]);
+        let hw = FixedGpu { total: 8 * GB, used: Arc::new(AtomicU64::new(4 * GB)) };
+        let id = NodeId::from_bytes([8u8; 32]);
+        b.record_active_request(id, "model-a".into());
+        let out = b.ensure_model(id, "model-b", &lms, &hw).await;
+        assert_eq!(out, Err(EnsureError::Busy("model-a".into())));
+        assert_eq!(*lms.loaded.read().unwrap(), vec!["model-a".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn refuses_when_it_cannot_fit() {
+        let b = VramBroker::new(VramConfig { safety_margin_bytes: GB, ..Default::default() });
+        // Fits on an empty GPU, but something else holds half of it and there
+        // is no resident model to evict.
+        let lms = mock_with(&[("model-b", 4 * GB)], &[]);
+        let hw = FixedGpu { total: 8 * GB, used: Arc::new(AtomicU64::new(4 * GB)) };
+        let id = NodeId::from_bytes([8u8; 32]);
+        let out = b.ensure_model(id, "model-b", &lms, &hw).await;
+        assert_eq!(out, Err(EnsureError::DoesNotFit { required: 5 * GB, available: 4 * GB }));
+        assert!(lms.loaded.read().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refuses_before_evicting_when_idle_residents_cannot_free_enough() {
+        let b = VramBroker::new(VramConfig { safety_margin_bytes: GB, ..Default::default() });
+        // 8G GPU, 1.5G free. model-c (4G + 1G margin) needs 5G: evicting the
+        // idle 2G model-a is not enough, and model-b is busy anyway.
+        let lms = mock_with(&[("model-a", 2 * GB), ("model-b", 4 * GB), ("model-c", 4 * GB)], &["model-a", "model-b"]);
+        let hw = FixedGpu { total: 8 * GB, used: Arc::new(AtomicU64::new(6500 * 1024 * 1024)) };
+        let id = NodeId::from_bytes([8u8; 32]);
+        b.record_active_request(id, "model-b".into());
+        let out = b.ensure_model(id, "model-c", &lms, &hw).await;
+        assert_eq!(out, Err(EnsureError::Busy("model-b".into())));
+        // Nothing was evicted, including the idle resident.
+        assert_eq!(*lms.loaded.read().unwrap(), vec!["model-a".to_string(), "model-b".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn oversized_model_is_refused_without_evicting() {
+        let b = VramBroker::new(VramConfig { safety_margin_bytes: GB, ..Default::default() });
+        // 12G model, 8G GPU, with an idle resident that a naive loop would evict.
+        let lms = mock_with(&[("model-a", 4 * GB), ("model-b", 12 * GB)], &["model-a"]);
+        let hw = FixedGpu { total: 8 * GB, used: Arc::new(AtomicU64::new(4 * GB)) };
+        let id = NodeId::from_bytes([8u8; 32]);
+        let out = b.ensure_model(id, "model-b", &lms, &hw).await;
+        assert_eq!(out, Err(EnsureError::TooLargeForNode { required: 13 * GB, total: 8 * GB }));
+        assert_eq!(*lms.loaded.read().unwrap(), vec!["model-a".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn refuses_to_load_without_a_size_estimate() {
+        let b = VramBroker::new(Default::default());
+        let lms = mock_with(&[], &[]);
+        let hw = FixedGpu { total: 8 * GB, used: Arc::new(AtomicU64::new(0)) };
+        let id = NodeId::from_bytes([8u8; 32]);
+        let out = b.ensure_model(id, "model-b", &lms, &hw).await;
+        assert_eq!(out, Err(EnsureError::UnknownSize("model-b".into())));
+    }
+
+    #[tokio::test]
+    async fn loads_without_gpu_ignoring_vram() {
+        let b = VramBroker::new(VramConfig { safety_margin_bytes: GB, ..Default::default() });
+        let lms = mock_with(&[("model-b", 500 * GB)], &[]);
+        let no_gpu = FixedGpu { total: 0, used: Arc::new(AtomicU64::new(0)) };
+        let id = NodeId::from_bytes([8u8; 32]);
+        let out = b.ensure_model(id, "model-b", &lms, &no_gpu).await;
+        assert_eq!(out, Ok(EnsureOutcome::Loaded { evicted: vec![] }));
     }
 }

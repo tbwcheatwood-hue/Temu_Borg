@@ -219,7 +219,7 @@ impl SchedulingEngine {
         let mut total_weight: f64 = 0.0;
         let mut weighted_sum: f64 = 0.0;
 
-        let add = |ws: &Weights, weighted_sum: &mut f64, total_weight: &mut f64,
+        let add = |_ws: &Weights, weighted_sum: &mut f64, total_weight: &mut f64,
                    value: f64, weight: f64, name: &str, reasons: &mut Vec<String>| {
             *weighted_sum += value * weight;
             *total_weight += weight;

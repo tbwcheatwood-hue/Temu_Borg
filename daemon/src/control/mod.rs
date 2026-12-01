@@ -2,6 +2,7 @@
 
 pub mod scheduler;
 pub mod swarm;
+pub mod swarm_broker;
 pub mod vram_broker;
 
 pub use scheduler::SchedulingEngine;
