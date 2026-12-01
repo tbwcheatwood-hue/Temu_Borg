@@ -1,0 +1,62 @@
+-- SQLite schema for lm-swarm daemon persistent state.
+-- Applied on Store::open via CREATE TABLE IF NOT EXISTS.
+
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+
+CREATE TABLE IF NOT EXISTS nodes (
+    node_id    TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    os         TEXT NOT NULL,
+    arch       TEXT NOT NULL,
+    trust      INTEGER NOT NULL DEFAULT 0,   -- TrustState as i32
+    online     INTEGER NOT NULL DEFAULT 1,
+    last_seen  INTEGER NOT NULL,
+    hardware   TEXT                          -- JSON serialized hardware snapshot
+);
+
+CREATE TABLE IF NOT EXISTS roles (
+    role        TEXT PRIMARY KEY,
+    description TEXT
+);
+
+CREATE TABLE IF NOT EXISTS node_roles (
+    node_id TEXT NOT NULL,
+    role    TEXT NOT NULL,
+    PRIMARY KEY (node_id, role),
+    FOREIGN KEY (node_id) REFERENCES nodes(node_id),
+    FOREIGN KEY (role) REFERENCES roles(role)
+);
+
+CREATE TABLE IF NOT EXISTS kv (
+    k   TEXT PRIMARY KEY,
+    v   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS metrics (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id     TEXT NOT NULL,
+    metric      TEXT NOT NULL,
+    value       REAL NOT NULL,
+    recorded_at INTEGER NOT NULL,
+    FOREIGN KEY (node_id) REFERENCES nodes(node_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_metrics_node_time
+    ON metrics(node_id, recorded_at);
+
+CREATE TABLE IF NOT EXISTS routing_log (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_id   TEXT NOT NULL,
+    model        TEXT NOT NULL,
+    selected_node TEXT NOT NULL,
+    score        REAL NOT NULL,
+    reason       TEXT NOT NULL,
+    decided_at   INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_routing_request
+    ON routing_log(request_id);
+
+CREATE INDEX IF NOT EXISTS idx_routing_time
+    ON routing_log(decided_at);

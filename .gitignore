@@ -1,0 +1,33 @@
+# Binaries
+target/
+*.exe
+*.dll
+*.pdb
+
+# Rust
+
+# Node
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Config / runtime
+lm-swarm.toml
+*.db
+*.db-wal
+*.db-shm
+*.swp
+
+# Editors
+.idea/
+.vscode/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln

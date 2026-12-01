@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.lmswarm.node</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/opt/lm-swarm/target/release/lm-swarm</string>
+        <string>--config</string>
+        <string>/etc/lm-swarm/lm-swarm.toml</string>
+        <string>--data-dir</string>
+        <string>/var/lib/lm-swarm</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/opt/lm-swarm</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/var/log/lm-swarm.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/lm-swarm.err.log</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>RUST_LOG</key>
+        <string>info</string>
+    </dict>
+</dict>
+</plist>

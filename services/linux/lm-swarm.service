@@ -1,0 +1,23 @@
+[Unit]
+Description=LM Studio LAN AI Swarm Node Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lm-swarm
+Group=lm-swarm
+WorkingDirectory=/opt/lm-swarm
+ExecStartPre=/bin/mkdir -p /var/lib/lm-swarm /etc/lm-swarm
+ExecStart=/opt/lm-swarm/target/release/lm-swarm --config /etc/lm-swarm/lm-swarm.toml --data-dir /var/lib/lm-swarm
+Restart=always
+RestartSec=5
+Environment=RUST_LOG=info
+
+# Firewall-friendly binding: gateway on :8080, discovery on :9100, node control on :9100
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
