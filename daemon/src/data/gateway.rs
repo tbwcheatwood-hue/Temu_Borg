@@ -74,6 +74,7 @@ pub struct GatewayState {
     pub request_timeout: Duration,
     pub nonces: Arc<NonceCache>,
     pub telemetry: Arc<TelemetryHub>,
+    pub tools: Arc<crate::tools::ToolService>,
     pub limiter: Arc<RateLimiter>,
     pub probe_limiter: Arc<RateLimiter>,
     pub beacon: Arc<dyn Fn() -> Option<Beacon> + Send + Sync>,
@@ -181,6 +182,8 @@ pub fn app(state: GatewayState) -> AxumRouter {
     let v1: AxumRouter<GatewayState> = AxumRouter::new()
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/agent/completions", post(crate::data::agent::handle))
+        .route("/v1/ollama/models", get(crate::data::agent::ollama_models))
         .route("/v1/embeddings", post(embeddings))
         .layer(axum::middleware::from_fn_with_state(state.clone(), rate_limit))
         .layer(axum::middleware::from_fn_with_state(state.clone(), require_api_key));
@@ -190,6 +193,9 @@ pub fn app(state: GatewayState) -> AxumRouter {
         .route("/api/roles", post(set_role))
         .route("/api/roles/{role}", axum::routing::delete(delete_role))
         .route("/api/scheduling", get(get_scheduling).post(set_scheduling))
+        .route("/api/tools", get(list_tools).post(register_tool))
+        .route("/api/tools/{id}/execute", post(execute_tool))
+        .route("/api/tools/capabilities", get(crate::data::agent::list_capabilities).post(crate::data::agent::set_capability))
         .layer(axum::middleware::from_fn_with_state(state.clone(), require_admin_key));
     // `/api/node/identity` and `/api/node/probe` are unauthenticated, like a beacon.
     // The other `/api/node/*` routes authenticate by signature inside each handler.
@@ -479,6 +485,7 @@ async fn list_models(State(state): State<GatewayState>) -> axum::Json<serde_json
                 "loaded": m.load_state == LoadState::Loaded,
                 "node": m.host_node.map(|n| n.to_hex()).unwrap_or_default(),
                 "local": m.host_node == Some(local),
+                "tool_calling": m.capabilities.tool_calling,
             })
         })
         .collect();
@@ -597,6 +604,9 @@ async fn chat_completions(
     State(state): State<GatewayState>,
     axum::extract::Json(mut req): axum::extract::Json<serde_json::Value>,
 ) -> Response {
+    if req.get("agent").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return crate::data::agent::run(state, req).await;
+    }
     match chat_completions_inner(&state, &mut req).await {
         Ok(response) => response,
         Err(response) => response,
@@ -804,7 +814,7 @@ async fn embeddings(
 
 /// Make sure `model` is loaded on `target`, asking the node's own broker to
 /// load it (evicting idle residents) when it is not.
-async fn ensure_loaded(state: &GatewayState, target: &RouteTarget, model: &str) -> Result<(), Response> {
+pub(crate) async fn ensure_loaded(state: &GatewayState, target: &RouteTarget, model: &str) -> Result<(), Response> {
     // The registry's view is refreshed continuously; trust it when it says
     // the model is already resident, otherwise ask the node.
     let known_loaded = state
@@ -1122,5 +1132,43 @@ mod tests {
         assert_eq!(super::count_discarded(body, 4).await.unwrap(), 4);
         let body = Body::from(vec![1u8, 2, 3, 4, 5]);
         assert!(super::count_discarded(body, 4).await.is_err());
+    }
+}
+
+async fn list_tools(State(state): State<GatewayState>) -> impl IntoResponse {
+    axum::Json(serde_json::json!({"tools": state.tools.list()}))
+}
+
+async fn register_tool(
+    State(state): State<GatewayState>,
+    axum::Json(tool): axum::Json<crate::tools::registry::Tool>,
+) -> Response {
+    match state.tools.register(tool) {
+        Ok(()) => (StatusCode::CREATED, "registered").into_response(),
+        Err(e) => api_error(StatusCode::CONFLICT, e),
+    }
+}
+
+
+async fn execute_tool(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    axum::Json(args): axum::Json<serde_json::Value>,
+) -> Response {
+    if id == "qr" {
+        let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+        let size = args.get("size").and_then(|v| v.as_u64()).unwrap_or(256) as u32;
+        return match crate::tools::qr::generate_png(text, size, qrcode::EcLevel::M) {
+            Ok(png) => {
+                use base64::Engine;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+                axum::Json(serde_json::json!({"ok": true, "png_base64": b64})).into_response()
+            }
+            Err(e) => api_error(StatusCode::BAD_REQUEST, e),
+        };
+    }
+    match state.tools.execute_named(&id, args).await {
+        Ok(result) => axum::Json(serde_json::json!({"ok": result.ok, "output": result.output})).into_response(),
+        Err(error) => api_error(StatusCode::NOT_FOUND, error),
     }
 }

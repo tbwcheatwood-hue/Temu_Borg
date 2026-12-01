@@ -1,0 +1,423 @@
+//! One model turn against an OpenAI-compatible server or Ollama.
+//!
+//! OpenAI-compatible covers LM Studio, llama.cpp `llama-server`, and Ollama's
+//! `/v1` endpoint. Ollama's own `/api/chat` is a separate dialect: tool
+//! arguments are objects, and streams are newline-delimited JSON.
+
+use super::assemble::Assembler;
+use super::extract::parse_relaxed;
+use super::format::ToolCall;
+use futures_util::StreamExt;
+use serde_json::{json, Value};
+use std::time::Duration;
+
+#[derive(Clone, Debug)]
+pub enum InferKind {
+    /// Base URL with no `/v1` suffix, for example `http://127.0.0.1:1234`.
+    OpenAi { base: String },
+    /// Ollama origin, for example `http://127.0.0.1:11434`.
+    Ollama { base: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct TurnDelta {
+    pub text: String,
+    pub tool_index: Option<usize>,
+    pub tool_id: String,
+    pub tool_name: String,
+    pub arguments_delta: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModelTurn {
+    pub content: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub finish_reason: String,
+    pub truncated: bool,
+}
+
+pub async fn complete(
+    client: &reqwest::Client,
+    kind: &InferKind,
+    model: &str,
+    messages: &[Value],
+    tools: Option<&[Value]>,
+    timeout: Duration,
+    temperature: Option<f64>,
+    max_tokens: Option<u64>,
+    mut on_delta: impl FnMut(TurnDelta),
+) -> Result<ModelTurn, String> {
+    match kind {
+        InferKind::OpenAi { base } => {
+            openai_turn(client, base, model, messages, tools, timeout, temperature, max_tokens, &mut on_delta).await
+        }
+        InferKind::Ollama { base } => {
+            ollama_turn(client, base, model, messages, tools, timeout, temperature, max_tokens, &mut on_delta).await
+        }
+    }
+}
+
+async fn openai_turn(
+    client: &reqwest::Client,
+    base: &str,
+    model: &str,
+    messages: &[Value],
+    tools: Option<&[Value]>,
+    timeout: Duration,
+    temperature: Option<f64>,
+    max_tokens: Option<u64>,
+    on_delta: &mut impl FnMut(TurnDelta),
+) -> Result<ModelTurn, String> {
+    let mut body = json!({
+        "model": model,
+        "messages": messages,
+        "stream": true,
+        "temperature": temperature.unwrap_or(0.2),
+    });
+    if let Some(max_tokens) = max_tokens {
+        body["max_tokens"] = json!(max_tokens);
+    }
+    if let Some(tools) = tools {
+        if !tools.is_empty() {
+            body["tools"] = json!(tools);
+            body["tool_choice"] = json!("auto");
+        }
+    }
+    let url = format!("{}/v1/chat/completions", base.trim_end_matches('/'));
+    let response = client
+        .post(&url)
+        .timeout(timeout)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("inference request failed: {e}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        let text = response.text().await.unwrap_or_default();
+        return Err(format!("inference HTTP {}: {}", status.as_u16(), clip(&text)));
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    if content_type.contains("application/json") && !content_type.contains("text/event-stream") {
+        let value: Value = response.json().await.map_err(|e| format!("inference JSON: {e}"))?;
+        return Ok(turn_from_openai_json(&value, on_delta));
+    }
+    let mut assembler = Assembler::new();
+    let mut content = String::new();
+    let mut finish = String::from("stop");
+    let mut buf = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("inference stream: {e}"))?;
+        buf.extend_from_slice(&chunk);
+        while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+            let line = buf.drain(..=pos).collect::<Vec<u8>>();
+            let line = String::from_utf8_lossy(&line);
+            let line = line.trim();
+            let Some(data) = line.strip_prefix("data:") else { continue };
+            let data = data.trim();
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(data) else { continue };
+            absorb_openai_chunk(&value, &mut content, &mut assembler, &mut finish, on_delta);
+        }
+    }
+    Ok(ModelTurn {
+        content,
+        tool_calls: assembler.finish("call"),
+        finish_reason: finish.clone(),
+        truncated: finish == "length",
+    })
+}
+
+fn turn_from_openai_json(value: &Value, on_delta: &mut impl FnMut(TurnDelta)) -> ModelTurn {
+    let mut content = String::new();
+    let mut assembler = Assembler::new();
+    let mut finish = value
+        .pointer("/choices/0/finish_reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("stop")
+        .to_string();
+    if let Some(message) = value.pointer("/choices/0/message") {
+        if let Some(text) = message.get("content").and_then(|v| v.as_str()) {
+            content.push_str(text);
+            on_delta(TurnDelta {
+                text: text.to_string(),
+                tool_index: None,
+                tool_id: String::new(),
+                tool_name: String::new(),
+                arguments_delta: String::new(),
+            });
+        }
+        if let Some(calls) = message.get("tool_calls").and_then(|v| v.as_array()) {
+            for (index, call) in calls.iter().enumerate() {
+                push_openai_call(index, call, &mut assembler, on_delta, true);
+            }
+        }
+    }
+    if finish.is_empty() {
+        finish = "stop".into();
+    }
+    ModelTurn {
+        content,
+        tool_calls: assembler.finish("call"),
+        finish_reason: finish.clone(),
+        truncated: finish == "length",
+    }
+}
+
+fn absorb_openai_chunk(
+    value: &Value,
+    content: &mut String,
+    assembler: &mut Assembler,
+    finish: &mut String,
+    on_delta: &mut impl FnMut(TurnDelta),
+) {
+    let Some(choice) = value.pointer("/choices/0") else { return };
+    if let Some(reason) = choice.get("finish_reason").and_then(|v| v.as_str()) {
+        if !reason.is_empty() {
+            *finish = reason.to_string();
+        }
+    }
+    let Some(delta) = choice.get("delta") else { return };
+    if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
+        if !text.is_empty() {
+            content.push_str(text);
+            on_delta(TurnDelta {
+                text: text.to_string(),
+                tool_index: None,
+                tool_id: String::new(),
+                tool_name: String::new(),
+                arguments_delta: String::new(),
+            });
+        }
+    }
+    if let Some(calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+        for call in calls {
+            let index = call.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            push_openai_call(index, call, assembler, on_delta, false);
+        }
+    }
+}
+
+fn push_openai_call(
+    index: usize,
+    call: &Value,
+    assembler: &mut Assembler,
+    on_delta: &mut impl FnMut(TurnDelta),
+    replace_arguments: bool,
+) {
+    let id = call.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let function = call.get("function").unwrap_or(call);
+    let name = function.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let arguments = match function.get("arguments") {
+        Some(Value::String(text)) => text.clone(),
+        Some(value) if !value.is_null() => serde_json::to_string(value).unwrap_or_default(),
+        _ => String::new(),
+    };
+    assembler.push(
+        index,
+        Some(id),
+        Some(name),
+        if arguments.is_empty() { None } else { Some(arguments.as_str()) },
+        replace_arguments,
+    );
+    if !name.is_empty() || !arguments.is_empty() || !id.is_empty() {
+        on_delta(TurnDelta {
+            text: String::new(),
+            tool_index: Some(index),
+            tool_id: id.to_string(),
+            tool_name: name.to_string(),
+            arguments_delta: arguments,
+        });
+    }
+}
+
+async fn ollama_turn(
+    client: &reqwest::Client,
+    base: &str,
+    model: &str,
+    messages: &[Value],
+    tools: Option<&[Value]>,
+    timeout: Duration,
+    temperature: Option<f64>,
+    max_tokens: Option<u64>,
+    on_delta: &mut impl FnMut(TurnDelta),
+) -> Result<ModelTurn, String> {
+    let mut body = json!({
+        "model": model,
+        "messages": ollama_messages(messages),
+        "stream": true,
+        "options": {"temperature": temperature.unwrap_or(0.2)},
+    });
+    if let Some(max_tokens) = max_tokens {
+        body["options"]["num_predict"] = json!(max_tokens);
+    }
+    if let Some(tools) = tools {
+        if !tools.is_empty() {
+            body["tools"] = json!(tools);
+        }
+    }
+    let url = format!("{}/api/chat", base.trim_end_matches('/'));
+    let response = client
+        .post(&url)
+        .timeout(timeout)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("ollama request failed: {e}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        let text = response.text().await.unwrap_or_default();
+        return Err(format!("ollama HTTP {}: {}", status.as_u16(), clip(&text)));
+    }
+    let mut assembler = Assembler::new();
+    let mut content = String::new();
+    let mut finish = String::from("stop");
+    let mut buf = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("ollama stream: {e}"))?;
+        buf.extend_from_slice(&chunk);
+        while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+            let line = buf.drain(..=pos).collect::<Vec<u8>>();
+            let line = String::from_utf8_lossy(&line);
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(line) else { continue };
+            if let Some(text) = value.pointer("/message/content").and_then(|v| v.as_str()) {
+                if !text.is_empty() {
+                    content.push_str(text);
+                    on_delta(TurnDelta {
+                        text: text.to_string(),
+                        tool_index: None,
+                        tool_id: String::new(),
+                        tool_name: String::new(),
+                        arguments_delta: String::new(),
+                    });
+                }
+            }
+            if let Some(calls) = value.pointer("/message/tool_calls").and_then(|v| v.as_array()) {
+                for (index, call) in calls.iter().enumerate() {
+                    push_openai_call(index, call, &mut assembler, on_delta, true);
+                }
+            }
+            if value.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
+                if value.get("done_reason").and_then(|v| v.as_str()) == Some("length") {
+                    finish = "length".into();
+                }
+            }
+        }
+    }
+    Ok(ModelTurn {
+        content,
+        tool_calls: assembler.finish("call"),
+        finish_reason: finish.clone(),
+        truncated: finish == "length",
+    })
+}
+
+fn ollama_messages(messages: &[Value]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|message| {
+            let mut copy = message.clone();
+            if let Some(calls) = copy.get_mut("tool_calls").and_then(|v| v.as_array_mut()) {
+                for call in calls.iter_mut() {
+                    let raw = call
+                        .pointer("/function/arguments")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| call.get("arguments").and_then(|v| v.as_str()))
+                        .map(|text| text.to_string());
+                    if let Some(raw) = raw {
+                        if let Some(parsed) = parse_relaxed(&raw) {
+                            if call.get("function").is_some() {
+                                call["function"]["arguments"] = parsed;
+                            } else {
+                                call["arguments"] = parsed;
+                            }
+                        }
+                    }
+                }
+            }
+            if copy.get("content").map(|v| v.is_null()).unwrap_or(true) {
+                copy["content"] = json!("");
+            }
+            copy
+        })
+        .collect()
+}
+
+fn clip(text: &str) -> String {
+    let mut end = text.len().min(500);
+    while !text.is_char_boundary(end) && end > 0 {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+pub fn loopback_base(url: &str) -> bool {
+    let rest = url.trim().trim_end_matches('/');
+    let rest = rest.strip_prefix("https://").or_else(|| rest.strip_prefix("http://")).unwrap_or(rest);
+    let host = rest.split('/').next().unwrap_or("");
+    let host = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
+    let host = host.trim_matches(['[', ']']);
+    host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn assembles_split_openai_sse_tool_calls() {
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|| async {
+                let body = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"write_file\",\"arguments\":\"\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\",\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"content\\\":\\\"hi\\\"}\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                );
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    body,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let mut pieces = String::new();
+        let turn = complete(
+            &client,
+            &InferKind::OpenAi { base: format!("http://{addr}") },
+            "m",
+            &[json!({"role":"user","content":"go"})],
+            Some(&[json!({"type":"function","function":{"name":"write_file"}})]),
+            Duration::from_secs(10),
+            None,
+            None,
+            |delta| pieces.push_str(&delta.arguments_delta),
+        )
+        .await
+        .unwrap();
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].name, "write_file");
+        assert_eq!(turn.tool_calls[0].arguments["path"], "a.txt");
+        assert_eq!(turn.tool_calls[0].arguments["content"], "hi");
+        assert!(pieces.contains("a.txt"));
+        assert!(loopback_base("http://127.0.0.1:9"));
+        assert!(!loopback_base("http://example.com"));
+    }
+}

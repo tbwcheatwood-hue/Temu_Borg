@@ -1,5 +1,6 @@
 //! Data plane: OpenAI-compatible gateway + smart router.
 
+pub mod agent;
 pub mod gateway;
 pub mod limit;
 pub mod routing;

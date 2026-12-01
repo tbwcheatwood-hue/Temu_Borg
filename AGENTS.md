@@ -21,7 +21,9 @@ This is the LM Studio Native LAN AI Swarm & Node Orchestrator.
 - `daemon/src/link/` — link latency and bandwidth probe.
 - `daemon/src/hardware/` — normalized hardware schema and adapters.
 - `daemon/src/control/` — swarm control, scheduler, VRAM broker.
-- `daemon/src/data/` — gateway, router, streaming proxy, rate limit.
+- `daemon/src/data/` — gateway, router, streaming proxy, rate limit, agent HTTP entry.
+- `daemon/src/tools/` — unified tool calls, native and assisted loops, sandbox, streaming assembly.
+- `daemon/src/mcp/` — MCP catalog and stdio/HTTP client.
 - `daemon/src/telemetry.rs` — WebSocket fan-out. Publishing does not block inference.
 - `daemon/src/llama.rs` — optional llama.cpp server and RPC planning. Off unless configured, and never claimed as LM Studio.
 

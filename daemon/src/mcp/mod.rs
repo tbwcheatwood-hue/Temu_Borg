@@ -1,0 +1,417 @@
+//! MCP catalog plus a client that actually calls a server.
+//!
+//! The catalog (`McpRegistry`) records configured servers. Stdio servers speak
+//! Content-Length framed JSON-RPC. HTTP servers speak JSON-RPC over POST.
+//! Discovered tools are registered with the tool service under `mcp_<server>_<tool>`.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::oneshot;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct McpServer {
+    pub name: String,
+    pub url: String,
+    pub healthy: bool,
+}
+
+pub struct McpRegistry {
+    servers: Mutex<Vec<McpServer>>,
+}
+
+impl McpRegistry {
+    pub fn new() -> Self {
+        Self { servers: Mutex::new(vec![]) }
+    }
+    pub fn register(&self, server: McpServer) {
+        self.servers.lock().unwrap().push(server);
+    }
+    pub fn list(&self) -> Vec<McpServer> {
+        self.servers.lock().unwrap().clone()
+    }
+    pub fn set_health(&self, name: &str, healthy: bool) {
+        for server in self.servers.lock().unwrap().iter_mut() {
+            if server.name == name {
+                server.healthy = healthy;
+            }
+        }
+    }
+}
+
+impl Default for McpRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct McpLaunch {
+    pub name: String,
+    pub transport: String,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub url: Option<String>,
+    pub env: HashMap<String, String>,
+}
+
+pub struct McpHost {
+    pub registry: McpRegistry,
+    sessions: Mutex<HashMap<String, Arc<dyn McpSession>>>,
+}
+
+impl McpHost {
+    pub fn new() -> Self {
+        Self { registry: McpRegistry::new(), sessions: Mutex::new(HashMap::new()) }
+    }
+
+    pub async fn connect(&self, launch: &McpLaunch) -> Result<Vec<Value>, String> {
+        let session: Arc<dyn McpSession> = if launch.transport == "http" {
+            let url = launch.url.clone().ok_or_else(|| "http MCP server needs a url".to_string())?;
+            Arc::new(HttpSession::connect(&url).await?)
+        } else {
+            let command = launch.command.clone().ok_or_else(|| "stdio MCP server needs a command".to_string())?;
+            Arc::new(StdioSession::spawn(&command, &launch.args, &launch.env)?)
+        };
+        let label = launch.url.clone().or_else(|| launch.command.clone()).unwrap_or_default();
+        self.registry.register(McpServer { name: launch.name.clone(), url: label, healthy: false });
+        session.initialize().await?;
+        let tools = session.list_tools().await?;
+        self.registry.set_health(&launch.name, true);
+        self.sessions.lock().unwrap().insert(launch.name.clone(), session);
+        Ok(tools)
+    }
+
+    pub async fn call(&self, server: &str, tool: &str, arguments: Value) -> Result<String, String> {
+        let session = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(server)
+            .cloned()
+            .ok_or_else(|| format!("MCP server `{server}` is not connected"))?;
+        session.call_tool(tool, arguments).await
+    }
+}
+
+impl Default for McpHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait::async_trait]
+trait McpSession: Send + Sync {
+    async fn initialize(&self) -> Result<(), String>;
+    async fn list_tools(&self) -> Result<Vec<Value>, String>;
+    async fn call_tool(&self, name: &str, arguments: Value) -> Result<String, String>;
+}
+
+struct StdioSession {
+    stdin: Mutex<ChildStdin>,
+    pending: Arc<Mutex<HashMap<i64, oneshot::Sender<Value>>>>,
+    next: AtomicI64,
+    child: Mutex<Option<Child>>,
+}
+
+impl StdioSession {
+    fn spawn(command: &str, args: &[String], env: &HashMap<String, String>) -> Result<Self, String> {
+        let mut cmd = Command::new(command);
+        cmd.args(args).envs(env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut child = cmd.spawn().map_err(|e| format!("failed to start MCP server: {e}"))?;
+        let stdin = child.stdin.take().ok_or_else(|| "MCP server stdin missing".to_string())?;
+        let stdout = child.stdout.take().ok_or_else(|| "MCP server stdout missing".to_string())?;
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let pending_reader = Arc::clone(&pending);
+        std::thread::spawn(move || read_stdio(stdout, pending_reader));
+        Ok(Self {
+            stdin: Mutex::new(stdin),
+            pending,
+            next: AtomicI64::new(1),
+            child: Mutex::new(Some(child)),
+        })
+    }
+
+    async fn rpc(&self, method: &str, params: Value, notify: bool) -> Result<Value, String> {
+        if notify {
+            let body = json!({"jsonrpc":"2.0","method": method, "params": params});
+            write_stdin(&self.stdin, &body)?;
+            return Ok(Value::Null);
+        }
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id, tx);
+        let body = json!({"jsonrpc":"2.0","id": id, "method": method, "params": params});
+        if let Err(error) = write_stdin(&self.stdin, &body) {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(error);
+        }
+        let message = tokio::time::timeout(Duration::from_secs(30), rx)
+            .await
+            .map_err(|_| "MCP request timed out".to_string())?
+            .map_err(|_| "MCP server closed the response".to_string())?;
+        if let Some(error) = message.get("error") {
+            return Err(error.to_string());
+        }
+        Ok(message.get("result").cloned().unwrap_or(Value::Null))
+    }
+}
+
+impl Drop for StdioSession {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.lock().unwrap().as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl McpSession for StdioSession {
+    async fn initialize(&self) -> Result<(), String> {
+        self.rpc("initialize", init_params(), false).await?;
+        self.rpc("notifications/initialized", json!({}), true).await?;
+        Ok(())
+    }
+    async fn list_tools(&self) -> Result<Vec<Value>, String> {
+        let mut tools = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..10 {
+            let params = match &cursor {
+                Some(cursor) => json!({"cursor": cursor}),
+                None => json!({}),
+            };
+            let value = self.rpc("tools/list", params, false).await?;
+            if let Some(batch) = value.get("tools").and_then(|v| v.as_array()) {
+                tools.extend(batch.clone());
+            }
+            cursor = value.get("nextCursor").and_then(|v| v.as_str()).map(|s| s.to_string());
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(tools)
+    }
+    async fn call_tool(&self, name: &str, arguments: Value) -> Result<String, String> {
+        let result = self.rpc("tools/call", json!({"name": name, "arguments": arguments}), false).await?;
+        render_tool_result(&result)
+    }
+}
+
+struct HttpSession {
+    client: reqwest::Client,
+    url: String,
+    session: Mutex<Option<String>>,
+    next: AtomicI64,
+}
+
+impl HttpSession {
+    async fn connect(url: &str) -> Result<Self, String> {
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err("MCP url must be http or https".into());
+        }
+        Ok(Self {
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .map_err(|e| e.to_string())?,
+            url: url.to_string(),
+            session: Mutex::new(None),
+            next: AtomicI64::new(1),
+        })
+    }
+
+    async fn rpc(&self, method: &str, params: Value, notify: bool) -> Result<Value, String> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let body = if notify {
+            json!({"jsonrpc":"2.0","method": method, "params": params})
+        } else {
+            json!({"jsonrpc":"2.0","id": id, "method": method, "params": params})
+        };
+        let mut request = self
+            .client
+            .post(&self.url)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .json(&body);
+        if let Some(session) = self.session.lock().unwrap().clone() {
+            request = request.header("mcp-session-id", session);
+        }
+        let response = request.send().await.map_err(|e| format!("MCP HTTP failed: {e}"))?;
+        if let Some(session) = response.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+            *self.session.lock().unwrap() = Some(session.to_string());
+        }
+        let status = response.status();
+        if notify {
+            if status.is_success() || status.as_u16() == 202 {
+                return Ok(Value::Null);
+            }
+        }
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("MCP HTTP {}: {}", status.as_u16(), clip(&text)));
+        }
+        let value = parse_http_payload(&text)?;
+        if let Some(error) = value.get("error") {
+            return Err(error.to_string());
+        }
+        Ok(value.get("result").cloned().unwrap_or(value))
+    }
+}
+
+#[async_trait::async_trait]
+impl McpSession for HttpSession {
+    async fn initialize(&self) -> Result<(), String> {
+        self.rpc("initialize", init_params(), false).await?;
+        self.rpc("notifications/initialized", json!({}), true).await?;
+        Ok(())
+    }
+    async fn list_tools(&self) -> Result<Vec<Value>, String> {
+        let mut tools = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..10 {
+            let params = match &cursor {
+                Some(cursor) => json!({"cursor": cursor}),
+                None => json!({}),
+            };
+            let value = self.rpc("tools/list", params, false).await?;
+            if let Some(batch) = value.get("tools").and_then(|v| v.as_array()) {
+                tools.extend(batch.clone());
+            }
+            cursor = value.get("nextCursor").and_then(|v| v.as_str()).map(|s| s.to_string());
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(tools)
+    }
+    async fn call_tool(&self, name: &str, arguments: Value) -> Result<String, String> {
+        let result = self.rpc("tools/call", json!({"name": name, "arguments": arguments}), false).await?;
+        render_tool_result(&result)
+    }
+}
+
+fn init_params() -> Value {
+    json!({
+        "protocolVersion": "2024-11-05",
+        "capabilities": {},
+        "clientInfo": {"name": "temu-borg", "version": "0.1.0"}
+    })
+}
+
+fn render_tool_result(result: &Value) -> Result<String, String> {
+    let failed = result.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
+    let text = result
+        .get("content")
+        .and_then(|v| v.as_array())
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| part.get("text").and_then(|v| v.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| result.to_string());
+    if failed {
+        Err(text)
+    } else {
+        Ok(text)
+    }
+}
+
+fn parse_http_payload(text: &str) -> Result<Value, String> {
+    if let Ok(value) = serde_json::from_str::<Value>(text) {
+        return Ok(value);
+    }
+    for line in text.lines() {
+        let Some(data) = line.trim().strip_prefix("data:") else { continue };
+        if let Ok(value) = serde_json::from_str::<Value>(data.trim()) {
+            return Ok(value);
+        }
+    }
+    Err("MCP response was not JSON".into())
+}
+
+fn write_stdin(stdin: &Mutex<ChildStdin>, value: &Value) -> Result<(), String> {
+    let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    let mut stdin = stdin.lock().unwrap();
+    write!(stdin, "Content-Length: {}\r\n\r\n", bytes.len()).map_err(|e| e.to_string())?;
+    stdin.write_all(&bytes).map_err(|e| e.to_string())?;
+    stdin.flush().map_err(|e| e.to_string())
+}
+
+fn read_stdio(stdout: impl Read + Send, pending: Arc<Mutex<HashMap<i64, oneshot::Sender<Value>>>>) {
+    let mut reader = BufReader::new(stdout);
+    loop {
+        let Some(value) = read_frame(&mut reader) else { break };
+        let Some(id) = value.get("id").and_then(|v| v.as_i64()) else { continue };
+        if let Some(tx) = pending.lock().unwrap().remove(&id) {
+            let _ = tx.send(value);
+        }
+    }
+}
+
+fn read_frame(reader: &mut BufReader<impl Read>) -> Option<Value> {
+    let mut content_length = None;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).ok()?;
+        if n == 0 {
+            return None;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse::<usize>().ok();
+            }
+        }
+    }
+    let length = content_length?;
+    let mut buf = vec![0u8; length];
+    reader.read_exact(&mut buf).ok()?;
+    serde_json::from_slice(&buf).ok()
+}
+
+fn clip(text: &str) -> String {
+    let mut end = text.len().min(400);
+    while !text.is_char_boundary(end) && end > 0 {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn stdio_server_is_listed_and_called() {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp_echo.py");
+        let host = McpHost::new();
+        let tools = host
+            .connect(&McpLaunch {
+                name: "echo".into(),
+                transport: "stdio".into(),
+                command: Some("python3".into()),
+                args: vec![script.display().to_string()],
+                url: None,
+                env: HashMap::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(tools[0]["name"], "echo");
+        assert!(host.registry.list()[0].healthy);
+        let text = host.call("echo", "echo", json!({"text": "pong"})).await.unwrap();
+        assert_eq!(text, "echo:pong");
+    }
+}

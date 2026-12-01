@@ -18,6 +18,10 @@ pub mod lms;
 pub mod registry;
 pub mod store;
 pub mod telemetry;
+pub mod tools;
+pub mod agents;
+pub mod mcp;
+pub mod capabilities;
 
 pub use config::Config;
 pub use identity::{GatewayAuth, NodeId, NodeIdentity, TrustState};
@@ -208,6 +212,19 @@ pub async fn run(config: Config) -> Result<()> {
         request_timeout: Duration::from_secs(config.gateway.request_timeout_secs),
         nonces: Arc::new(Default::default()),
         telemetry: swarm.telemetry(),
+        tools: {
+            let tools = Arc::new(
+                crate::tools::ToolService::bootstrap(&config.tools, &data_dir)
+                    .await,
+            );
+            let registry_for_tools = Arc::clone(&registry);
+            tools.set_registry_hook(Arc::new(move |model, native| {
+                if let Some(entry) = registry_for_tools.write().unwrap().get_mut(model) {
+                    entry.capabilities.tool_calling = Some(native);
+                }
+            }));
+            tools
+        },
         limiter: Arc::new(RateLimiter::new(config.gateway.rate_limit_rps)),
         probe_limiter: Arc::new(RateLimiter::new(crate::data::gateway::PROBE_RPS)),
         beacon: Arc::clone(&beacon_factory),
@@ -608,6 +625,13 @@ async fn refresh_registry(
             .filter_map(|m| reg.get(&m.identifier).map(|e| (m.identifier.clone(), e.roles.clone())))
             .collect()
     };
+    let previous_tools: std::collections::HashMap<String, Option<bool>> = {
+        let reg = registry.read().unwrap();
+        models
+            .iter()
+            .filter_map(|m| reg.get(&m.identifier).map(|e| (m.identifier.clone(), e.capabilities.tool_calling)))
+            .collect()
+    };
 
     let entries: Vec<ModelEntry> = models
         .iter()
@@ -624,6 +648,7 @@ async fn refresh_registry(
             entry.format = m.format.clone();
             entry.memory_requirement_bytes = m.size_bytes;
             entry.roles = previous_roles.get(&m.identifier).cloned().unwrap_or_default();
+            entry.capabilities.tool_calling = previous_tools.get(&m.identifier).copied().flatten();
             entry.updated_at = chrono::Utc::now().timestamp();
             entry
         })

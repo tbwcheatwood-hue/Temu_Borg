@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiError,
+  agentCompletion,
   assignRole,
   chatCompletion,
   clearRole,
@@ -11,11 +12,13 @@ import {
   health,
   listModels,
   listNodes,
+  listOllamaModels,
   setAdminKey,
   setApiKey,
   setSchedulingProfile,
   setTrust,
   telemetryUrl,
+  type AgentEvent,
   type HardwareWeights,
   type ModelInfo,
   type NodeInfo,
@@ -67,6 +70,13 @@ function WeightBars({ hardware }: { hardware: HardwareWeights }) {
 }
 
 const AUTO_MODEL = "(auto: first loaded)";
+
+interface ToolTrace {
+  id: string;
+  name: string;
+  status: string;
+  detail: string;
+}
 
 function formatVram(used: number | null, total: number | null): string {
   if (total == null) return "VRAM unknown";
@@ -126,6 +136,11 @@ export default function App() {
   const [roleModel, setRoleModel] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [thermal, setThermal] = useState<Thermal | null>(null);
+  const [useTools, setUseTools] = useState(false);
+  const [protocol, setProtocol] = useState<"auto" | "native" | "assisted">("auto");
+  const [backend, setBackend] = useState<"swarm" | "ollama" | "openai">("swarm");
+  const [ollamaModels, setOllamaModels] = useState<string[]>([]);
+  const [trace, setTrace] = useState<ToolTrace[]>([]);
   const localId = useRef("");
 
   const applyTelemetry = useCallback((frame: TelemetrySample) => {
@@ -195,6 +210,27 @@ export default function App() {
     };
   }, [refreshModels, apiKey, applyTelemetry]);
 
+  useEffect(() => {
+    if (backend !== "ollama") return;
+    let cancelled = false;
+    listOllamaModels()
+      .then((names) => {
+        if (!cancelled) setOllamaModels(names);
+      })
+      .catch(() => {
+        if (!cancelled) setOllamaModels([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [backend, apiKey]);
+
+  useEffect(() => {
+    if (backend === "ollama" && ollamaModels.length > 0 && !ollamaModels.includes(model)) {
+      setModel(ollamaModels[0]);
+    }
+  }, [backend, ollamaModels, model]);
+
   const refreshScheduling = useCallback(async () => {
     if (!getAdminKey()) {
       setScheduling(null);
@@ -232,24 +268,93 @@ export default function App() {
     }
   };
 
+  const applyAgentEvent = (event: AgentEvent, streamed: { yes: boolean }) => {
+    if (event.type === "text" && event.delta) {
+      streamed.yes = true;
+      setOutput((current) => current + event.delta);
+    }
+    if (event.type === "status" && event.protocol) {
+      setError("");
+    }
+    if (event.type === "tool_call_delta") {
+      const id = event.id || `partial-${event.index ?? 0}`;
+      setTrace((current) => {
+        const found = current.find((item) => item.id === id);
+        if (!found) {
+          return [...current, { id, name: event.name || "tool", status: "assembling", detail: event.arguments_delta || "" }];
+        }
+        return current.map((item) =>
+          item.id === id
+            ? {
+                ...item,
+                name: event.name || item.name,
+                detail: `${item.detail}${event.arguments_delta || ""}`.slice(-400),
+              }
+            : item,
+        );
+      });
+    }
+    if (event.type === "tool_request") {
+      const id = event.id || event.name || "tool";
+      const detail = JSON.stringify(event.arguments ?? {}).slice(0, 400);
+      setTrace((current) => {
+        const found = current.some((item) => item.id === id);
+        if (!found) return [...current, { id, name: event.name || "tool", status: event.status || "running", detail }];
+        return current.map((item) => (item.id === id ? { ...item, name: event.name || item.name, status: event.status || "running", detail } : item));
+      });
+    }
+    if (event.type === "tool_result") {
+      const id = event.id || event.name || "tool";
+      setTrace((current) =>
+        current.map((item) =>
+          item.id === id
+            ? { ...item, status: event.ok ? "ok" : "error", detail: (event.output || "").slice(0, 500) }
+            : item,
+        ),
+      );
+    }
+    if (event.type === "error" && event.message) {
+      setError(event.message);
+    }
+    if (event.type === "done" && event.content) {
+      setOutput((current) => (current.includes(event.content || "") ? current : `${current}${current ? "\n" : ""}${event.content}`));
+    }
+  };
+
   const send = async () => {
     if (!prompt.trim() || busy) return;
+    const pool = backend === "ollama" ? ollamaModels.map((id) => ({ id, loaded: true, local: true })) : models;
     const chosen =
-      model === AUTO_MODEL ? (models.find((m) => m.loaded && m.local) ?? models.find((m) => m.local))?.id : model;
+      model === AUTO_MODEL ? (pool.find((m) => m.loaded && m.local) ?? pool.find((m) => m.local))?.id : model;
     if (!chosen) {
-      setError("No model available. Wait for the model list to load.");
+      setError(backend === "ollama" ? "No Ollama model is listed." : "No model available. Wait for the model list to load.");
       return;
     }
     setBusy(true);
     setOutput("");
+    setTrace([]);
     setError("");
     const controller = new AbortController();
+    const streamed = { yes: false };
     try {
-      await chatCompletion(
-        { model: chosen, messages: [{ role: "user", content: prompt }] },
-        (t) => setOutput((o) => o + t),
-        controller.signal,
-      );
+      if (useTools) {
+        await agentCompletion(
+          {
+            model: chosen,
+            messages: [{ role: "user", content: prompt }],
+            protocol,
+            backend,
+          },
+          (event) => applyAgentEvent(event, streamed),
+          controller.signal,
+        );
+      } else {
+        await chatCompletion(
+          { model: chosen, messages: [{ role: "user", content: prompt }] },
+          (t) => setOutput((o) => o + t),
+          controller.signal,
+        );
+      }
     } catch (e) {
       if (!(e instanceof DOMException && e.name === "AbortError")) {
         setError(e instanceof Error ? e.message : String(e));
@@ -462,7 +567,7 @@ export default function App() {
         </aside>
 
         <section className="panel flex flex-col">
-          <div className="px-4 py-2 border-b border-border flex items-center gap-2">
+          <div className="px-4 py-2 border-b border-border flex flex-wrap items-center gap-2">
             <span className="text-muted text-xs">model</span>
             <select
               value={model}
@@ -470,13 +575,44 @@ export default function App() {
               className="field px-2 py-1 text-xs max-w-md"
             >
               <option value={AUTO_MODEL}>{AUTO_MODEL}</option>
-              {models.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.id}
+              {(backend === "ollama" ? ollamaModels : models.map((m) => m.id)).map((id) => (
+                <option key={id} value={id}>
+                  {id}
                 </option>
               ))}
             </select>
+            <label className="text-xs text-muted inline-flex items-center gap-1">
+              <input type="checkbox" checked={useTools} onChange={(e) => setUseTools(e.target.checked)} />
+              tools
+            </label>
+            {useTools && (
+              <>
+                <select value={backend} onChange={(e) => setBackend(e.target.value as "swarm" | "ollama" | "openai")} className="field px-2 py-1 text-xs">
+                  <option value="swarm">swarm</option>
+                  <option value="ollama">ollama</option>
+                  <option value="openai">openai</option>
+                </select>
+                <select value={protocol} onChange={(e) => setProtocol(e.target.value as "auto" | "native" | "assisted")} className="field px-2 py-1 text-xs">
+                  <option value="auto">auto</option>
+                  <option value="native">native</option>
+                  <option value="assisted">assisted</option>
+                </select>
+              </>
+            )}
           </div>
+          {trace.length > 0 && (
+            <ul className="px-4 py-2 border-b border-border space-y-1 max-h-48 overflow-y-auto">
+              {trace.map((item) => (
+                <li key={item.id} className="card text-xs">
+                  <div className="flex gap-2">
+                    <span className="text-foreground">{item.name}</span>
+                    <span className="text-muted">{item.status}</span>
+                  </div>
+                  {item.detail && <pre className="mt-1 whitespace-pre-wrap text-[11px] text-muted">{item.detail}</pre>}
+                </li>
+              ))}
+            </ul>
+          )}
           <div className="flex-1 p-4 whitespace-pre-wrap overflow-y-auto min-h-[40vh]">
             {output ||
               (busy ? (

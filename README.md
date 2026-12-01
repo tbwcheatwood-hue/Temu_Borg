@@ -80,13 +80,13 @@ flowchart TB
     NodeB -.->|beacon| Swarm
 ```
 
-The control plane (discovery, trust, scheduling, VRAM decisions, SQLite) does not run inference. The data plane forwards the chat body to LM Studio and relays the response, including fields the gateway does not interpret (`tools`, images, `response_format`).
+The control plane (discovery, trust, scheduling, VRAM decisions, SQLite) does not run inference. The data plane forwards a normal chat body to LM Studio and relays the response, including fields the gateway does not interpret (`tools`, images, `response_format`). A request with `"agent": true`, or `POST /v1/agent/completions`, runs the local tool loop instead. See `docs/TOOLS.md`.
 
 ---
 
 ## Frontend
 
-The Vite + React UI (`frontend/`, dev server on `:5173`) proxies `/v1`, `/api`, `/health`, and `/telemetry` to `127.0.0.1:8080`. The top bar is one row: gateway status, this machine's CPU temperature and fan, each GPU's temperature and fan, and a Settings tab. CPU temperature is `k10temp` Tctl or `coretemp` Package id 0. CPU fan speed is RPM only when a hwmon label names the CPU fan. GPU fan speed is the percent `nvidia-smi` reports, not RPM. A missing sensor is left blank. Settings holds the endpoint, the node id, the gateway key, and the admin key. The page also shows the model list, a streaming chat box, node trust and revoke, a pending address move, VRAM and link class, role assignment, and the six scheduling profiles. VRAM conservation stays on screen next to the hardware weights of the profile the next chat will use. Choosing a profile saves it, and the next start keeps that choice ahead of `scheduling.profile`. `launch.sh` starts the user service if it is down, starts the dev server if port 5173 is closed, and opens the console.
+The Vite + React UI (`frontend/`, dev server on `:5173`) proxies `/v1`, `/api`, `/health`, and `/telemetry` to `127.0.0.1:8080`. The top bar is one row: gateway status, this machine's CPU temperature and fan, each GPU's temperature and fan, and a Settings tab. CPU temperature is `k10temp` Tctl or `coretemp` Package id 0. CPU fan speed is RPM only when a hwmon label names the CPU fan. GPU fan speed is the percent `nvidia-smi` reports, not RPM. A missing sensor is left blank. Settings holds the endpoint, the node id, the gateway key, and the admin key. The page also shows the model list, a streaming chat box, and a tools switch. With tools on, the chat calls `POST /v1/agent/completions` and shows each tool request, its status, and its result. The backend select is swarm, Ollama, or a configured OpenAI-compatible server. The protocol select is auto, native, or assisted. Node trust and revoke, a pending address move, VRAM and link class, role assignment, and the six scheduling profiles stay on the side. VRAM conservation stays on screen next to the hardware weights of the profile the next chat uses. Choosing a profile saves it, and the next start keeps that choice ahead of `scheduling.profile`. `launch.sh` starts the user service if it is down, starts the dev server if port 5173 is closed, and opens the console.
 
 ---
 

@@ -1,0 +1,259 @@
+//! Tool catalog, permission checks, and execution.
+//!
+//! Built-in file and command tools share one sandbox policy. MCP tools
+//! discovered at startup are called through the MCP client. `qr_generate`
+//! stays available on the operator API.
+
+use super::builtin::Builtin;
+use super::capability::{CapabilityBook, Protocol};
+use super::format::{ToolCall, ToolResult};
+use super::registry::{Tool, ToolRegistry};
+use super::sandbox::SandboxPolicy;
+use super::schema;
+use crate::capabilities;
+use crate::config::ToolsConfig;
+use crate::mcp::{McpHost, McpLaunch};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+#[derive(Clone, Debug)]
+enum Exec {
+    Builtin(Builtin),
+    Mcp { server: String, tool: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct Limits {
+    pub max_turns: usize,
+    pub max_tool_calls: usize,
+    pub max_identical: usize,
+    pub max_format_retries: usize,
+    pub max_output_tokens: u64,
+}
+
+pub struct ToolService {
+    registry: ToolRegistry,
+    policy: SandboxPolicy,
+    book: CapabilityBook,
+    mcp: McpHost,
+    http: reqwest::Client,
+    config: ToolsConfig,
+    executors: RwLock<HashMap<String, Exec>>,
+    registry_hook: RwLock<Option<Arc<dyn Fn(&str, bool) + Send + Sync>>>,
+}
+
+impl ToolService {
+    pub async fn bootstrap(config: &ToolsConfig, data_dir: &Path) -> Self {
+        let root = config
+            .workspace
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| data_dir.join("agent-workspace"));
+        let _ = std::fs::create_dir_all(&root);
+        let overrides = config
+            .capability_overrides
+            .iter()
+            .filter_map(|(model, mode)| Protocol::parse(mode).map(|protocol| (model.clone(), protocol)))
+            .collect();
+        let service = Self {
+            registry: ToolRegistry::new(),
+            policy: SandboxPolicy {
+                root,
+                denied: config.denied_permissions.clone(),
+                command_timeout: Duration::from_secs(config.command_timeout_secs.max(1)),
+                max_output: config.max_output_bytes.max(1024),
+                max_write: config.max_write_bytes.max(1024),
+                bwrap: config.bubblewrap,
+            },
+            book: CapabilityBook::load(&data_dir.join("tool-capabilities.json"), overrides),
+            mcp: McpHost::new(),
+            http: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+                .expect("tool http client"),
+            config: config.clone(),
+            executors: RwLock::new(HashMap::new()),
+            registry_hook: RwLock::new(None),
+        };
+        for kind in [Builtin::ListDir, Builtin::ReadFile, Builtin::WriteFile, Builtin::EditFile, Builtin::RunCommand, Builtin::Qr] {
+            service.install_builtin(kind);
+        }
+        for server in &config.mcp {
+            let launch = McpLaunch {
+                name: server.name.clone(),
+                transport: server.transport.clone(),
+                command: server.command.clone(),
+                args: server.args.clone(),
+                url: server.url.clone(),
+                env: server.env.clone(),
+            };
+            match service.mcp.connect(&launch).await {
+                Ok(tools) => service.install_mcp(&server.name, &tools),
+                Err(error) => {
+                    tracing::warn!(server = %server.name, error = %error, "MCP server was not connected");
+                    service.mcp.registry.set_health(&server.name, false);
+                }
+            }
+        }
+        service
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.config.enabled
+    }
+
+    pub fn list(&self) -> Vec<Tool> {
+        self.registry.list()
+    }
+
+    pub fn register(&self, tool: Tool) -> Result<(), String> {
+        self.registry.register(tool)
+    }
+
+    pub fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    pub fn book(&self) -> &CapabilityBook {
+        &self.book
+    }
+
+    pub fn ollama_base(&self) -> &str {
+        &self.config.ollama_base
+    }
+
+    pub fn openai_base(&self) -> Option<&str> {
+        self.config.openai_base.as_deref().filter(|s| !s.is_empty())
+    }
+
+    pub fn limits(&self) -> Limits {
+        Limits {
+            max_turns: self.config.max_turns.max(1),
+            max_tool_calls: self.config.max_tool_calls.max(1),
+            max_identical: self.config.max_identical.max(2),
+            max_format_retries: self.config.max_format_retries,
+            max_output_tokens: self.config.max_output_tokens,
+        }
+    }
+
+    pub fn workspace_root(&self) -> &Path {
+        &self.policy.root
+    }
+
+    pub fn policy_for(&self, workspace: &Path) -> SandboxPolicy {
+        let mut policy = self.policy.clone();
+        policy.root = workspace.to_path_buf();
+        policy
+    }
+
+    pub fn prepare_workspace(&self, child: Option<&str>) -> Result<PathBuf, String> {
+        let root = self.policy.root.clone();
+        let _ = std::fs::create_dir_all(&root);
+        let Some(child) = child.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(root);
+        };
+        if child.contains("..") || child.starts_with('/') || child.contains('\0') {
+            return Err("workspace must be a relative directory inside the tool workspace".into());
+        }
+        if !child.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/')) {
+            return Err("workspace name contains unsupported characters".into());
+        }
+        let path = root.join(child);
+        std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+        let canon = std::fs::canonicalize(&path).map_err(|e| e.to_string())?;
+        let root_canon = std::fs::canonicalize(&root).map_err(|e| e.to_string())?;
+        if canon != root_canon && !canon.starts_with(&root_canon) {
+            return Err("workspace escapes the tool root".into());
+        }
+        Ok(canon)
+    }
+
+    pub fn agent_definitions(&self) -> Vec<Tool> {
+        self.registry
+            .list()
+            .into_iter()
+            .filter(|tool| tool.available && tool.name != Builtin::Qr.name())
+            .filter(|tool| capabilities::tool_allowed(&self.config.enabled_capabilities, &tool.name))
+            .collect()
+    }
+
+    pub fn set_registry_hook(&self, hook: Arc<dyn Fn(&str, bool) + Send + Sync>) {
+        *self.registry_hook.write().unwrap() = Some(hook);
+    }
+
+    pub fn note_registry_capability(&self, model: &str, native: bool) {
+        if let Some(hook) = self.registry_hook.read().unwrap().as_ref() {
+            hook(model, native);
+        }
+    }
+
+    pub async fn execute(&self, policy: &SandboxPolicy, call: &ToolCall) -> ToolResult {
+        let Some(exec) = self.executors.read().unwrap().get(&call.name).cloned() else {
+            return ToolResult {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                ok: false,
+                output: format!("unknown tool `{}`", call.name),
+            };
+        };
+        let definition = match &exec {
+            Exec::Builtin(kind) => Some(kind.definition()),
+            Exec::Mcp { .. } => self.registry.by_name(&call.name),
+        };
+        if let Some(definition) = definition.as_ref() {
+            if let Err(error) = schema::validate(&definition.parameters, &call.arguments) {
+                return ToolResult { id: call.id.clone(), name: call.name.clone(), ok: false, output: error };
+            }
+        }
+        match exec {
+            Exec::Builtin(kind) => super::builtin::run(kind, &call.id, &call.arguments, policy).await,
+            Exec::Mcp { server, tool } => match self.mcp.call(&server, &tool, call.arguments.clone()).await {
+                Ok(output) => ToolResult { id: call.id.clone(), name: call.name.clone(), ok: true, output },
+                Err(output) => ToolResult { id: call.id.clone(), name: call.name.clone(), ok: false, output },
+            },
+        }
+    }
+
+    /// Operator API execution. `qr` keeps the historical id.
+    pub async fn execute_named(&self, name: &str, args: Value) -> Result<ToolResult, String> {
+        let name = if name == "qr" { Builtin::Qr.name() } else { name };
+        let call = ToolCall::new("api", name, args);
+        if self.executors.read().unwrap().get(name).is_none() {
+            return Err(format!("unknown tool `{name}`"));
+        }
+        Ok(self.execute(&self.policy, &call).await)
+    }
+
+    fn install_builtin(&self, kind: Builtin) {
+        let tool = kind.definition();
+        let name = tool.name.clone();
+        let _ = self.registry.register(tool);
+        self.executors.write().unwrap().insert(name, Exec::Builtin(kind));
+    }
+
+    fn install_mcp(&self, server: &str, tools: &[Value]) {
+        for tool in tools {
+            let Some(raw_name) = tool.get("name").and_then(|v| v.as_str()) else { continue };
+            if !raw_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                continue;
+            }
+            let name = format!("mcp_{server}_{raw_name}");
+            let description = tool.get("description").and_then(|v| v.as_str()).unwrap_or("MCP tool");
+            let parameters = tool.get("inputSchema").cloned().unwrap_or_else(|| serde_json::json!({"type":"object"}));
+            let _ = self.registry.register(Tool {
+                id: name.clone(),
+                name: name.clone(),
+                description: format!("{description} (MCP server {server})"),
+                parameters,
+                timeout_secs: 60,
+                permissions: vec!["mcp".into()],
+                available: true,
+            });
+            self.executors.write().unwrap().insert(name, Exec::Mcp { server: server.into(), tool: raw_name.into() });
+        }
+    }
+}

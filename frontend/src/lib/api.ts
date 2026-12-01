@@ -222,6 +222,76 @@ export interface ChatRequest {
   max_tokens?: number;
 }
 
+export interface AgentRequest {
+  model: string;
+  messages: ChatMessage[];
+  protocol?: "auto" | "native" | "assisted";
+  backend?: "swarm" | "ollama" | "openai";
+  workspace?: string;
+  temperature?: number;
+  max_tokens?: number;
+}
+
+export interface AgentEvent {
+  type: string;
+  delta?: string;
+  index?: number;
+  id?: string;
+  name?: string;
+  arguments?: unknown;
+  arguments_delta?: string;
+  status?: string;
+  ok?: boolean;
+  output?: string;
+  message?: string;
+  content?: string;
+  protocol?: string;
+  backend?: string;
+  model?: string;
+}
+
+/** Stream an agent run. Events are the daemon's tool-loop SSE records. */
+export async function agentCompletion(
+  req: AgentRequest,
+  onEvent: (event: AgentEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const res = await request("/v1/agent/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...req, stream: true }),
+    signal,
+  });
+  if (!res.body) throw new ApiError(res.status, "no response body");
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const handle = (line: string) => {
+    const match = line.match(/^data:\s*(.*)$/);
+    if (!match || match[1] === "[DONE]") return;
+    try {
+      onEvent(JSON.parse(match[1]) as AgentEvent);
+    } catch {
+      // ignore a partial event
+    }
+  };
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    lines.forEach(handle);
+  }
+  buffer += decoder.decode();
+  if (buffer) handle(buffer);
+}
+
+export async function listOllamaModels(): Promise<string[]> {
+  const body = await (await request("/v1/ollama/models")).json();
+  const models = (body.models ?? []) as { name?: string }[];
+  return models.map((model) => model.name).filter((name): name is string => Boolean(name));
+}
 /**
  * Stream a chat completion, calling `onChunk` with each piece of assistant
  * text. SSE lines are buffered across chunk boundaries, so a token split

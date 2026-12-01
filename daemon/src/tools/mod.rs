@@ -1,0 +1,19 @@
+//! Tool calling: one internal call format, native and assisted loops,
+//! sandboxed execution, and MCP.
+
+pub mod agent;
+pub mod assemble;
+pub mod builtin;
+pub mod capability;
+pub mod extract;
+pub mod format;
+pub mod infer;
+pub mod prompt;
+pub mod qr;
+pub mod registry;
+pub mod sandbox;
+pub mod schema;
+pub mod service;
+
+pub use registry::{Tool, ToolRegistry};
+pub use service::ToolService;

@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,130 @@ pub struct Config {
     /// Optional llama.cpp backend. Off unless `llama.enabled` is true.
     #[serde(default)]
     pub llama: LlamaConfig,
+    /// Local tool loop. Missing from older configs, which keep every default.
+    #[serde(default)]
+    pub tools: ToolsConfig,
+}
+
+/// Sandboxed tools, assisted tool calling, and MCP servers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolsConfig {
+    /// When false, `/v1/agent/completions` refuses work. Ordinary chat is unchanged.
+    #[serde(default = "default_tools_enabled")]
+    pub enabled: bool,
+    /// Root directory file tools and commands are jailed to.
+    /// Empty uses `<data_dir>/agent-workspace`.
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default = "default_max_turns")]
+    pub max_turns: usize,
+    #[serde(default = "default_max_tool_calls")]
+    pub max_tool_calls: usize,
+    #[serde(default = "default_max_identical")]
+    pub max_identical: usize,
+    #[serde(default = "default_format_retries")]
+    pub max_format_retries: usize,
+    #[serde(default = "default_output_tokens")]
+    pub max_output_tokens: u64,
+    #[serde(default = "default_command_timeout")]
+    pub command_timeout_secs: u64,
+    #[serde(default = "default_output_bytes")]
+    pub max_output_bytes: usize,
+    #[serde(default = "default_write_bytes")]
+    pub max_write_bytes: usize,
+    /// Use bubblewrap for commands when the binary exists.
+    #[serde(default = "default_tools_enabled")]
+    pub bubblewrap: bool,
+    /// Permission names to refuse: `fs.read`, `fs.write`, `process.exec`, `mcp`.
+    #[serde(default)]
+    pub denied_permissions: Vec<String>,
+    /// Empty allows every tool category. Names: `file`, `code`, `qr`, `mcp`.
+    #[serde(default)]
+    pub enabled_capabilities: Vec<String>,
+    /// Model id to `native` or `assisted`. These win over a live probe.
+    #[serde(default)]
+    pub capability_overrides: HashMap<String, String>,
+    #[serde(default = "default_ollama_base")]
+    pub ollama_base: String,
+    /// OpenAI-compatible origin with no `/v1` suffix (llama.cpp or LM Studio direct).
+    #[serde(default)]
+    pub openai_base: Option<String>,
+    #[serde(default)]
+    pub mcp: Vec<McpServerConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerConfig {
+    pub name: String,
+    /// `stdio` or `http`.
+    #[serde(default = "default_mcp_transport")]
+    pub transport: String,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+}
+
+fn default_tools_enabled() -> bool {
+    true
+}
+fn default_max_turns() -> usize {
+    40
+}
+fn default_max_tool_calls() -> usize {
+    80
+}
+fn default_max_identical() -> usize {
+    3
+}
+fn default_format_retries() -> usize {
+    3
+}
+fn default_output_tokens() -> u64 {
+    4096
+}
+fn default_command_timeout() -> u64 {
+    180
+}
+fn default_output_bytes() -> usize {
+    64 * 1024
+}
+fn default_write_bytes() -> usize {
+    1_000_000
+}
+fn default_ollama_base() -> String {
+    "http://127.0.0.1:11434".into()
+}
+fn default_mcp_transport() -> String {
+    "stdio".into()
+}
+
+impl Default for ToolsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            workspace: None,
+            max_turns: default_max_turns(),
+            max_tool_calls: default_max_tool_calls(),
+            max_identical: default_max_identical(),
+            max_format_retries: default_format_retries(),
+            max_output_tokens: default_output_tokens(),
+            command_timeout_secs: default_command_timeout(),
+            max_output_bytes: default_output_bytes(),
+            max_write_bytes: default_write_bytes(),
+            bubblewrap: true,
+            denied_permissions: Vec::new(),
+            enabled_capabilities: Vec::new(),
+            capability_overrides: HashMap::new(),
+            ollama_base: default_ollama_base(),
+            openai_base: None,
+            mcp: Vec::new(),
+        }
+    }
 }
 
 /// Optional llama.cpp server. This is not LM Studio. Every flag stays off
@@ -308,6 +433,7 @@ impl Default for Config {
             },
             hardware: HardwareConfig { telemetry_interval_ms: 1000 },
             llama: LlamaConfig::default(),
+            tools: ToolsConfig::default(),
         }
     }
 }
@@ -392,6 +518,9 @@ impl Config {
             anyhow::bail!(
                 "auth.enabled requires non-empty auth.gateway_api_key and auth.admin_api_key"
             );
+        }
+        if self.tools.max_turns == 0 || self.tools.max_tool_calls == 0 || self.tools.command_timeout_secs == 0 {
+            anyhow::bail!("tools.max_turns, tools.max_tool_calls, and tools.command_timeout_secs must be > 0");
         }
         if self.llama.enabled {
             match self.llama.model_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -537,6 +666,9 @@ telemetry_interval_ms = 1000
         assert_eq!(cfg.gateway.rate_limit_rps, 0);
         assert!(cfg.discovery.manual_peers.is_empty());
         assert!(!cfg.llama.enabled);
+        assert!(cfg.tools.enabled);
+        assert_eq!(cfg.tools.max_turns, 40);
+        assert_eq!(cfg.tools.ollama_base, "http://127.0.0.1:11434");
     }
 
     #[test]

@@ -12,17 +12,76 @@ When `auth.enabled` is true, `/v1` accepts only `auth.gateway_api_key`. `/api/no
 
 ## GET /v1/models
 
-`{ object: "list", data: [ { id, object, owned_by, loaded, node, local } ] }`
+`{ object: "list", data: [ { id, object, owned_by, loaded, node, local, tool_calling } ] }`
+
+`tool_calling` is true or false after a capability probe, and null until then.
 
 ## POST /v1/chat/completions
 
-Body: `{ model, messages[], stream?, ... }`. Unknown OpenAI fields (`tools`, images, `response_format`) are forwarded to LM Studio. The daemon does not claim tool calling or vision support.
+Body: `{ model, messages[], stream?, ... }`. Unknown OpenAI fields (`tools`, images, `response_format`) are forwarded to LM Studio. Clients that execute tools themselves keep that path.
+
+Set `"agent": true` to run the server tool loop instead of proxying. That uses the same body fields as `POST /v1/agent/completions`. A request without `agent` is not executed by the daemon.
 
 `model` may be `swarm/<role>` after `POST /api/roles` tagged that role.
 
 `stream: true` returns `text/event-stream`.
 
 A model id ending in `.gguf` is served by llama.cpp only when `llama.enabled` is true, the file is inside `llama.model_dir`, and `llama-server` exists. Otherwise the request stays on LM Studio. The daemon does not invent a completion.
+
+## POST /v1/agent/completions
+
+Gateway key. Runs the tool loop and returns tool results to the same model.
+
+```json
+{
+  "model": "qwen2.5-coder",
+  "messages": [{"role": "user", "content": "create a file"}],
+  "backend": "swarm",
+  "protocol": "auto",
+  "workspace": "job-1",
+  "stream": true
+}
+```
+
+`backend` is `swarm` (LM Studio or llama.cpp via the router), `ollama` (`tools.ollama_base`), or `openai` (`tools.openai_base`, or a loopback `openai_base` in the body). `protocol` is `auto`, `native`, or `assisted`. `workspace` is a relative directory inside `tools.workspace`.
+
+`stream: false` returns `{ object: "agent.completion", protocol, turns, error, choices, tool_trace }`.
+
+`stream: true` is `text/event-stream`. Each event is `data: {json}` and the stream ends with `data: [DONE]`. Event `type` values:
+
+| type | meaning |
+| --- | --- |
+| `status` | protocol, backend, and model. `protocol: probing` is a capability check. |
+| `text` | assistant text fragment |
+| `tool_call_delta` | one fragment of a streamed tool call (`index`, `id`, `name`, `arguments_delta`) |
+| `tool_request` | a call about to run (`status`: `running`) |
+| `tool_result` | `ok` and `output` |
+| `error` | loop protection, a format retry, or an upstream failure |
+| `done` | final `content`, `turns`, `protocol` |
+
+## GET /v1/ollama/models
+
+Gateway key. Proxies Ollama `GET /api/tags`. A down Ollama is 502.
+
+## GET /api/tools
+
+Admin key. `{ tools: [ { id, name, description, parameters, timeout_secs, permissions, available } ] }`
+
+## POST /api/tools
+
+Admin key. Registers tool metadata. Built-in and MCP tools are registered by the daemon.
+
+## POST /api/tools/{id}/execute
+
+Admin key. Runs a built-in tool. `id` `qr` still returns `{ ok, png_base64 }`. Other tools return `{ ok, output }`.
+
+## GET /api/tools/capabilities
+
+Admin key. `{ capabilities: [ { model, protocol, source } ] }`. `source` is `probe`, `override`, or `config`.
+
+## POST /api/tools/capabilities
+
+Admin key. Body `{ "model": "<id>", "protocol": "native" | "assisted" | "auto" }`. `auto` clears a saved override. A value in `tools.capability_overrides` still wins.
 
 ## POST /v1/embeddings
 

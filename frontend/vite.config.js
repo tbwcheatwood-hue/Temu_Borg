@@ -1,15 +1,17 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
+const target = process.env.VITE_PROXY_TARGET || "http://127.0.0.1:8080";
+
 export default defineConfig({
   plugins: [react()],
   server: {
     port: 5173,
     proxy: {
-      "/v1": { target: "http://127.0.0.1:8080", changeOrigin: true },
-      "/api": { target: "http://127.0.0.1:8080", changeOrigin: true },
-      "/health": { target: "http://127.0.0.1:8080", changeOrigin: true },
-      "/telemetry": { target: "http://127.0.0.1:8080", ws: true, changeOrigin: true },
+      "/v1": { target, changeOrigin: true },
+      "/api": { target, changeOrigin: true },
+      "/health": { target, changeOrigin: true },
+      "/telemetry": { target, ws: true, changeOrigin: true },
     },
   },
 });
