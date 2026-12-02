@@ -68,9 +68,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [activeFileId, setActiveFileId] = useState<string | null>(null);
   const [terminalSessions, setTerminalSessions] = useState<TerminalSession[]>([]);
   const [activeTerminalId, setActiveTerminalId] = useState<string | null>(null);
-  const [sidebarWidth, setSidebarWidth] = useState(260);
-  const [terminalHeight, setTerminalHeight] = useState(260);
-  const [assistantWidth, setAssistantWidth] = useState(300);
+  const [sidebarWidth, setSidebarWidth] = useState(25);
+  const [terminalHeight, setTerminalHeight] = useState(30);
+  const [assistantWidth, setAssistantWidth] = useState(25);
   const [assistantVisible, setAssistantVisible] = useState(true);
   const [activeActivity, setActiveActivity] = useState<"explorer" | "nodes">("explorer");
   const [nodeGridVisible, setNodeGridVisible] = useState(true);
@@ -166,9 +166,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     setTerminalSessions((prev) => prev.map((t) => (t.id === id ? { ...t, cols, rows } : t)));
   }, []);
 
-  const setSidebarWidthV = useCallback((v: number) => setSidebarWidth(Math.max(180, Math.min(420, v))), []);
-  const setTerminalHeightV = useCallback((v: number) => setTerminalHeight(Math.max(120, Math.min(600, v))), []);
-  const setAssistantWidthV = useCallback((v: number) => setAssistantWidth(Math.max(240, Math.min(520, v))), []);
+  const setSidebarWidthV = useCallback((v: number) => setSidebarWidth(Math.max(15, Math.min(50, v))), []);
+  const setTerminalHeightV = useCallback((v: number) => setTerminalHeight(Math.max(15, Math.min(60, v))), []);
+  const setAssistantWidthV = useCallback((v: number) => setAssistantWidth(Math.max(15, Math.min(50, v))), []);
 
   const value = useMemo<WorkspaceState>(
     () => ({

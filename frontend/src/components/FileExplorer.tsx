@@ -78,6 +78,23 @@ export function FileExplorer() {
           ..
         </button>
       </div>
+      <div className="px-2 py-1 border-b border-border bg-raised/30">
+        <label className="text-[10px] text-muted shrink-0 whitespace-nowrap">workspace</label>
+        <input
+          value={path}
+          onChange={(e) => setPath(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              void load(path);
+            }
+            if (e.key === "Escape") setPath("");
+          }}
+          placeholder="workspace path (e.g. .. to go up)"
+          className="field flex-1 px-1 py-0.5 text-[10px] ml-1"
+          title="IDE workspace root — set ide.workspace_dir in lm-swarm.toml to point at a local directory"
+        />
+      </div>
       <div className="flex-1 overflow-y-auto min-h-0 p-1">
         {entries.length === 0 && (
           <div className="px-2 py-1 text-[11px] text-muted">{(path ? "(empty)" : "no workspace")}</div>

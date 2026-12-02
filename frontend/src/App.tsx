@@ -2,7 +2,7 @@
 // Layout: header | [activity sidebar | editor+terminal | assistant dock] | status bar.
 // Panes are resizable and backed by real daemon endpoints (fs, terminal, gateway).
 import { useCallback, useEffect, useRef, useState } from "react";
-import { WorkspaceProvider, useWorkspace } from "./lib/store";
+import { useWorkspace } from "./lib/store";
 import {
   getAdminKey,
   getApiKey,
@@ -27,12 +27,14 @@ import { EditorArea } from "./components/EditorArea";
 import { TerminalPanel } from "./components/TerminalPanel";
 import { AssistantPanel, formatGb, formatTemp, formatFan } from "./components/AssistantPanel";
 
-const SIDEBAR_MIN = 180;
-const SIDEBAR_MAX = 460;
-const TERMINAL_MIN = 120;
-const TERMINAL_MAX = 600;
-const ASSISTANT_MIN = 240;
-const ASSISTANT_MAX = 560;
+const SIDEBAR_MIN = 15;
+const SIDEBAR_MAX = 50;
+const TERMINAL_MIN = 15;
+const TERMINAL_MAX = 60;
+const ASSISTANT_MIN = 15;
+const ASSISTANT_MAX = 50;
+
+type Rect = { width: number; height: number };
 
 function useResizable(
   ref: React.RefObject<HTMLDivElement>,
@@ -41,6 +43,7 @@ function useResizable(
   setSize: (v: number) => void,
   min: number,
   max: number,
+  getContainer: () => Rect | null,
 ) {
   useEffect(() => {
     const el = ref.current;
@@ -48,15 +51,22 @@ function useResizable(
     let active = false;
     let onMove: ((e: MouseEvent) => void) | null = null;
     let onUp: (() => void) | null = null;
+    let container: Rect | null = null;
     const start = (e: MouseEvent) => {
       e.preventDefault();
       active = true;
       const page0 = axis === "x" ? e.clientX : e.clientY;
       const size0 = getSize();
+      container = getContainer();
       onMove = (ev: MouseEvent) => {
         if (!active) return;
+        const c = getContainer();
+        if (c) container = c;
+        if (!container) return;
         const delta = (axis === "x" ? ev.clientX : ev.clientY) - page0;
-        setSize(Math.max(min, Math.min(max, size0 + delta)));
+        const span = axis === "x" ? container.width : container.height;
+        const deltaPct = span > 0 ? (delta / span) * 100 : 0;
+        setSize(Math.max(min, Math.min(max, size0 + deltaPct)));
       };
       onUp = () => {
         active = false;
@@ -77,7 +87,7 @@ function useResizable(
       if (onUp) window.removeEventListener("mouseup", onUp);
       document.body.style.cursor = "";
     };
-  }, [ref, axis, getSize, setSize, min, max]);
+  }, [ref, axis, getSize, setSize, min, max, getContainer]);
 }
 
 function SensorChip({ label, temp, fan, detail }: { label: string; temp: string; fan: string; detail?: string }) {
@@ -107,10 +117,21 @@ export default function App() {
   const sidebarRef = useRef<HTMLDivElement>(null);
   const terminalRef = useRef<HTMLDivElement>(null);
   const assistantRef = useRef<HTMLDivElement>(null);
+  const mainRef = useRef<HTMLDivElement>(null);
+  const centerRef = useRef<HTMLDivElement>(null);
 
-  useResizable(sidebarRef, "x", () => sidebarWidth, setSidebarWidth, SIDEBAR_MIN, SIDEBAR_MAX);
-  useResizable(terminalRef, "y", () => terminalHeight, setTerminalHeight, TERMINAL_MIN, TERMINAL_MAX);
-  useResizable(assistantRef, "x", () => assistantWidth, setAssistantWidth, ASSISTANT_MIN, ASSISTANT_MAX);
+  const mainRect = useCallback(() => {
+    const el = mainRef.current;
+    return el ? { width: el.clientWidth, height: el.clientHeight } : null;
+  }, []);
+  const centerRect = useCallback(() => {
+    const el = centerRef.current;
+    return el ? { width: el.clientWidth, height: el.clientHeight } : null;
+  }, []);
+
+  useResizable(sidebarRef, "x", () => sidebarWidth, setSidebarWidth, SIDEBAR_MIN, SIDEBAR_MAX, mainRect);
+  useResizable(terminalRef, "y", () => terminalHeight, setTerminalHeight, TERMINAL_MIN, TERMINAL_MAX, centerRect);
+  useResizable(assistantRef, "x", () => assistantWidth, setAssistantWidth, ASSISTANT_MIN, ASSISTANT_MAX, mainRect);
 
   const [apiKey, setApiKeyState] = useState(getApiKey);
   const [adminKey, setAdminKeyState] = useState(getAdminKey);
@@ -219,8 +240,7 @@ export default function App() {
   };
 
   return (
-    <WorkspaceProvider>
-      <div className="min-h-screen flex flex-col text-sm bg-bg">
+    <div className="min-h-screen flex flex-col text-sm bg-bg">
         <header className="border-b border-border">
           <div className="flex flex-wrap items-center gap-2 px-3 py-2">
             <h1 className="shrink-0 font-semibold tracking-wide">Temu Borg</h1>
@@ -314,9 +334,12 @@ export default function App() {
           )}
         </header>
 
-        <div className="flex-1 flex overflow-hidden min-h-0">
+        <div ref={mainRef} className="flex-1 flex overflow-hidden min-h-0">
           {/* Activity sidebar */}
-          <aside className="flex flex-col min-w-0 border-r border-border bg-surface" style={{ width: sidebarWidth }}>
+          <aside
+            className="flex flex-col min-w-0 border-r border-border bg-surface"
+            style={{ width: `${sidebarWidth}%` }}
+          >
             <div className="flex items-center gap-1 px-2 py-2 border-b border-border bg-raised/50">
               <button
                 onClick={() => setActiveActivity("explorer")}
@@ -338,12 +361,12 @@ export default function App() {
           <div className="divider-x cursor-ew-resize select-none" ref={sidebarRef} />
 
           {/* Center: editor + terminal */}
-          <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
+          <div ref={centerRef} className="flex-1 flex flex-col min-w-0 overflow-hidden">
             <div className="flex-1 min-h-0 border-b border-border bg-surface overflow-hidden relative">
               <EditorArea />
             </div>
             <div className="divider-y cursor-ns-resize select-none" ref={terminalRef} />
-            <div style={{ height: terminalHeight }} className="border-t border-border bg-surface overflow-hidden min-h-0">
+            <div style={{ height: `${terminalHeight}%` }} className="border-t border-border bg-surface overflow-hidden min-h-0">
               <TerminalPanel />
             </div>
           </div>
@@ -353,7 +376,7 @@ export default function App() {
           {/* Assistant dock */}
           <aside
             className="flex flex-col border-l border-border bg-surface overflow-hidden"
-            style={{ width: assistantVisible ? assistantWidth : 0, transition: "width 0.2s ease" }}
+            style={{ width: `${assistantVisible ? assistantWidth : 0}%`, transition: "width 0.2s ease" }}
           >
             <AssistantPanel />
           </aside>
@@ -364,7 +387,6 @@ export default function App() {
           <span>{apiKey ? "gateway key set" : "no gateway key"} · {adminKey ? "admin key set" : "no admin key"}</span>
         </footer>
       </div>
-    </WorkspaceProvider>
   );
 }
 
