@@ -2,10 +2,36 @@
 # Desktop launcher: make sure the daemon and UI are up, then open the browser.
 set -u
 
-REPO="/home/livingroom/JAWBS/Temu_Borg"
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 URL="http://127.0.0.1:5173/"
 LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}"
 LOG="$LOG_DIR/temu-borg-ui.log"
+ICON="$REPO/assets/temu-borg.png"
+
+install_shortcut() {
+    [ -f "$ICON" ] || return 0
+    local apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+    local desktop_dir="${XDG_DESKTOP_DIR:-$HOME/Desktop}"
+    local launcher="$apps/temu-borg.desktop"
+    mkdir -p "$apps" "$desktop_dir"
+    cat >"$launcher" <<EOF
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Temu Borg
+GenericName=AI Swarm Console
+Comment=Start the Temu Borg daemon and open the console
+Exec=$REPO/launch.sh
+Icon=$ICON
+Terminal=false
+Categories=Network;
+StartupNotify=true
+EOF
+    cp "$launcher" "$desktop_dir/Temu Borg.desktop"
+    chmod 755 "$launcher" "$desktop_dir/Temu Borg.desktop"
+}
+
+install_shortcut
 
 mkdir -p "$LOG_DIR"
 
