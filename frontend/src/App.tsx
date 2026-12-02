@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ConversationPane } from "./components/ConversationPane";
+import { useConversations, type ConversationMeta } from "./lib/conversations";
 import {
   ApiError,
   agentCompletion,
@@ -185,8 +187,10 @@ export default function App() {
   const [nodes, setNodes] = useState<NodeInfo[] | null>(null);
   const [model, setModel] = useState(AUTO_MODEL);
   const [prompt, setPrompt] = useState("");
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const chats = useConversations();
+  const messages = chats.active?.messages ?? [];
   const [output, setOutput] = useState("");
+  const [chatsOpen, setChatsOpen] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [role, setRole] = useState("coder");
@@ -205,14 +209,32 @@ export default function App() {
   const localId = useRef("");
   const chatAbort = useRef<AbortController | null>(null);
   const orchId = useRef<string | null>(null);
+  const generation = useRef(0);
+  const metaReady = useRef(false);
+
+  const currentMeta = useCallback(
+    (): ConversationMeta => ({ model, backend, protocol, runMode, tools: useTools }),
+    [model, backend, protocol, runMode, useTools],
+  );
 
   useEffect(() => {
-    setMessages([]);
-    setOutput("");
-    setTrace([]);
-    setStages([]);
-    setConsensusLine("");
-  }, [model, protocol, backend, useTools, runMode]);
+    const meta = chats.active?.meta;
+    if (meta) {
+      setModel(meta.model || AUTO_MODEL);
+      setBackend(meta.backend);
+      setProtocol(meta.protocol);
+      setRunMode(meta.runMode);
+      setUseTools(meta.tools);
+    }
+    metaReady.current = true;
+    // Restore the open chat's controls once. Later edits stay on this chat.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (!metaReady.current || !chats.active) return;
+    chats.setMeta(chats.active.id, currentMeta());
+  }, [chats.active, currentMeta, chats.setMeta]);
 
   const applyTelemetry = useCallback((frame: TelemetrySample) => {
     if (!frame.node_id) return;
@@ -410,12 +432,43 @@ export default function App() {
     }
   };
 
-  const clearChat = () => {
-    chatAbort.current?.abort();
-    setMessages([]);
+  const abandonTurn = () => {
+    generation.current += 1;
+    const controller = chatAbort.current;
+    chatAbort.current = null;
+    const id = orchId.current;
+    orchId.current = null;
+    controller?.abort();
+    if (id) void cancelTask(id).catch(() => undefined);
+    setBusy(false);
     setOutput("");
     setTrace([]);
+    setStages([]);
+    setConsensusLine("");
     setError("");
+  };
+
+  const newChat = () => {
+    abandonTurn();
+    chats.startNew();
+    setPrompt("");
+  };
+
+  const openChat = (id: string) => {
+    if (id !== chats.active?.id) {
+      abandonTurn();
+      const next = chats.conversations.find((item) => item.id === id);
+      chats.select(id);
+      if (next?.meta) {
+        setModel(next.meta.model || AUTO_MODEL);
+        setBackend(next.meta.backend);
+        setProtocol(next.meta.protocol);
+        setRunMode(next.meta.runMode);
+        setUseTools(next.meta.tools);
+      }
+    }
+    setPrompt("");
+    if (window.innerWidth < 1024) setChatsOpen(false);
   };
 
   const send = async () => {
@@ -430,7 +483,10 @@ export default function App() {
     }
     const user: ChatMessage = { role: "user", content: prompt.trim() };
     const outbound = [...messages, user];
-    setMessages(outbound);
+    const conversationId = chats.active && chats.active.messages.length === 0 ? chats.active.id : chats.active?.id ?? chats.startNew();
+    const meta = currentMeta();
+    const turn = generation.current;
+    chats.writeMessages(conversationId, outbound, meta);
     setPrompt("");
     setBusy(true);
     setOutput("");
@@ -504,18 +560,25 @@ export default function App() {
       }
       const notes = toolNotes.length ? `\n\nTool results:\n${toolNotes.join("\n")}` : "";
       const content = `${assistant.trim()}${notes}`.trim();
-      setMessages([...outbound, { role: "assistant", content: content || "(no reply)", images }]);
+      if (generation.current !== turn) return;
+      chats.writeMessages(conversationId, [...outbound, { role: "assistant", content: content || "(no reply)", images }], meta);
       setOutput("");
     } catch (e) {
+      if (generation.current !== turn) return;
       if (e instanceof DOMException && e.name === "AbortError") {
-        setOutput((current) => (current ? `${current}\n\nStopped.` : "Stopped."));
+        if (assistant.trim()) {
+          chats.writeMessages(conversationId, [...outbound, { role: "assistant", content: `${assistant.trim()}\n\nStopped.` }], meta);
+          setOutput("");
+        } else {
+          setOutput("Stopped.");
+        }
       } else {
         setError(e instanceof Error ? e.message : String(e));
       }
     } finally {
       if (chatAbort.current === controller) chatAbort.current = null;
-      orchId.current = null;
-      setBusy(false);
+      if (orchId.current && generation.current === turn) orchId.current = null;
+      if (generation.current === turn) setBusy(false);
     }
   };
 
@@ -621,7 +684,7 @@ export default function App() {
         )}
       </header>
 
-      <main className="flex-1 grid grid-cols-1 lg:grid-cols-[320px_1fr] gap-6 p-6">
+      <main className={`flex-1 grid grid-cols-1 gap-6 p-6 ${chatsOpen ? "lg:grid-cols-[320px_minmax(0,1fr)_280px]" : "lg:grid-cols-[320px_minmax(0,1fr)]"}`}>
         <aside className="space-y-4">
           <section className="panel p-4">
             <h2 className="text-xs uppercase tracking-wider text-muted mb-2">Models ({models.length})</h2>
@@ -778,6 +841,14 @@ export default function App() {
               <input type="checkbox" checked={useTools} onChange={(e) => setUseTools(e.target.checked)} />
               agent tools
             </label>
+            <button
+              type="button"
+              aria-pressed={chatsOpen}
+              onClick={() => setChatsOpen((open) => !open)}
+              className={`ml-auto px-2 py-0.5 text-xs ${chatsOpen ? "btn btn-primary" : "btn"}`}
+            >
+              chats
+            </button>
             {runMode === "direct" && useTools && (
               <>
                 <select value={backend} onChange={(e) => setBackend(e.target.value as "swarm" | "ollama" | "openai")} className="field px-2 py-1 text-xs">
@@ -876,12 +947,40 @@ export default function App() {
               <button type="button" onClick={stop} disabled={!busy} className="btn px-4 py-2">
                 stop
               </button>
-              <button type="button" onClick={clearChat} disabled={busy || (messages.length === 0 && !output)} className="btn px-4 py-2">
-                clear
+              <button type="button" onClick={newChat} disabled={!busy && messages.length === 0 && !output} className="btn px-4 py-2">
+                new chat
               </button>
             </div>
           </div>
         </section>
+        {chatsOpen && (
+          <div
+            className="max-lg:fixed max-lg:inset-0 max-lg:z-30 max-lg:bg-black/50"
+            onClick={() => {
+              if (window.innerWidth < 1024) setChatsOpen(false);
+            }}
+          >
+            <div
+              className="max-lg:ml-auto max-lg:h-full max-lg:w-80 max-lg:overflow-y-auto max-lg:bg-bg max-lg:p-4"
+              onClick={(event) => event.stopPropagation()}
+            >
+              <ConversationPane
+                conversations={chats.conversations}
+                activeId={chats.active?.id ?? ""}
+                onNew={newChat}
+                onSelect={openChat}
+                onRename={chats.rename}
+                onTogglePin={chats.togglePin}
+                onDelete={chats.remove}
+                onClearAll={() => {
+                  abandonTurn();
+                  chats.clearAll();
+                }}
+                onClose={() => setChatsOpen(false)}
+              />
+            </div>
+          </div>
+        )}
       </main>
     </div>
   );
