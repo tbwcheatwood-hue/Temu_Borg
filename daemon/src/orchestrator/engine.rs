@@ -173,11 +173,11 @@ impl Orchestrator {
     pub fn observe_gpus(&self, devices: Vec<GpuDevice>) {
         let mut inner = self.inner.lock().expect("orchestrator");
         inner.gpus.observe(devices);
-        let hot = inner.gpus.hot();
-        let indexes: Vec<u32> = inner.gpus.devices().iter().map(|device| device.index).collect();
-        for index in indexes {
-            let key = format!("gpu:{index}");
-            if hot.contains(&index) {
+        let heat = inner.gpus.slot_heat();
+        let multi = heat.iter().map(|(node, _, _)| node.as_str()).collect::<std::collections::HashSet<_>>().len() > 1;
+        for (node, index, hot) in heat {
+            let key = if multi { format!("gpu:{node}:{index}") } else { format!("gpu:{index}") };
+            if hot {
                 inner.breakers.trip(&key, "gpu is above the thermal or power limit");
             } else if inner.breakers.state_of(&key) != BreakerState::Closed {
                 inner.breakers.succeed(&key);
@@ -466,6 +466,7 @@ impl Orchestrator {
                 prefer: choice.gpu,
                 allow_multi: self.cfg.multi_gpu_backend,
                 resident: choice.loaded,
+                node_id: choice.node_id.clone(),
             });
             chosen.push((spec.id.clone(), choice));
         }
@@ -488,6 +489,7 @@ impl Orchestrator {
                 prefer: choice.gpu,
                 allow_multi: false,
                 resident: choice.loaded,
+                node_id: choice.node_id.clone(),
             };
             let assignment = {
                 let mut inner = self.inner.lock().expect("orchestrator");
@@ -522,6 +524,7 @@ impl Orchestrator {
                 prefer: next.gpu,
                 allow_multi: false,
                 resident: next.loaded,
+                node_id: next.node_id.clone(),
             };
             let assignment = {
                 let mut inner = self.inner.lock().expect("orchestrator");
@@ -789,11 +792,11 @@ impl Orchestrator {
     fn release(&self, assignment: &Assignment) {
         if let Some(index) = assignment.gpu_index {
             let mut inner = self.inner.lock().expect("orchestrator");
-            inner.gpus.release(index, assignment.reserved_bytes);
+            inner.gpus.release(&assignment.node_id, index, assignment.reserved_bytes);
             inner.gpus.release_ram(assignment.ram_bytes);
             for extra in &assignment.multi_gpu {
                 if *extra != index {
-                    inner.gpus.release(*extra, assignment.reserved_bytes);
+                    inner.gpus.release(&assignment.node_id, *extra, assignment.reserved_bytes);
                 }
             }
         }

@@ -97,7 +97,31 @@ Same API key and `swarm/<role>` resolution as chat. The body is proxied to the s
 
 Admin key. `{ nodes: [ { node_id, name, address, api_port, trust, online, healthy, vram_total_bytes, vram_used_bytes, link_class, rpc_port } ] }`
 
-`vram_*` and `link_class` are null until a real sample or probe exists.
+`vram_*` and `link_class` are null until a real sample or probe exists. Each node also includes `hostname`, `connection_state` (`unknown`, `connecting`, `connected`, `disconnected`, `unavailable`), `execution_ready`, `cpu_cores`, `ram_total_bytes`, `ram_available_bytes`, `gpus`, `models`, `capabilities`, `inference_url`, `last_seen`, `last_heartbeat`, and `last_error`. `execution_ready` is true only for this node, or for a trusted peer whose last signed probe succeeded. A discovered peer is listed before it is trusted. Trust is still required before it can receive work.
+
+## GET /api/nodes/{node_id}
+
+Admin key. The same object as one entry of `GET /api/nodes`.
+
+## POST /api/nodes/add
+
+Admin key. Body `{ "address": "ip:port" }`. The gateway fetches `/api/node/identity`, checks the signature, and registers the peer through the same path as a UDP beacon. Trust is not granted.
+
+## POST /api/nodes/{node_id}/connect
+
+Admin key. Approves the peer when it is not already trusted, then probes it. A refused or unreachable probe is reported on `last_error` and the peer is not execution-ready.
+
+## POST /api/nodes/{node_id}/disconnect
+
+Admin key. Stops routing to the peer and keeps the registration. Heartbeats do not mark it connected again until reconnect.
+
+## POST /api/nodes/{node_id}/reconnect
+
+Admin key. Clears that hold. When a beacon has been waiting from a new address, the gateway accepts the move only after that address returns this node's signed identity.
+
+## DELETE /api/nodes/{node_id}
+
+Admin key. Drops the peer from memory and clears its saved trust and address. A later beacon can discover it again as `unknown`.
 
 ## POST /api/nodes/{node_id}/trust
 

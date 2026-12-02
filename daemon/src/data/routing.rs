@@ -347,6 +347,7 @@ mod tests {
             last_seen: std::time::Instant::now(),
         }));
         swarm.set_trust(peer_id, crate::identity::TrustState::Trusted);
+        swarm.set_connection_state(peer_id, crate::control::ConnectionState::Connected);
         let router = Router::new(swarm, scheduler);
         let target = router.route("remote").await.unwrap().expect("peer is under the limit");
         assert_eq!(target.inference_addr, "http://10.0.0.8:2234");

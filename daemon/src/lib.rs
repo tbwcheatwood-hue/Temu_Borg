@@ -25,6 +25,9 @@ pub mod capabilities;
 pub mod orchestrator;
 pub mod ide;
 
+#[cfg(test)]
+mod node_pair_test;
+
 pub use config::Config;
 pub use identity::{GatewayAuth, NodeId, NodeIdentity, TrustState};
 pub use registry::{ModelCapabilities, ModelEntry, ModelRegistry, Quantization};
@@ -386,6 +389,26 @@ pub async fn run(config: Config) -> Result<()> {
         }
     }));
 
+    // --- Heartbeat monitor: probe trusted peers over their signed node API ---
+    let hb_swarm = Arc::clone(&swarm);
+    let hb_client = Arc::clone(&node_client);
+    let hb_interval = config.discovery.peer_timeout_secs / 2;
+    let hb_timeout = config.discovery.probe_timeout_ms;
+    let hb_config = crate::control::heartbeat_monitor::HeartbeatConfig {
+        interval_secs: hb_interval.max(5),
+        timeout_ms: hb_timeout,
+    };
+    let hb_monitor = Arc::new(crate::control::heartbeat_monitor::HeartbeatMonitor::new(
+        hb_swarm,
+        hb_client,
+        hb_config,
+    ));
+    let hb_monitor_clone = Arc::clone(&hb_monitor);
+    let hb_shutdown = shutdown_rx.clone();
+    background.push(tokio::spawn(async move {
+        hb_monitor_clone.run(hb_shutdown).await;
+    }));
+
     // --- Telemetry loop: hardware sample for this node ---
     let hw = Arc::clone(&hardware);
     let swarm_tel = Arc::clone(&swarm);
@@ -406,7 +429,22 @@ pub async fn run(config: Config) -> Result<()> {
                 }
                 _ = interval.tick() => {
                     let snapshot = hw.snapshot().await;
-                    orchestrator_hw.observe_gpus(crate::orchestrator::devices_from_hardware(&node_id.to_hex(), &snapshot.gpus));
+                    let mut devices = crate::orchestrator::devices_from_hardware(&node_id.to_hex(), &snapshot.gpus);
+                    for peer in swarm_tel.all_nodes() {
+                        if peer.node_id == node_id
+                            || peer.suspended
+                            || peer.connection_state != crate::control::ConnectionState::Connected
+                        {
+                            continue;
+                        }
+                        if let Some(remote) = peer.hardware.as_ref() {
+                            devices.extend(crate::orchestrator::devices_from_hardware(
+                                &peer.node_id.to_hex(),
+                                &remote.gpus,
+                            ));
+                        }
+                    }
+                    orchestrator_hw.observe_gpus(devices);
                     let offload = if let Some(known) = lm_offload.get().copied() {
                         known
                     } else {

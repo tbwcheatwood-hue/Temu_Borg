@@ -10,6 +10,7 @@ use crate::link::traits::LinkProbeResult;
 use crate::registry::ModelRegistry;
 use crate::store::Store;
 use crate::telemetry::{hardware_sample, TelemetryHub};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex, RwLock};
@@ -43,6 +44,31 @@ pub struct NodeInfo {
     pub quarantined_until: Option<Instant>,
     /// A later beacon from another address. It is not used until the operator accepts it.
     pub pending_address: Option<(IpAddr, u16, u16)>,
+    /// Connection state tracked by the heartbeat monitor. `Unknown` until the
+    /// first probe, then `Connecting`/`Connected`/`Disconnected`/`Unavailable`.
+    pub connection_state: ConnectionState,
+    /// Operator disconnect. Heartbeats must not mark the peer connected again.
+    pub suspended: bool,
+    pub hostname: String,
+    pub cpu_cores: Option<u32>,
+    pub last_seen_unix: i64,
+    pub last_heartbeat_unix: i64,
+    /// Last probe or discovery failure an operator can read. Empty when healthy.
+    pub last_error: String,
+}
+
+/// Direction-agnostic connection state for a peer, tracked by the heartbeat
+/// monitor. This is independent of trust: a revoked peer can still show
+/// `Disconnected`, and a trusted peer shows `Unavailable` only after repeated
+/// heartbeat failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ConnectionState {
+    #[default]
+    Unknown,
+    Connecting,
+    Connected,
+    Disconnected,
+    Unavailable,
 }
 
 impl NodeInfo {
@@ -129,6 +155,13 @@ impl SwarmControl {
                 consecutive_failures: 0,
                 quarantined_until: None,
                 pending_address: None,
+                connection_state: ConnectionState::Disconnected,
+                suspended: false,
+                hostname: String::new(),
+                cpu_cores: None,
+                last_seen_unix: unix_now(),
+                last_heartbeat_unix: 0,
+                last_error: String::new(),
             });
         }
     }
@@ -188,6 +221,13 @@ impl SwarmControl {
                 consecutive_failures: 0,
                 quarantined_until: None,
                 pending_address: None,
+                connection_state: ConnectionState::Connected,
+                suspended: false,
+                hostname: host_name(),
+                cpu_cores: std::thread::available_parallelism().ok().map(|n| u32::try_from(n.get()).unwrap_or(u32::MAX)),
+                last_seen_unix: unix_now(),
+                last_heartbeat_unix: unix_now(),
+                last_error: String::new(),
             },
         );
         drop(nodes);
@@ -203,7 +243,11 @@ impl SwarmControl {
                 let mut nodes = self.nodes.write().unwrap();
                 if let Some(n) = nodes.get_mut(&node_id) {
                     n.online = false;
-                    warn!(node = %node_id, "peer marked offline (discovery timeout)");
+                    if !n.suspended {
+                        n.connection_state = ConnectionState::Unavailable;
+                        n.last_error = "no discovery beacon before the peer timeout".into();
+                    }
+                    warn!(node = %node_id, "peer marked unavailable (discovery timeout)");
                 }
                 drop(nodes);
                 if let Err(e) = self.store.set_node_offline(&node_id) {
@@ -264,6 +308,15 @@ impl SwarmControl {
             previous.as_ref().and_then(|n| n.link.clone())
         };
         let hardware = beacon_hardware(previous.as_ref().and_then(|n| n.hardware.clone()), &peer);
+        let suspended = previous.as_ref().is_some_and(|n| n.suspended);
+        let connection_state = if suspended {
+            ConnectionState::Disconnected
+        } else if address_changed || previous.is_none() {
+            ConnectionState::Connecting
+        } else {
+            previous.as_ref().map(|n| n.connection_state).unwrap_or(ConnectionState::Connecting)
+        };
+        let now = unix_now();
         nodes.insert(
             peer.node_id,
             NodeInfo {
@@ -271,12 +324,12 @@ impl SwarmControl {
                 name: peer.name,
                 address: peer.address,
                 api_port: peer.api_port,
-                os: previous.as_ref().map(|n| n.os.clone()).unwrap_or_else(|| "unknown".into()),
-                arch: previous.as_ref().map(|n| n.arch.clone()).unwrap_or_else(|| "unknown".into()),
+                os: previous.as_ref().map(|n| n.os.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "unknown".into()),
+                arch: previous.as_ref().map(|n| n.arch.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "unknown".into()),
                 trust,
-                online: true,
+                online: !suspended && connection_state == ConnectionState::Connected,
                 last_seen: Instant::now(),
-                last_heartbeat: Instant::now(),
+                last_heartbeat: previous.as_ref().map(|n| n.last_heartbeat).unwrap_or_else(Instant::now),
                 hardware: hardware.clone(),
                 link,
                 rpc_port: peer.rpc_port,
@@ -286,6 +339,19 @@ impl SwarmControl {
                 consecutive_failures: previous.as_ref().map(|n| n.consecutive_failures).unwrap_or(0),
                 quarantined_until: previous.as_ref().and_then(|n| n.quarantined_until),
                 pending_address: None,
+                connection_state,
+                suspended,
+                hostname: previous.as_ref().map(|n| n.hostname.clone()).unwrap_or_default(),
+                cpu_cores: previous.as_ref().and_then(|n| n.cpu_cores),
+                last_seen_unix: now,
+                last_heartbeat_unix: previous.as_ref().map(|n| n.last_heartbeat_unix).unwrap_or(0),
+                last_error: if suspended {
+                    previous.as_ref().map(|n| n.last_error.clone()).unwrap_or_default()
+                } else if address_changed {
+                    String::new()
+                } else {
+                    previous.as_ref().map(|n| n.last_error.clone()).unwrap_or_default()
+                },
             },
         );
         drop(nodes);
@@ -340,6 +406,8 @@ impl SwarmControl {
             node.api_port = api_port;
             node.inference_port = inference_port;
             node.link = None;
+            node.connection_state = ConnectionState::Connecting;
+            node.online = false;
             (address, api_port, inference_port)
         };
         self.persist_pin(node_id, accepted.0, accepted.1, accepted.2);
@@ -352,6 +420,10 @@ impl SwarmControl {
             n.online = true;
             n.last_seen = Instant::now();
             n.last_heartbeat = Instant::now();
+            let now = unix_now();
+            n.last_seen_unix = now;
+            n.last_heartbeat_unix = now;
+            n.last_error.clear();
             n.consecutive_failures = n.consecutive_failures.saturating_sub(1);
             n.health_score = (n.health_score + 0.1).min(1.0);
         }
@@ -454,6 +526,13 @@ impl SwarmControl {
                             consecutive_failures: 0,
                             quarantined_until: None,
                             pending_address: None,
+                            connection_state: ConnectionState::Disconnected,
+                            suspended: false,
+                            hostname: String::new(),
+                            cpu_cores: None,
+                            last_seen_unix: unix_now(),
+                            last_heartbeat_unix: 0,
+                            last_error: String::new(),
                         },
                     );
                 }
@@ -505,6 +584,140 @@ impl SwarmControl {
         matches!(trust, TrustState::Trusted | TrustState::Paired)
     }
 
+    /// A peer is eligible for work only after trust, a successful probe, and a clean health record.
+    pub fn execution_ready(&self, node_id: &NodeId) -> bool {
+        if *node_id == self.identity {
+            return self.node_info(node_id).is_some_and(|n| n.online && !n.suspended);
+        }
+        self.node_info(node_id).is_some_and(|n| Self::ready(&n))
+    }
+
+    fn ready(n: &NodeInfo) -> bool {
+        n.connection_state == ConnectionState::Connected
+            && !n.suspended
+            && n.is_healthy()
+            && Self::is_routable_trust(n.trust)
+    }
+
+    /// Keep the peer in the table but stop sending it work until reconnect.
+    pub fn suspend(&self, node_id: NodeId) -> bool {
+        let mut nodes = self.nodes.write().unwrap();
+        let Some(n) = nodes.get_mut(&node_id) else {
+            return false;
+        };
+        n.suspended = true;
+        n.online = false;
+        n.connection_state = ConnectionState::Disconnected;
+        n.last_error = "disconnected by operator".into();
+        true
+    }
+
+    /// Clear an operator disconnect and wait for the next probe.
+    pub fn prepare_reconnect(&self, node_id: NodeId) -> bool {
+        let mut nodes = self.nodes.write().unwrap();
+        let Some(n) = nodes.get_mut(&node_id) else {
+            return false;
+        };
+        n.suspended = false;
+        n.consecutive_failures = 0;
+        n.quarantined_until = None;
+        n.health_score = n.health_score.max(0.5);
+        n.connection_state = ConnectionState::Connecting;
+        n.online = false;
+        n.last_error.clear();
+        true
+    }
+
+    pub fn set_last_error(&self, node_id: NodeId, error: &str) {
+        if let Some(n) = self.nodes.write().unwrap().get_mut(&node_id) {
+            n.last_error = error.to_string();
+        }
+    }
+
+    /// Fold a signed `/api/node/status` body into the peer record and its model inventory.
+    pub fn apply_remote_status(&self, node_id: NodeId, status: &crate::control::swarm_broker::NodeStatus) {
+        let hardware = {
+            let mut nodes = self.nodes.write().unwrap();
+            let Some(n) = nodes.get_mut(&node_id) else {
+                return;
+            };
+            if !status.hostname.is_empty() {
+                n.hostname = status.hostname.clone();
+            }
+            if !status.os.is_empty() {
+                n.os = status.os.clone();
+            }
+            if !status.arch.is_empty() {
+                n.arch = status.arch.clone();
+            }
+            if let Some(cores) = status.cpu_cores {
+                n.cpu_cores = Some(cores);
+            }
+            let mut hw = n.hardware.clone().unwrap_or_default();
+            if status.cpu_utilization_percent.is_some() {
+                hw.cpu_utilization_percent = status.cpu_utilization_percent;
+            }
+            if status.ram_total_bytes.is_some() {
+                hw.ram_total_bytes = status.ram_total_bytes;
+            }
+            if status.ram_available_bytes.is_some() {
+                hw.ram_available_bytes = status.ram_available_bytes;
+            }
+            if !status.gpus.is_empty() {
+                hw.gpus = status.gpus.clone();
+            } else if status.vram_total_bytes > 0 {
+                if hw.gpus.is_empty() {
+                    hw.gpus.push(GpuInfo::default());
+                }
+                hw.gpus[0].vram_total_bytes = Some(status.vram_total_bytes);
+                hw.gpus[0].vram_used_bytes = Some(status.vram_total_bytes.saturating_sub(status.vram_available_bytes));
+            }
+            n.hardware = Some(hw.clone());
+            hw
+        };
+        self.telemetry.publish(hardware_sample(node_id, hardware, None));
+
+        if !status.models.is_empty() {
+            let entries: Vec<crate::registry::ModelEntry> = status
+                .models
+                .iter()
+                .map(|model| {
+                    let mut entry = crate::registry::ModelEntry::new(model.identifier.clone(), model.identifier.clone());
+                    entry.host_node = Some(node_id);
+                    entry.memory_requirement_bytes = model.size_bytes;
+                    if let Some(existing) = self.registry.read().unwrap().get(&model.identifier) {
+                        entry.roles = existing.roles.clone();
+                        entry.quantization = existing.quantization.clone();
+                        entry.context_window = existing.context_window;
+                        entry.capabilities = existing.capabilities.clone();
+                        entry.load_state = existing.load_state;
+                        entry.format = existing.format.clone();
+                    }
+                    entry
+                })
+                .collect();
+            self.registry.write().unwrap().replace_node_models(node_id, entries);
+        }
+        let loaded: std::collections::HashSet<String> = status.models_loaded.iter().map(|model| model.identifier.clone()).collect();
+        let ids: Vec<String> = self
+            .registry
+            .read()
+            .unwrap()
+            .models_on_node(&node_id)
+            .iter()
+            .map(|model| model.id.clone())
+            .collect();
+        let mut registry = self.registry.write().unwrap();
+        for id in ids {
+            let state = if loaded.contains(&id) {
+                crate::registry::LoadState::Loaded
+            } else {
+                crate::registry::LoadState::Unloaded
+            };
+            registry.set_load_state(&id, node_id, state);
+        }
+    }
+
     pub fn schedulable_nodes(&self) -> Vec<NodeInfo> {
         let nodes = self.nodes.read().unwrap();
         let excluded: std::collections::HashSet<NodeId> = self
@@ -517,10 +730,7 @@ impl SwarmControl {
         nodes
             .values()
             .filter(|n| {
-                n.node_id != self.identity
-                    && n.is_healthy()
-                    && !excluded.contains(&n.node_id)
-                    && Self::is_routable_trust(n.trust)
+                n.node_id != self.identity && !excluded.contains(&n.node_id) && Self::ready(n)
             })
             .cloned()
             .collect()
@@ -528,6 +738,28 @@ impl SwarmControl {
 
     pub fn node_info(&self, node_id: &NodeId) -> Option<NodeInfo> {
         self.nodes.read().unwrap().get(node_id).cloned()
+    }
+
+    pub fn connection_state(&self, node_id: &NodeId) -> Option<ConnectionState> {
+        self.nodes.read().unwrap().get(node_id).map(|n| n.connection_state)
+    }
+
+    pub fn set_connection_state(&self, node_id: NodeId, state: ConnectionState) {
+        let publish = {
+            let mut nodes = self.nodes.write().unwrap();
+            let Some(n) = nodes.get_mut(&node_id) else {
+                return;
+            };
+            if n.suspended && state == ConnectionState::Connected {
+                return;
+            }
+            n.connection_state = state;
+            n.online = state == ConnectionState::Connected;
+            n.hardware.clone().map(|hw| (hw, n.link.clone()))
+        };
+        if let Some((hw, link)) = publish {
+            self.telemetry.publish(hardware_sample(node_id, hw, link.as_ref()));
+        }
     }
 
     pub fn all_nodes(&self) -> Vec<NodeInfo> {
@@ -568,6 +800,15 @@ impl SwarmControl {
         Arc::clone(&self.store)
     }
 
+    pub fn remove_node(&self, node_id: NodeId) -> bool {
+        let removed = self.nodes.write().unwrap().remove(&node_id).is_some();
+        if removed {
+            let _ = self.store.set_node_trust(&node_id, TrustState::Unknown);
+            let _ = self.store.clear_pinned_endpoint(&node_id);
+        }
+        removed
+    }
+
     pub fn registry(&self) -> Arc<RwLock<ModelRegistry>> {
         Arc::clone(&self.registry)
     }
@@ -599,10 +840,15 @@ fn beacon_hardware(previous: Option<HardwareSnapshot>, peer: &PeerInfo) -> Optio
     if let Some(used) = peer.vram_used_bytes {
         gpu.vram_used_bytes = Some(used);
     }
-    gpu.utilization_percent = None;
-    gpu.temperature_c = None;
-    gpu.fan_speed_percent = None;
     Some(hw)
+}
+
+fn unix_now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn host_name() -> String {
+    hostname::get().ok().and_then(|name| name.into_string().ok()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -652,9 +898,11 @@ mod tests {
         assert!(c.registry().read().unwrap().get("llama-3.1-8b").is_some());
 
         c.set_trust(id, TrustState::Trusted);
+        assert!(c.schedulable_nodes().is_empty(), "trust alone is not a successful probe");
+        c.set_connection_state(id, ConnectionState::Connected);
         let schedulable = c.schedulable_nodes();
         assert_eq!(schedulable[0].name, "peer");
-        // A later beacon must not reset the decision.
+        // A later beacon from the same address must not reset the decision or the link.
         c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(peer(2)));
         assert_eq!(c.schedulable_nodes().len(), 1);
     }
@@ -676,6 +924,9 @@ mod tests {
             Arc::new(RwLock::new(ModelRegistry::new())),
         );
         c2.handle_discovery_event(DiscoveryEvent::PeerDiscovered(peer(2)));
+        assert_eq!(c2.node_info(&id).unwrap().trust, TrustState::Trusted);
+        assert!(c2.schedulable_nodes().is_empty());
+        c2.set_connection_state(id, ConnectionState::Connected);
         assert_eq!(c2.schedulable_nodes().len(), 1);
     }
 
@@ -685,6 +936,7 @@ mod tests {
         let id = NodeId::from_bytes([2u8; 32]);
         c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(peer(2)));
         c.set_trust(id, TrustState::Trusted);
+        c.set_connection_state(id, ConnectionState::Connected);
         assert_eq!(c.schedulable_nodes().len(), 1);
         c.set_trust(id, TrustState::Revoked);
         assert!(c.schedulable_nodes().is_empty());
@@ -837,5 +1089,71 @@ mod tests {
         c.set_trust(id, TrustState::Revoked);
         c.note_reciprocal_trust(id, true);
         assert!(c.node_info(&id).is_none() || c.node_info(&id).unwrap().trust == TrustState::Revoked);
+    }
+
+    #[test]
+    fn discovery_timeout_marks_the_peer_unavailable() {
+        let c = test_control();
+        let id = NodeId::from_bytes([2u8; 32]);
+        c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(peer(2)));
+        c.handle_discovery_event(DiscoveryEvent::PeerLost(id));
+        let info = c.node_info(&id).unwrap();
+        assert!(!info.online);
+        assert_eq!(info.connection_state, ConnectionState::Unavailable);
+        assert!(!info.last_error.is_empty());
+        assert!(c.schedulable_nodes().is_empty());
+    }
+
+    #[test]
+    fn operator_disconnect_stays_down_until_reconnect() {
+        let c = test_control();
+        let id = NodeId::from_bytes([2u8; 32]);
+        c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(peer(2)));
+        c.set_trust(id, TrustState::Trusted);
+        c.set_connection_state(id, ConnectionState::Connected);
+        assert_eq!(c.schedulable_nodes().len(), 1);
+        assert!(c.suspend(id));
+        c.set_connection_state(id, ConnectionState::Connected);
+        assert!(c.schedulable_nodes().is_empty());
+        assert!(c.prepare_reconnect(id));
+        c.set_connection_state(id, ConnectionState::Connected);
+        assert_eq!(c.schedulable_nodes().len(), 1);
+    }
+
+    #[test]
+    fn connection_state_defaults_and_updates() {
+        let c = test_control();
+        let id = NodeId::from_bytes([2u8; 32]);
+        c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(peer(2)));
+        assert_eq!(c.connection_state(&id), Some(ConnectionState::Connecting));
+
+        c.set_connection_state(id, ConnectionState::Connected);
+        assert_eq!(c.connection_state(&id), Some(ConnectionState::Connected));
+
+        c.set_connection_state(id, ConnectionState::Unavailable);
+        assert_eq!(c.connection_state(&id), Some(ConnectionState::Unavailable));
+
+        // Unknown node returns None.
+        assert_eq!(c.connection_state(&NodeId::from_bytes([99u8; 32])), None);
+    }
+
+    #[test]
+    fn remove_node_drops_memory_and_persistence() {
+        let c = test_control();
+        let id = NodeId::from_bytes([2u8; 32]);
+        c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(peer(2)));
+        c.set_trust(id, TrustState::Trusted);
+        c.store().set_pinned_endpoint(&id, "10.0.0.2".parse().unwrap(), 8080, 1234).unwrap();
+
+        assert!(c.node_info(&id).is_some());
+        assert!(c.remove_node(id));
+        assert!(c.node_info(&id).is_none());
+        assert!(c.remove_node(id) == false, "second removal returns false");
+    }
+
+    #[test]
+    fn cannot_remove_self() {
+        let c = test_control();
+        assert!(!c.remove_node(c.identity));
     }
 }

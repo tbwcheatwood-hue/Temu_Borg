@@ -25,7 +25,9 @@ pub fn catalog(state: &GatewayState) -> Vec<ModelCand> {
             memory: model.memory_requirement_bytes,
             quant: model.quantization.to_string(),
             tokens_per_sec: model.historical_tokens_per_sec,
-            healthy: model.load_state != LoadState::LoadFailed && model.backend_compatible,
+            healthy: model.host_node.is_some_and(|id| state.swarm.execution_ready(&id))
+                && model.load_state != LoadState::LoadFailed
+                && model.backend_compatible,
         })
         .collect()
 }

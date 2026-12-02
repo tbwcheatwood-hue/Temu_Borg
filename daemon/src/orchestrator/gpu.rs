@@ -71,6 +71,8 @@ pub struct Job {
     pub allow_multi: bool,
     /// Weights are already resident, so the fit check must not charge them again.
     pub resident: bool,
+    /// Empty means any observed card. A model that lives on one node must not reserve another node's GPU.
+    pub node_id: String,
 }
 
 #[derive(Clone, Debug)]
@@ -168,8 +170,10 @@ impl GpuScheduler {
         self.slots = next;
     }
 
-    pub fn release(&mut self, index: u32, bytes: u64) {
-        if let Some(slot) = self.slots.iter_mut().find(|slot| slot.device.index == index) {
+    pub fn release(&mut self, node_id: &str, index: u32, bytes: u64) {
+        if let Some(slot) = self.slots.iter_mut().find(|slot| {
+            slot.device.index == index && (node_id.is_empty() || slot.device.node_id == node_id)
+        }) {
             slot.reserved = slot.reserved.saturating_sub(bytes);
         }
     }
@@ -207,14 +211,14 @@ impl GpuScheduler {
             };
             tentative_ram = tentative_ram.saturating_add(assignment.ram_bytes);
             if let Some(index) = assignment.gpu_index {
-                let slot_index = self.slots.iter().position(|slot| slot.device.index == index)?;
+                let slot_index = self.position_of(&assignment.node_id, index)?;
                 tentative.push((slot_index, assignment.reserved_bytes));
                 if assignment.multi_gpu.len() > 1 {
                     for extra in &assignment.multi_gpu {
                         if *extra == index {
                             continue;
                         }
-                        let extra_index = self.slots.iter().position(|slot| slot.device.index == *extra)?;
+                        let extra_index = self.position_of(&assignment.node_id, *extra)?;
                         tentative.push((extra_index, assignment.reserved_bytes));
                     }
                 }
@@ -234,6 +238,9 @@ impl GpuScheduler {
     }
 
     fn pick(&self, job: &Job, tentative: &[(usize, u64)], tentative_ram: u64) -> Option<Assignment> {
+        if !job.node_id.is_empty() && !self.slots.iter().any(|slot| slot.device.node_id == job.node_id) {
+            return Some(self.unplaced(job, "that node has no GPU reading yet; the existing router places it"));
+        }
         if job.resident {
             return Some(self.resident_assignment(job));
         }
@@ -244,7 +251,7 @@ impl GpuScheduler {
             .slots
             .iter()
             .enumerate()
-            .filter(|(_, slot)| !slot.hot)
+            .filter(|(_, slot)| !slot.hot && (job.node_id.is_empty() || slot.device.node_id == job.node_id))
             .filter_map(|(index, _slot)| {
                 let free = self.free_after(index, tentative)?;
                 if let Some(need) = need
@@ -285,7 +292,13 @@ impl GpuScheduler {
         };
         let mut multi = Vec::new();
         if job.allow_multi && self.policy.multi_gpu_backend && need.is_some() {
-            let fitting: Vec<u32> = ranked.iter().map(|index| self.slots[*index].device.index).take(2).collect();
+            let node = &self.slots[slot_index].device.node_id;
+            let fitting: Vec<u32> = ranked
+                .iter()
+                .filter(|index| self.slots[**index].device.node_id == *node)
+                .map(|index| self.slots[*index].device.index)
+                .take(2)
+                .collect();
             if fitting.len() == 2 {
                 multi = fitting;
             }
@@ -320,13 +333,32 @@ impl GpuScheduler {
         })
     }
 
+    fn position_of(&self, node_id: &str, index: u32) -> Option<usize> {
+        self.slots.iter().position(|slot| {
+            slot.device.index == index && (node_id.is_empty() || slot.device.node_id == node_id)
+        })
+    }
+
+    pub fn slot_heat(&self) -> Vec<(String, u32, bool)> {
+        self.slots
+            .iter()
+            .map(|slot| (slot.device.node_id.clone(), slot.device.index, slot.hot))
+            .collect()
+    }
+
     /// Spill the part that does not fit on one card into measured system RAM.
     /// The ratio is the LM Studio `--gpu` offload ratio. The two cards are not added together.
-    fn offload_assignment(&self, _job: &Job, need: u64, tentative: &[(usize, u64)], tentative_ram: u64) -> Option<Assignment> {
+    fn offload_assignment(&self, job: &Job, need: u64, tentative: &[(usize, u64)], tentative_ram: u64) -> Option<Assignment> {
         if !self.host.offload {
             return None;
         }
-        let mut ranked: Vec<usize> = self.slots.iter().enumerate().filter(|(_, slot)| !slot.hot).map(|(index, _)| index).collect();
+        let mut ranked: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| !slot.hot && (job.node_id.is_empty() || slot.device.node_id == job.node_id))
+            .map(|(index, _)| index)
+            .collect();
         ranked.sort_by(|a, b| {
             let free_a = self.free_after(*a, tentative).unwrap_or(0);
             let free_b = self.free_after(*b, tentative).unwrap_or(0);
@@ -462,7 +494,15 @@ mod tests {
     }
 
     fn job(model: &str, bytes: u64) -> Job {
-        Job { model: model.into(), model_bytes: Some(bytes), context_tokens: 10, prefer: None, allow_multi: false, resident: false }
+        Job {
+            model: model.into(),
+            model_bytes: Some(bytes),
+            context_tokens: 10,
+            prefer: None,
+            allow_multi: false,
+            resident: false,
+            node_id: String::new(),
+        }
     }
 
     #[test]
@@ -514,7 +554,7 @@ mod tests {
         let mut gpu = GpuScheduler::new(policy());
         gpu.observe(vec![card(0, 8_000, 0, 60.0), card(1, 8_000, 0, 40.0)]);
         let first = gpu.allocate(&[job("coder", 1_000)]).unwrap();
-        gpu.release(first[0].gpu_index.unwrap(), first[0].reserved_bytes);
+        gpu.release(&first[0].node_id, first[0].gpu_index.unwrap(), first[0].reserved_bytes);
         let second = gpu.allocate(&[job("coder", 1_000)]).unwrap();
         assert_eq!(second[0].gpu_index, first[0].gpu_index);
         assert!(second[0].affinity);

@@ -4,7 +4,8 @@ pub mod scheduler;
 pub mod swarm;
 pub mod swarm_broker;
 pub mod vram_broker;
+pub mod heartbeat_monitor;
 
 pub use scheduler::SchedulingEngine;
-pub use swarm::{NodeInfo, SwarmControl};
+pub use swarm::{ConnectionState, NodeInfo, SwarmControl};
 pub use vram_broker::VramBroker;

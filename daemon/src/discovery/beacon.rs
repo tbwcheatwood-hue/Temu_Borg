@@ -238,12 +238,7 @@ impl UdpDiscovery {
         peer_timeout: Duration,
         build_beacon: BeaconFactory,
     ) -> Result<Self> {
-        let socket = tokio::net::UdpSocket::bind(bind_addr)
-            .await
-            .with_context(|| format!("binding UDP discovery socket to {bind_addr}"))?;
-        socket
-            .set_broadcast(true)
-            .context("enabling broadcast on UDP socket")?;
+        let socket = bind_discovery_socket(bind_addr)?;
         Ok(Self {
             socket,
             self_id,
@@ -257,6 +252,10 @@ impl UdpDiscovery {
 
     pub fn peers(&self) -> Vec<PeerInfo> {
         self.peers.values().cloned().collect()
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        self.socket.local_addr().context("reading discovery socket address")
     }
 
     /// Run the discovery loop: send beacons and process incoming packets.
@@ -392,6 +391,91 @@ impl UdpDiscovery {
             })
             .collect()
     }
+}
+
+/// Bind the beacon socket. On Unix, `SO_REUSEADDR` and `SO_REUSEPORT` let two
+/// nodes on one machine both receive the same broadcast port.
+fn bind_discovery_socket(bind_addr: SocketAddr) -> Result<tokio::net::UdpSocket> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::FromRawFd;
+        let domain = if bind_addr.is_ipv4() { libc::AF_INET } else { libc::AF_INET6 };
+        let fd = unsafe { libc::socket(domain, libc::SOCK_DGRAM, 0) };
+        if fd < 0 {
+            anyhow::bail!("opening UDP socket: {}", std::io::Error::last_os_error());
+        }
+        let yes: libc::c_int = 1;
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                &yes as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEPORT,
+                &yes as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        if let Err(error) = bind_fd(fd, bind_addr) {
+            unsafe { libc::close(fd) };
+            anyhow::bail!("binding UDP discovery socket to {bind_addr}: {error}");
+        }
+        let socket = unsafe { std::net::UdpSocket::from_raw_fd(fd) };
+        socket.set_broadcast(true).context("enabling broadcast on UDP socket")?;
+        socket.set_nonblocking(true).context("setting discovery socket nonblocking")?;
+        return tokio::net::UdpSocket::from_std(socket).context("converting discovery socket");
+    }
+    #[cfg(not(unix))]
+    {
+        let socket = std::net::UdpSocket::bind(bind_addr)
+            .with_context(|| format!("binding UDP discovery socket to {bind_addr}"))?;
+        socket.set_broadcast(true).context("enabling broadcast on UDP socket")?;
+        socket.set_nonblocking(true).context("setting discovery socket nonblocking")?;
+        tokio::net::UdpSocket::from_std(socket).context("converting discovery socket")
+    }
+}
+
+#[cfg(unix)]
+fn bind_fd(fd: libc::c_int, addr: SocketAddr) -> std::io::Result<()> {
+    let result = match addr {
+        SocketAddr::V4(addr) => {
+            let storage = libc::sockaddr_in {
+                sin_family: libc::AF_INET as libc::sa_family_t,
+                sin_port: addr.port().to_be(),
+                sin_addr: libc::in_addr { s_addr: u32::from(*addr.ip()).to_be() },
+                sin_zero: [0; 8],
+            };
+            unsafe {
+                libc::bind(
+                    fd,
+                    &storage as *const libc::sockaddr_in as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                )
+            }
+        }
+        SocketAddr::V6(addr) => {
+            let storage = libc::sockaddr_in6 {
+                sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                sin6_port: addr.port().to_be(),
+                sin6_flowinfo: addr.flowinfo(),
+                sin6_addr: libc::in6_addr { s6_addr: addr.ip().octets() },
+                sin6_scope_id: addr.scope_id(),
+            };
+            unsafe {
+                libc::bind(
+                    fd,
+                    &storage as *const libc::sockaddr_in6 as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                )
+            }
+        }
+    };
+    if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
 /// Build and sign a beacon describing this node. `None` when the node has no

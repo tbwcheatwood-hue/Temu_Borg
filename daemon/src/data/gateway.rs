@@ -10,13 +10,13 @@
 //! - `/api/node/*`: Ed25519-signed requests from nodes this node trusts.
 
 use crate::auth::{NodeRequestAuth, NonceCache};
-use crate::control::swarm_broker::{node_status, BrokerError, LoadedModel, NodeClient, NodeStatus};
+use crate::control::swarm_broker::{node_status, BrokerError, LoadedModel, NodeClient, NodeStatus, RemoteModel};
 use crate::control::vram_broker::{EnsureError, EnsureOutcome};
 use crate::control::SwarmControl;
 use crate::data::limit::RateLimiter;
 use crate::data::routing::RouteTarget;
 use crate::data::streaming::ProxyClient;
-use crate::discovery::Beacon;
+use crate::discovery::{peer_from_verified_beacon, Beacon};
 use crate::hardware::traits::{HardwareAdapter, LinkClass};
 use crate::identity::{GatewayAuth, NodeId, TrustState};
 use crate::ide::{fs, terminal};
@@ -206,7 +206,12 @@ pub fn app(state: GatewayState) -> AxumRouter {
         .layer(axum::middleware::from_fn_with_state(state.clone(), require_api_key));
     let admin: AxumRouter<GatewayState> = AxumRouter::new()
         .route("/api/nodes", get(list_nodes))
+        .route("/api/nodes/add", post(add_node))
+        .route("/api/nodes/{node_id}", get(get_node).delete(remove_node))
         .route("/api/nodes/{node_id}/trust", post(set_node_trust))
+        .route("/api/nodes/{node_id}/connect", post(connect_node))
+        .route("/api/nodes/{node_id}/disconnect", post(disconnect_node))
+        .route("/api/nodes/{node_id}/reconnect", post(reconnect_node))
         .route("/api/roles", post(set_role))
         .route("/api/roles/{role}", axum::routing::delete(delete_role))
         .route("/api/scheduling", get(get_scheduling).post(set_scheduling))
@@ -537,36 +542,97 @@ async fn list_models(State(state): State<GatewayState>) -> axum::Json<serde_json
 
 /// Nodes this gateway knows about, for the operator.
 async fn list_nodes(State(state): State<GatewayState>) -> Response {
-    let nodes: Vec<serde_json::Value> = state.swarm.all_nodes().iter().map(node_json).collect();
+    let nodes: Vec<serde_json::Value> = state.swarm.all_nodes().iter().map(|n| node_json(&state.swarm, n)).collect();
     axum::Json(serde_json::json!({ "nodes": nodes })).into_response()
 }
 
-fn node_json(n: &crate::control::NodeInfo) -> serde_json::Value {
+async fn get_node(State(state): State<GatewayState>, Path(node_id): Path<String>) -> Response {
+    let Ok(id) = NodeId::try_from(node_id.as_str()) else {
+        return api_error(StatusCode::BAD_REQUEST, "node id must be 64 hex characters");
+    };
+    match state.swarm.node_info(&id) {
+        Some(node) => axum::Json(node_json(&state.swarm, &node)).into_response(),
+        None => api_error(StatusCode::NOT_FOUND, format!("unknown peer {id}")),
+    }
+}
+
+fn node_json(swarm: &SwarmControl, n: &crate::control::NodeInfo) -> serde_json::Value {
+    let models: Vec<serde_json::Value> = swarm
+        .registry()
+        .read()
+        .unwrap()
+        .models_on_node(&n.node_id)
+        .iter()
+        .map(|model| {
+            serde_json::json!({
+                "id": model.id,
+                "loaded": model.load_state == LoadState::Loaded,
+                "memory_bytes": model.memory_requirement_bytes,
+            })
+        })
+        .collect();
+    let mut capabilities = vec!["gateway".to_string(), "node-api".to_string()];
+    if n.inference_port != 0 {
+        capabilities.push("inference".into());
+    }
+    if n.rpc_port != 0 {
+        capabilities.push("llama-rpc".into());
+    }
+    if !models.is_empty() {
+        capabilities.push("models".into());
+    }
+    let inference_port = if n.inference_port == 0 { 1234 } else { n.inference_port };
+    let inference_url = if n.address.is_unspecified() {
+        serde_json::Value::Null
+    } else if n.node_id == swarm.identity() {
+        serde_json::Value::String(format!("http://127.0.0.1:{inference_port}"))
+    } else {
+        serde_json::Value::String(format!("http://{}:{inference_port}", n.address))
+    };
+    let hw = n.hardware.as_ref();
     serde_json::json!({
         "node_id": n.node_id.to_hex(),
         "name": n.name,
+        "hostname": n.hostname,
+        "self": n.node_id == swarm.identity(),
         "address": n.address.to_string(),
         "api_port": n.api_port,
+        "os": n.os,
+        "arch": n.arch,
         "trust": format!("{:?}", n.trust).to_lowercase(),
+        "connection_state": format!("{:?}", n.connection_state).to_lowercase(),
+        "suspended": n.suspended,
         "online": n.online,
         "healthy": n.is_healthy(),
-        "vram_total_bytes": n.hardware.as_ref().and_then(|hw| hw.gpus.iter().filter_map(|g| g.vram_total_bytes).max()),
-        "vram_used_bytes": n.hardware.as_ref().and_then(|hw| {
+        "execution_ready": swarm.execution_ready(&n.node_id),
+        "cpu_cores": n.cpu_cores,
+        "cpu_utilization_percent": hw.and_then(|hw| hw.cpu_utilization_percent),
+        "ram_total_bytes": hw.and_then(|hw| hw.ram_total_bytes),
+        "ram_available_bytes": hw.and_then(|hw| hw.ram_available_bytes),
+        "vram_total_bytes": hw.and_then(|hw| hw.gpus.iter().filter_map(|g| g.vram_total_bytes).max()),
+        "vram_used_bytes": hw.and_then(|hw| {
             hw.gpus.iter().max_by_key(|g| g.vram_total_bytes.unwrap_or(0)).and_then(|g| g.vram_used_bytes)
         }),
-        "gpus": n.hardware.as_ref().map(|hw| {
+        "gpus": hw.map(|hw| {
             hw.gpus.iter().map(|gpu| serde_json::json!({
                 "index": gpu.index,
                 "name": gpu.name,
                 "uuid": gpu.uuid,
+                "vendor": gpu.vendor.to_string(),
                 "vram_total_bytes": gpu.vram_total_bytes,
                 "vram_used_bytes": gpu.vram_used_bytes,
                 "utilization_percent": gpu.utilization_percent,
                 "temperature_c": gpu.temperature_c,
             })).collect::<Vec<_>>()
         }).unwrap_or_default(),
+        "models": models,
+        "capabilities": capabilities,
+        "inference_url": inference_url,
         "link_class": n.link.as_ref().filter(|l| l.error.is_none()).map(|l| link_class_name(l.class)),
         "rpc_port": n.rpc_port,
+        "last_seen": n.last_seen_unix,
+        "last_heartbeat": n.last_heartbeat_unix,
+        "last_error": n.last_error,
         "pending_address": n.pending_address.map(|(addr, _, _)| addr.to_string()),
         "pending_api_port": n.pending_address.map(|(_, port, _)| port),
     })
@@ -628,6 +694,168 @@ async fn set_node_trust(
         "trust": format!("{trust:?}").to_lowercase(),
     }))
     .into_response()
+}
+
+/// Manually add a peer by its gateway address (`ip:port`). The gateway calls
+/// `GET /api/node/identity` on the target to obtain its signed beacon, then
+/// registers it through the same discovery path used by UDP beacons. Trust is
+/// not granted automatically: the peer appears with `unknown` trust until an
+/// operator approves it via `/api/nodes/{id}/trust`.
+async fn add_node(
+    State(state): State<GatewayState>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> Response {
+    let address = match body.get("address").and_then(|a| a.as_str()) {
+        Some(a) if !a.is_empty() => a.trim(),
+        _ => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "body must be {\"address\": \"ip:port\"}",
+            )
+        }
+    };
+    let addr: SocketAddr = match address.parse() {
+        Ok(a) => a,
+        Err(e) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid address '{address}': {e}"),
+            )
+        }
+    };
+    let beacon = match state.node_client.identity_beacon(addr).await {
+        Ok(beacon) => beacon,
+        Err(e) => {
+            return api_error(StatusCode::BAD_GATEWAY, format!("could not reach peer at {address}: {e}"))
+        }
+    };
+    let Some(mut peer) = peer_from_verified_beacon(&beacon, addr.ip()) else {
+        return api_error(StatusCode::UNAUTHORIZED, "peer identity failed signature verification");
+    };
+    // The port we connected to is the gateway, even if the beacon names another one.
+    peer.api_port = addr.port();
+    if peer.node_id == state.swarm.identity() {
+        return api_error(StatusCode::BAD_REQUEST, "cannot add this node itself");
+    }
+    state.swarm.handle_discovery_event(crate::discovery::DiscoveryEvent::PeerDiscovered(peer.clone()));
+    match state.swarm.node_info(&peer.node_id) {
+        Some(n) => axum::Json(node_json(&state.swarm, &n)).into_response(),
+        None => api_error(StatusCode::FORBIDDEN, "peer was not registered; it may be revoked"),
+    }
+}
+
+/// Approve a discovered peer and probe it. Trust is still an operator action.
+async fn connect_node(State(state): State<GatewayState>, Path(node_id): Path<String>) -> Response {
+    let Some(id) = known_peer(&state, &node_id) else {
+        return unknown_peer(&node_id);
+    };
+    if id == state.swarm.identity() {
+        return api_error(StatusCode::BAD_REQUEST, "this node is already connected");
+    }
+    state.swarm.prepare_reconnect(id);
+    if let Some(node) = state.swarm.node_info(&id)
+        && !SwarmControl::is_routable_trust(node.trust)
+    {
+        state.swarm.set_trust(id, TrustState::Trusted);
+    }
+    probe_now(&state, id).await;
+    node_response(&state, id)
+}
+
+/// Stop routing to a peer without deleting it or revoking trust.
+async fn disconnect_node(State(state): State<GatewayState>, Path(node_id): Path<String>) -> Response {
+    let Some(id) = known_peer(&state, &node_id) else {
+        return unknown_peer(&node_id);
+    };
+    if id == state.swarm.identity() {
+        return api_error(StatusCode::BAD_REQUEST, "cannot disconnect this node itself");
+    }
+    if !state.swarm.suspend(id) {
+        return api_error(StatusCode::NOT_FOUND, format!("unknown peer {id}"));
+    }
+    node_response(&state, id)
+}
+
+/// Clear an operator disconnect, adopt a verified address change, and probe again.
+async fn reconnect_node(State(state): State<GatewayState>, Path(node_id): Path<String>) -> Response {
+    let Some(id) = known_peer(&state, &node_id) else {
+        return unknown_peer(&node_id);
+    };
+    if id == state.swarm.identity() {
+        return api_error(StatusCode::BAD_REQUEST, "cannot reconnect this node itself");
+    }
+    if !state.swarm.prepare_reconnect(id) {
+        return api_error(StatusCode::NOT_FOUND, format!("unknown peer {id}"));
+    }
+    adopt_pending(&state, id).await;
+    probe_now(&state, id).await;
+    node_response(&state, id)
+}
+
+fn known_peer(state: &GatewayState, node_id: &str) -> Option<NodeId> {
+    let id = NodeId::try_from(node_id).ok()?;
+    state.swarm.node_info(&id).map(|_| id)
+}
+
+fn unknown_peer(node_id: &str) -> Response {
+    match NodeId::try_from(node_id) {
+        Ok(id) => api_error(StatusCode::NOT_FOUND, format!("unknown peer {id}")),
+        Err(_) => api_error(StatusCode::BAD_REQUEST, "node id must be 64 hex characters"),
+    }
+}
+
+fn node_response(state: &GatewayState, id: NodeId) -> Response {
+    match state.swarm.node_info(&id) {
+        Some(node) => axum::Json(node_json(&state.swarm, &node)).into_response(),
+        None => api_error(StatusCode::NOT_FOUND, format!("unknown peer {id}")),
+    }
+}
+
+async fn probe_now(state: &GatewayState, id: NodeId) {
+    if let Some(peer) = state.swarm.node_info(&id) {
+        crate::control::heartbeat_monitor::probe_peer(state.swarm.as_ref(), state.node_client.as_ref(), &peer).await;
+    }
+}
+
+async fn adopt_pending(state: &GatewayState, id: NodeId) {
+    let Some(node) = state.swarm.node_info(&id) else {
+        return;
+    };
+    let Some((address, port, _)) = node.pending_address else {
+        return;
+    };
+    let target = SocketAddr::new(address, port);
+    match state.node_client.identity_beacon(target).await {
+        Ok(beacon) if beacon.verify() && beacon.node_id == id.to_hex() => {
+            state.swarm.accept_pending_address(id);
+        }
+        Ok(_) => state.swarm.set_last_error(id, "pending address did not present this node's signed identity"),
+        Err(error) => state.swarm.set_last_error(id, &format!("pending address is not reachable: {error}")),
+    }
+}
+
+/// Remove a known peer from the node table. Its beacons may re-discover it,
+/// but its trust state and address are dropped. Needs the admin key.
+async fn remove_node(
+    State(state): State<GatewayState>,
+    Path(node_id): Path<String>,
+) -> Response {
+    let Ok(id) = NodeId::try_from(node_id.as_str()) else {
+        return api_error(StatusCode::BAD_REQUEST, "node id must be 64 hex characters");
+    };
+    if id == state.swarm.identity() {
+        return api_error(StatusCode::BAD_REQUEST, "cannot remove this node itself");
+    }
+    if state.swarm.node_info(&id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, format!("unknown peer {id}"));
+    }
+    // Drop the node from memory and clear its persisted trust/address.
+    let removed = state.swarm.remove_node(id);
+    if !removed {
+        return api_error(StatusCode::NOT_FOUND, format!("unknown peer {id}"));
+    }
+    axum::Json(serde_json::json!({ "node_id": id.to_hex(), "removed": true }))
+        .into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -991,9 +1219,12 @@ async fn node_status_handler(State(state): State<GatewayState>, req: Request) ->
         Ok(ok) => ok,
         Err(response) => return response,
     };
-    let status = match state.lms.status().await {
+    let lms_status = match state.lms.status().await {
         Ok(status) => status,
-        Err(e) => return api_error(StatusCode::SERVICE_UNAVAILABLE, format!("lms status failed: {e}")),
+        Err(e) => {
+            tracing::debug!(error = %e, "lms status unavailable; reporting hardware and inventory only");
+            crate::lms::LmsStatus::default()
+        }
     };
     let active: std::collections::HashMap<String, u32> = state
         .swarm
@@ -1001,7 +1232,8 @@ async fn node_status_handler(State(state): State<GatewayState>, req: Request) ->
         .active_requests_on(me)
         .into_iter()
         .collect();
-    let gpus = state.hardware.snapshot().await.gpus;
+    let snapshot = state.hardware.snapshot().await;
+    let gpus = snapshot.gpus.clone();
     // Report the card with the most free bytes, not the biggest card. On a
     // host with two equal cards the largest-by-total pick is arbitrary, and a
     // peer reading the busy one would be told the node is full.
@@ -1011,10 +1243,43 @@ async fn node_status_handler(State(state): State<GatewayState>, req: Request) ->
         .max_by_key(|gpu| gpu.vram_total_bytes.unwrap_or(0).saturating_sub(gpu.vram_used_bytes.unwrap_or(0)))
         .map(|gpu| (gpu.vram_total_bytes.unwrap_or(0), gpu.vram_used_bytes.unwrap_or(0)))
         .unwrap_or((0, 0));
+    let loaded_ids: Vec<String> = if lms_status.models_loaded.is_empty() {
+        state
+            .swarm
+            .registry()
+            .read()
+            .unwrap()
+            .models_on_node(&me)
+            .iter()
+            .filter(|model| model.load_state == LoadState::Loaded)
+            .map(|model| model.id.clone())
+            .collect()
+    } else {
+        lms_status.models_loaded.clone()
+    };
+    let models: Vec<RemoteModel> = state
+        .swarm
+        .registry()
+        .read()
+        .unwrap()
+        .models_on_node(&me)
+        .iter()
+        .map(|model| RemoteModel {
+            identifier: model.id.clone(),
+            size_bytes: model.memory_requirement_bytes,
+        })
+        .collect();
+    let info = state.swarm.node_info(&me);
+    let mut capabilities = vec!["gateway".to_string(), "node-api".to_string(), "chat".to_string(), "embeddings".to_string()];
+    if !models.is_empty() || !loaded_ids.is_empty() {
+        capabilities.push("inference".into());
+    }
+    if info.as_ref().is_some_and(|node| node.rpc_port != 0) {
+        capabilities.push("llama-rpc".into());
+    }
     let status = NodeStatus {
         node_id: me.to_hex(),
-        models_loaded: status
-            .models_loaded
+        models_loaded: loaded_ids
             .into_iter()
             .map(|identifier| LoadedModel {
                 active_requests: active.get(&identifier).copied().unwrap_or(0),
@@ -1023,6 +1288,16 @@ async fn node_status_handler(State(state): State<GatewayState>, req: Request) ->
             .collect(),
         vram_total_bytes,
         vram_available_bytes: vram_total_bytes.saturating_sub(vram_used),
+        hostname: info.as_ref().map(|node| node.hostname.clone()).unwrap_or_default(),
+        os: std::env::consts::OS.into(),
+        arch: std::env::consts::ARCH.into(),
+        cpu_cores: info.as_ref().and_then(|node| node.cpu_cores),
+        cpu_utilization_percent: snapshot.cpu_utilization_percent,
+        ram_total_bytes: snapshot.ram_total_bytes,
+        ram_available_bytes: snapshot.ram_available_bytes,
+        gpus,
+        models,
+        capabilities,
     };
     axum::Json(status).into_response()
 }

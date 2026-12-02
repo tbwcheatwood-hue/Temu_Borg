@@ -8,6 +8,7 @@
 //! do not trigger parallel load storms.
 
 use crate::auth::NodeRequestAuth;
+use crate::discovery::Beacon;
 use crate::identity::NodeId;
 use axum::http::Method;
 use ed25519_dalek::SigningKey;
@@ -30,6 +31,35 @@ pub struct NodeStatus {
     pub models_loaded: Vec<LoadedModel>,
     pub vram_total_bytes: u64,
     pub vram_available_bytes: u64,
+    /// Fields below are omitted by older peers. Missing values stay empty.
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub cpu_cores: Option<u32>,
+    #[serde(default)]
+    pub cpu_utilization_percent: Option<f32>,
+    #[serde(default)]
+    pub ram_total_bytes: Option<u64>,
+    #[serde(default)]
+    pub ram_available_bytes: Option<u64>,
+    #[serde(default)]
+    pub gpus: Vec<crate::hardware::traits::GpuInfo>,
+    #[serde(default)]
+    pub models: Vec<RemoteModel>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+/// One model the peer actually has. Size is omitted when the peer does not know it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RemoteModel {
+    pub identifier: String,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -174,6 +204,29 @@ impl NodeClient {
             return Err(self.error_from(status, &value));
         }
         serde_json::from_value(value).map_err(|e| BrokerError::Unavailable(format!("bad status payload: {e}")))
+    }
+
+    /// Fetch a peer's signed beacon. The endpoint is unauthenticated, like a UDP beacon.
+    pub async fn identity_beacon(&self, addr: SocketAddr) -> Result<Beacon, BrokerError> {
+        let url = format!("http://{addr}/api/node/identity");
+        let response = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| BrokerError::Unavailable(format!("{url}: {e}")))?;
+        let status = response.status().as_u16();
+        let text = response.text().await.unwrap_or_default();
+        if status != 200 {
+            return Err(self.error_from(status, &serde_json::json!({ "raw": text })));
+        }
+        Beacon::from_bytes(text.as_bytes()).map_err(|e| BrokerError::Unavailable(format!("bad identity payload: {e}")))
+    }
+
+    /// Fetch a peer's beacon as JSON. Callers that admit the peer must verify the signature.
+    pub async fn identity(&self, addr: SocketAddr) -> Result<serde_json::Value, BrokerError> {
+        let beacon = self.identity_beacon(addr).await?;
+        serde_json::to_value(beacon).map_err(|e| BrokerError::Unavailable(format!("bad identity payload: {e}")))
     }
 
     /// Ask `node` at `addr` to load `model`, evicting idle residents if it

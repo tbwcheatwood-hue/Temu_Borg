@@ -121,17 +121,51 @@ export async function listModels(): Promise<ModelInfo[]> {
   return (body.data ?? []) as ModelInfo[];
 }
 
+export interface NodeModel {
+  id: string;
+  loaded: boolean;
+  memory_bytes: number | null;
+}
+
+export interface NodeGpu {
+  index: number;
+  name?: string | null;
+  vendor?: string;
+  vram_total_bytes?: number | null;
+  vram_used_bytes?: number | null;
+  utilization_percent?: number | null;
+  temperature_c?: number | null;
+}
+
 export interface NodeInfo {
   node_id: string;
   name: string;
+  hostname?: string;
+  self?: boolean;
   address: string;
   api_port: number;
+  os?: string;
+  arch?: string;
   trust: string;
+  connection_state: string;
+  suspended?: boolean;
   online: boolean;
   healthy: boolean;
+  execution_ready?: boolean;
+  cpu_cores?: number | null;
+  cpu_utilization_percent?: number | null;
+  ram_total_bytes?: number | null;
+  ram_available_bytes?: number | null;
   vram_total_bytes: number | null;
   vram_used_bytes: number | null;
+  gpus?: NodeGpu[];
+  models?: NodeModel[];
+  capabilities?: string[];
+  inference_url?: string | null;
   link_class: string | null;
+  last_seen?: number;
+  last_heartbeat?: number;
+  last_error?: string;
   pending_address: string | null;
   pending_api_port: number | null;
 }
@@ -140,6 +174,43 @@ export interface NodeInfo {
 export async function listNodes(): Promise<NodeInfo[]> {
   const body = await (await request("/api/nodes", {}, "admin")).json();
   return (body.nodes ?? []) as NodeInfo[];
+}
+
+/** Manually add a peer by `ip:port`. Needs the admin API key. */
+export async function addNode(address: string): Promise<void> {
+  await request(
+    "/api/nodes/add",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ address }),
+    },
+    "admin",
+  );
+}
+
+/** Remove a known peer. Needs the admin API key. */
+export async function removeNode(nodeId: string): Promise<void> {
+  await request(`/api/nodes/${encodeURIComponent(nodeId)}`, { method: "DELETE" }, "admin");
+}
+
+async function nodeAction(nodeId: string, action: "connect" | "disconnect" | "reconnect"): Promise<void> {
+  await request(`/api/nodes/${encodeURIComponent(nodeId)}/${action}`, { method: "POST" }, "admin");
+}
+
+/** Trust the peer if it is not already approved, then probe it through the gateway. */
+export async function connectNode(nodeId: string): Promise<void> {
+  await nodeAction(nodeId, "connect");
+}
+
+/** Keep the registration and stop routing work to the peer. */
+export async function disconnectNode(nodeId: string): Promise<void> {
+  await nodeAction(nodeId, "disconnect");
+}
+
+/** Clear an operator disconnect, adopt a verified address change, and probe again. */
+export async function reconnectNode(nodeId: string): Promise<void> {
+  await nodeAction(nodeId, "reconnect");
 }
 
 export async function setTrust(
