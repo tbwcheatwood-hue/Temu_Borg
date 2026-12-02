@@ -301,3 +301,123 @@ async fn remove_dir_all_recursive(path: &Path) -> Result<(), std::io::Error> {
     }
     fs::remove_dir(path).await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self as sync_fs};
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    fn make_root() -> (TempDir, std::path::PathBuf) {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        sync_fs::create_dir_all(root.join("sub")).unwrap();
+        sync_fs::File::create(root.join("hello.txt")).unwrap().write_all(b"hello").unwrap();
+        sync_fs::File::create(root.join("sub/nested.txt")).unwrap().write_all(b"nested").unwrap();
+        (dir, root)
+    }
+
+    #[tokio::test]
+    async fn normal_path_within_workspace_lists_and_reads() {
+        let (_dir, root) = make_root();
+        let entries = list_dir_inner(&root, ".").await.unwrap();
+        assert!(entries.iter().any(|e| e.name == "hello.txt"));
+        let entries = list_dir_inner(&root, "sub").await.unwrap();
+        assert!(entries.iter().any(|e| e.name == "nested.txt"));
+
+        let read = read_file_inner(&root, "hello.txt").await.unwrap();
+        assert_eq!(read.content, "hello");
+
+        let stat = stat_inner(&root, "hello.txt").await.unwrap();
+        assert!(stat.exists);
+        assert_eq!(stat.kind, Some("file".to_string()));
+    }
+
+    #[tokio::test]
+    async fn dotdot_escape_is_rejected() {
+        let (_dir, root) = make_root();
+        let root_canon = std::fs::canonicalize(&root).unwrap();
+        let outside = root_canon.parent().unwrap().to_path_buf();
+
+        // list_dir
+        assert!(list_dir_inner(&root, "../").await.is_err());
+        assert!(list_dir_inner(&root, "../../").await.is_err());
+        assert!(list_dir_inner(&root, "sub/../../").await.is_err());
+
+        // read_file
+        assert!(read_file_inner(&root, "../hello.txt").await.is_err());
+        assert!(read_file_inner(&root, "../").await.is_err());
+
+        // stat (resolve error should return exists:false, not crash)
+        let stat = stat_inner(&root, "../").await.unwrap();
+        assert!(!stat.exists);
+
+        // write_file outside
+        assert!(write_file_inner(&root, "../evil.txt", "x").await.is_err());
+
+        // mkdir outside
+        assert!(make_dir_inner(&root, "../evil_dir").await.is_err());
+
+        // delete outside
+        assert!(remove_path_inner(&root, "../", false).await.is_err());
+
+        // Confirm nothing was written outside
+        assert!(!outside.join("evil.txt").exists());
+        assert!(!outside.join("evil_dir").exists());
+    }
+
+    #[tokio::test]
+    async fn absolute_path_outside_workspace_is_rejected() {
+        let (_dir, root) = make_root();
+        let outside = std::env::temp_dir().join("temu_borg_fs_test_abs_outside");
+        sync_fs::create_dir_all(&outside).unwrap();
+        sync_fs::File::create(outside.join("secret.txt")).unwrap().write_all(b"secret").unwrap();
+
+        let abs = outside.to_string_lossy().replace('\\', "/");
+        assert!(read_file_inner(&root, &abs).await.is_err());
+        assert!(list_dir_inner(&root, &abs).await.is_err());
+        assert!(write_file_inner(&root, &abs, "x").await.is_err());
+
+        let stat = stat_inner(&root, &abs).await.unwrap();
+        assert!(!stat.exists);
+
+        sync_fs::remove_dir_all(&outside).ok();
+    }
+
+    #[tokio::test]
+    async fn symlink_escape_is_rejected() {
+        let (_dir, root) = make_root();
+        let target = root.parent().unwrap().join("symlink_escape_target.txt");
+        sync_fs::File::create(&target).unwrap().write_all(b"escaped").unwrap();
+        let link = root.join("escape_link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        // Reading through the symlink should be blocked by canonicalize check
+        assert!(read_file_inner(&root, "escape_link.txt").await.is_err());
+        assert!(list_dir_inner(&root, "escape_link.txt").await.is_err());
+
+        sync_fs::remove_file(&target).ok();
+        sync_fs::remove_file(&link).ok();
+    }
+
+    #[tokio::test]
+    async fn write_and_remove_work_within_workspace() {
+        let (_dir, root) = make_root();
+        assert!(write_file_inner(&root, "new.txt", "content").await.is_ok());
+        assert!(read_file_inner(&root, "new.txt").await.unwrap().content == "content");
+        assert!(remove_path_inner(&root, "new.txt", false).await.is_ok());
+        assert!(read_file_inner(&root, "new.txt").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn recursive_delete_removes_nested() {
+        let (_dir, root) = make_root();
+        sync_fs::create_dir_all(root.join("deep/a/b")).unwrap();
+        sync_fs::File::create(root.join("deep/a/b/c.txt")).unwrap().write_all(b"deep").unwrap();
+        assert!(remove_path_inner(&root, "deep", true).await.is_ok());
+        let stat = stat_inner(&root, "deep").await.unwrap();
+        assert!(!stat.exists);
+    }
+}
+

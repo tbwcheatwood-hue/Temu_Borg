@@ -91,7 +91,7 @@ function TerminalTab({ session, active, onSelect, onClose, onSetSize }: Terminal
       termRef.current = null;
       wsRef.current = null;
     };
-  }, [active, session.id, onSetSize]);
+  }, [active, session.id, onSetSize, getAdminKey()]);
 
   // When the admin key changes, re-auth. (Simplified: reconnect handled by remount.)
   const write = useCallback((data: string) => {

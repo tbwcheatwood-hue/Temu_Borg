@@ -155,8 +155,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const removeTerminal = useCallback((id: string) => {
     setTerminalSessions((prev) => prev.filter((t) => t.id !== id));
-    setActiveTerminalId((current) => (current === id ? (terminalSessions.find((t) => t.id !== id)?.id ?? null) : current));
-  }, [terminalSessions]);
+    setActiveTerminalId((current) => (current === id ? null : current));
+  }, []);
 
   const setActiveTerminal = useCallback((id: string | null) => {
     setActiveTerminalId(id);

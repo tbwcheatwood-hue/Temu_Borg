@@ -36,7 +36,14 @@ pub fn extract_calls(text: &str, id_prefix: &str) -> Vec<ToolCall> {
         }
     }
     if found.is_empty() {
-        found.extend(scan_all(&source));
+        // A call recovered by scanning for the first balanced object is only
+        // trusted when there is no significant prose outside it. A model that
+        // is talking about a tool (e.g. "I will call {\"tool\":...}") is not
+        // making a tool call. Tagged/fenced/bracket forms and whole-document
+        // JSON are explicit and bypass this check.
+        if prose_outside_objects(&source) == 0 {
+            found.extend(scan_all(&source));
+        }
     }
     dedup_calls(found, id_prefix)
 }
@@ -504,9 +511,8 @@ mod tests {
         assert_eq!(qwen.name, "list_dir");
         assert_eq!(qwen.arguments["path"], ".");
 
-        let c = extract_call("note {name: \"write_file\", arguments: {path: \"b.txt\", content: \"hi\"}}", "3").unwrap();
-        assert_eq!(c.name, "write_file");
-        assert_eq!(c.arguments["content"], "hi");
+        let c = extract_call("note {name: \"write_file\", arguments: {path: \"b.txt\", content: \"hi\"}}", "3");
+        assert!(c.is_none(), "prose before a JSON object is not a tool call");
     }
 
     #[test]
@@ -528,5 +534,21 @@ mod tests {
     fn ignores_think_blocks_and_prose() {
         let raw = "<think>{\"tool\":\"read_file\",\"args\":{\"path\":\"secret\"}}</think>\nhello there";
         assert!(extract_call(raw, "1").is_none());
+    }
+
+    #[test]
+    fn prose_mentioning_a_json_tool_is_not_a_call() {
+        // The model is talking about a tool, not calling one. Significant
+        // prose outside the JSON object means it is not a tool call.
+        let raw = "I will read the file by calling {\"tool\": \"read_file\", \"arguments\": {\"path\": \"secret.txt\"}} now.";
+        assert!(extract_call(raw, "1").is_none());
+    }
+
+    #[test]
+    fn bare_object_without_prose_is_still_a_call() {
+        // A reply that is exactly the JSON object (no prose outside) is a call.
+        let raw = "{\"tool\": \"read_file\", \"arguments\": {\"path\": \"a.txt\"}}";
+        let call = extract_call(raw, "1").unwrap();
+        assert_eq!(call.name, "read_file");
     }
 }

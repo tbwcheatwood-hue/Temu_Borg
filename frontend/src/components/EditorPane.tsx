@@ -1,7 +1,7 @@
 // Real code editor backed by CodeMirror 6. Syntax highlighting, line numbers,
 // language modes, undo history, and keybindings all come from CodeMirror
 // running in the browser; nothing is simulated.
-import { useEffect, useRef, useCallback } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import { EditorView, basicSetup } from "codemirror";
 import { keymap, lineNumbers, highlightActiveLineGutter } from "@codemirror/view";
 import { EditorState } from "@codemirror/state";
@@ -32,8 +32,13 @@ interface CodeEditorProps {
 export function CodeEditor({ value, language, onChange, readOnly = false }: CodeEditorProps) {
   const ref = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
 
-  const buildExtensions = useCallback(() => {
+  // Extensions only change when language/readOnly change. onChange is read
+  // through a ref so a new callback prop does not recreate the editor state
+  // (which would destroy the cursor on every keystroke).
+  const extensions = useMemo(() => {
     const lang = langByName[language] || undefined;
     return [
       basicSetup,
@@ -48,17 +53,20 @@ export function CodeEditor({ value, language, onChange, readOnly = false }: Code
       oneDark,
       EditorView.updateListener.of((update) => {
         if (update.docChanged) {
-          onChange(update.state.doc.toString());
+          onChangeRef.current(update.state.doc.toString());
         }
       }),
       EditorView.editable.of(!readOnly),
       lang ? [lang] : [],
     ];
-  }, [language, onChange, readOnly]);
+  }, [language, readOnly]);
 
   useEffect(() => {
     if (!ref.current) return;
-    const view = new EditorView({ state: EditorState.create({ doc: value, extensions: buildExtensions() }), parent: ref.current });
+    const view = new EditorView({
+      state: EditorState.create({ doc: value, extensions }),
+      parent: ref.current,
+    });
     viewRef.current = view;
     return () => {
       view.destroy();
@@ -67,12 +75,15 @@ export function CodeEditor({ value, language, onChange, readOnly = false }: Code
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Recreate state only when extensions actually change (language/readOnly),
+  // preserving the current document text.
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
-    view.setState(EditorState.create({ doc: value, extensions: buildExtensions() }));
-  }, [value, buildExtensions]);
+    view.setState(EditorState.create({ doc: view.state.doc.toString(), extensions }));
+  }, [extensions]);
 
+  // Update the doc from an external value change without touching cursor/selection.
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
