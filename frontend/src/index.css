@@ -171,3 +171,31 @@
     transform: none;
   }
 }
+
+.divider-x,
+.divider-y {
+  background: var(--border);
+  flex-shrink: 0;
+}
+.divider-x {
+  width: 1px;
+  height: 100%;
+}
+.divider-y {
+  height: 1px;
+  width: 100%;
+}
+.divider-x:hover,
+.divider-y:hover {
+  background: var(--accent);
+}
+
+.ide-editor-host {
+  height: 100%;
+  width: 100%;
+  min-height: 0;
+}
+.ide-terminal-wrap {
+  height: 100%;
+  min-height: 0;
+}

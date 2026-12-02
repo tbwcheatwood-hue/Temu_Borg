@@ -19,6 +19,7 @@ use crate::data::streaming::ProxyClient;
 use crate::discovery::Beacon;
 use crate::hardware::traits::{HardwareAdapter, LinkClass};
 use crate::identity::{GatewayAuth, NodeId, TrustState};
+use crate::ide::{fs, terminal};
 use crate::llama::{child_reusable, model_path_allowed, plan, LlamaBins, LlamaPlan, RpcPeer};
 use crate::lms::{LmsAdapter, LmsError, LmsModel};
 use crate::registry::LoadState;
@@ -83,6 +84,7 @@ pub struct GatewayState {
     pub beacon: Arc<dyn Fn() -> Option<Beacon> + Send + Sync>,
     pub llama: Arc<LlamaRuntime>,
     pub orchestrator: Arc<crate::orchestrator::Orchestrator>,
+    pub ide_workspace: PathBuf,
 }
 
 /// Optional llama.cpp process. Absent binaries leave this idle.
@@ -212,6 +214,11 @@ pub fn app(state: GatewayState) -> AxumRouter {
         .route("/api/tools/{id}/execute", post(execute_tool))
         .route("/api/tools/capabilities", get(crate::data::agent::list_capabilities).post(crate::data::agent::set_capability))
         .layer(axum::middleware::from_fn_with_state(state.clone(), require_admin_key));
+    // IDE surface: the file explorer needs the admin key; the terminal
+    // authenticates on the first WebSocket frame (admin key) so a browser
+    // client can open it without setting an HTTP Authorization header.
+    let ide_fs = fs::router().layer(axum::middleware::from_fn_with_state(state.clone(), require_admin_key));
+    let ide = AxumRouter::new().merge(ide_fs).merge(terminal::router());
     // `/api/node/identity` and `/api/node/probe` are unauthenticated, like a beacon.
     // The other `/api/node/*` routes authenticate by signature inside each handler.
     let node_api: AxumRouter<GatewayState> = AxumRouter::new()
@@ -229,6 +236,7 @@ pub fn app(state: GatewayState) -> AxumRouter {
         .merge(v1)
         .merge(admin)
         .merge(node_api)
+        .merge(ide)
         .layer(DefaultBodyLimit::max(state.max_body_bytes))
         .layer(
             TraceLayer::new_for_http().make_span_with(|request: &axum::http::Request<_>| {

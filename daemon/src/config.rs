@@ -27,6 +27,10 @@ pub struct Config {
     /// Intelligent orchestration. Missing from older configs, which keep every default.
     #[serde(default)]
     pub orchestrator: OrchestratorConfig,
+    /// Integrated IDE (file explorer, editor, terminal) surface. Off the main
+    /// inference/data plane; gated by the admin key like the operator API.
+    #[serde(default)]
+    pub ide: IdeConfig,
 }
 
 /// Sandboxed tools, assisted tool calling, and MCP servers.
@@ -572,6 +576,19 @@ pub struct HardwareConfig {
     pub telemetry_interval_ms: u64,
 }
 
+/// Integrated IDE surface: file explorer, editor, and integrated terminal.
+///
+/// The workspace is a directory on this machine that the file explorer and
+/// terminal may read and write. It is jail-checked like the agent tool
+/// workspace, so the IDE cannot reach outside it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IdeConfig {
+    /// Workspace root for the file explorer and terminal. Empty defaults to
+    /// `<data_dir>/ide-workspace`.
+    #[serde(default)]
+    pub workspace_dir: Option<String>,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -620,6 +637,7 @@ impl Default for Config {
             llama: LlamaConfig::default(),
             tools: ToolsConfig::default(),
             orchestrator: OrchestratorConfig::default(),
+            ide: IdeConfig::default(),
         }
     }
 }

@@ -23,6 +23,7 @@ pub mod agents;
 pub mod mcp;
 pub mod capabilities;
 pub mod orchestrator;
+pub mod ide;
 
 pub use config::Config;
 pub use identity::{GatewayAuth, NodeId, NodeIdentity, TrustState};
@@ -143,6 +144,15 @@ pub async fn run(config: Config) -> Result<()> {
     // --- Hardware adapter ---
     let hardware: Arc<dyn HardwareAdapter> = Arc::new(CommonHardwareAdapter::new());
 
+    // --- IDE workspace ---
+    let ide_workspace = match &config.ide.workspace_dir {
+        Some(dir) => PathBuf::from(dir),
+        None => data_dir.join("ide-workspace"),
+    };
+    std::fs::create_dir_all(&ide_workspace)
+        .with_context(|| format!("creating IDE workspace at {}", ide_workspace.display()))?;
+    info!(path = %ide_workspace.display(), "IDE workspace ready");
+
     let (rpc_port, rpc_child) = advertise_rpc(&config);
     let beacon_models_for_factory = Arc::clone(&beacon_models);
     let swarm_for_factory = Arc::clone(&swarm);
@@ -242,6 +252,7 @@ pub async fn run(config: Config) -> Result<()> {
             orch.vram_safety_margin_bytes = config.vram.safety_margin_bytes;
             crate::orchestrator::Orchestrator::new(orch, Some(Arc::clone(&store)))
         },
+        ide_workspace,
     };
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);

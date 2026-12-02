@@ -50,6 +50,10 @@ rand = "0.8"
 # Hardware telemetry
 sysinfo = "0.33"
 
+# Integrated IDE terminal (pseudo-terminal sessions)
+nix = { version = "0.29", features = ["term"] }
+libc = "0.2"
+
 # Structured logging
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }

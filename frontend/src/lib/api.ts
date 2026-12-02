@@ -388,6 +388,80 @@ export async function listOllamaModels(): Promise<string[]> {
   const models = (body.models ?? []) as { name?: string }[];
   return models.map((model) => model.name).filter((name): name is string => Boolean(name));
 }
+
+/** Integrated IDE filesystem API (admin key). All paths are relative to the IDE workspace. */
+export interface FsEntry {
+  name: string;
+  type: "dir" | "file" | "symlink";
+  size: number;
+  modified: string | null;
+}
+
+export async function fsList(path: string): Promise<{ path: string; entries: FsEntry[] }> {
+  const body = await (await request(`/api/fs/list?path=${encodeURIComponent(path)}`, {}, "admin")).json();
+  return body as { path: string; entries: FsEntry[] };
+}
+
+export async function fsStat(path: string): Promise<{
+  path: string;
+  exists: boolean;
+  type: "dir" | "file" | "symlink" | null;
+  size: number;
+  modified: string | null;
+}> {
+  const body = await (await request(`/api/fs/stat?path=${encodeURIComponent(path)}`, {}, "admin")).json();
+  return body;
+}
+
+export async function fsRead(path: string): Promise<{
+  path: string;
+  content: string;
+  size: number;
+  truncated: boolean;
+}> {
+  const body = await (await request(`/api/fs/read?path=${encodeURIComponent(path)}`, {}, "admin")).json();
+  return body;
+}
+
+export async function fsWrite(path: string, content: string): Promise<{ ok: boolean; message: string }> {
+  const body = await (
+    await request(
+      `/api/fs/write?path=${encodeURIComponent(path)}`,
+      { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content }) },
+      "admin",
+    )
+  ).json();
+  return body;
+}
+
+export async function fsMkdir(path: string): Promise<{ ok: boolean; message: string }> {
+  const body = await (
+    await request(
+      `/api/fs/mkdir?path=${encodeURIComponent(path)}`,
+      { method: "POST", headers: { "Content-Type": "application/json" } },
+      "admin",
+    )
+  ).json();
+  return body;
+}
+
+export async function fsDelete(path: string, recursive = false): Promise<{ ok: boolean; message: string }> {
+  const body = await (
+    await request(
+      `/api/fs/delete?path=${encodeURIComponent(path)}&recursive=${recursive}`,
+      { method: "DELETE" },
+      "admin",
+    )
+  ).json();
+  return body;
+}
+
+/** URL for the integrated terminal WebSocket. The client sends the admin key as the first frame. */
+export function terminalUrl(): string {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const host = API_BASE ? new URL(API_BASE, location.origin).host : location.host;
+  return `${proto}//${host}/api/terminal`;
+}
 /**
  * Stream a chat completion, calling `onChunk` with each piece of assistant
  * text. SSE lines are buffered across chunk boundaries, so a token split
@@ -430,3 +504,21 @@ export async function chatCompletion(
   buffer += decoder.decode();
   if (buffer) handle(buffer);
 }
+
+export function formatGb(bytes: number | null | undefined): string {
+  if (bytes == null || Number.isNaN(bytes)) return "—";
+  const hundredths = Math.ceil((bytes * 100) / 1024 ** 3);
+  return `${(hundredths / 100).toFixed(2)}gb`;
+}
+
+export function formatTemp(celsius: number | null | undefined): string {
+  if (celsius == null || Number.isNaN(celsius)) return "—";
+  return `${Math.round(celsius)}°`;
+}
+
+export function formatFan(rpm: number | null | undefined, percent: number | null | undefined): string {
+  if (rpm != null && !Number.isNaN(rpm)) return `${Math.round(rpm)} rpm`;
+  if (percent != null && !Number.isNaN(percent)) return `${Math.round(percent)}%`;
+  return "—";
+}
+
