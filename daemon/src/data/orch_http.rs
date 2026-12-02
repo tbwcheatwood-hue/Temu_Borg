@@ -1,0 +1,241 @@
+//! Gateway routes for orchestration. Child of `gateway` so it can load models through the existing broker.
+
+use super::{ensure_loaded, openai_error, GatewayState};
+use crate::config::OrchestratorMode;
+use crate::orchestrator::{Completer, CompleteRequest, CompleteResponse, ModelCand, TaskRequest};
+use crate::registry::LoadState;
+use async_trait::async_trait;
+use axum::extract::{Path, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use std::sync::atomic::Ordering;
+
+pub fn catalog(state: &GatewayState) -> Vec<ModelCand> {
+    let registry = state.swarm.registry();
+    let reg = registry.read().unwrap();
+    reg.all()
+        .into_iter()
+        .map(|model| ModelCand {
+            id: model.id.clone(),
+            roles: model.roles.clone(),
+            loaded: model.load_state == LoadState::Loaded,
+            node_id: model.host_node.map(|id| id.to_hex()).unwrap_or_default(),
+            gpu: model.gpu_allocation.as_deref().and_then(|value| value.parse().ok()),
+            memory: model.memory_requirement_bytes,
+            quant: model.quantization.to_string(),
+            tokens_per_sec: model.historical_tokens_per_sec,
+            healthy: model.load_state != LoadState::LoadFailed && model.backend_compatible,
+        })
+        .collect()
+}
+
+pub async fn maybe_chat(state: &GatewayState, body: &mut serde_json::Value) -> Result<Option<Response>, Response> {
+    if !crate::data::orchestrate::wants_orchestration(body) || !state.orchestrator.enabled() {
+        crate::data::orchestrate::strip_meta(body);
+        return Ok(None);
+    }
+    let mode = crate::data::orchestrate::requested_mode(body, state.swarm.config().orchestrator.mode);
+    let prompt = crate::data::orchestrate::user_text(body);
+    let class = crate::orchestrator::plan::classify(&prompt);
+    let forced = body.get("model").and_then(|model| model.as_str()) == Some("swarm/orchestrate");
+    if mode == OrchestratorMode::Direct || (!forced && crate::orchestrator::plan::prefers_direct(mode, &class)) {
+        crate::data::orchestrate::strip_meta(body);
+        if body.get("model").and_then(|model| model.as_str()) == Some("swarm/auto") {
+            return Err(openai_error(StatusCode::BAD_REQUEST, "swarm/auto needs a real model for a direct reply").into_response());
+        }
+        return Ok(None);
+    }
+    let preferred = body.get("model").and_then(|model| model.as_str()).filter(|model| !model.starts_with("swarm/")).map(str::to_string);
+    let max_tokens = body.get("max_tokens").and_then(|value| value.as_u64()).unwrap_or(512).min(4096) as u32;
+    let stream = body.get("stream").and_then(|value| value.as_bool()).unwrap_or(false);
+    let request_id = body.get("temu_borg").and_then(|meta| meta.get("request_id")).and_then(|value| value.as_str()).map(str::to_string);
+    let workflow = state
+        .orchestrator
+        .run(
+            TaskRequest { id: request_id, prompt, mode, preferred_model: preferred, max_tokens },
+            &catalog(state),
+            &GatewayCompleter { state: state.clone() },
+        )
+        .await
+        .map_err(|error| openai_error(StatusCode::BAD_GATEWAY, error).into_response())?;
+    if stream {
+        let data = serde_json::json!({
+            "choices": [{ "delta": { "content": workflow.final_text }, "finish_reason": "stop" }]
+        });
+        let body = format!("data: {data}\n\ndata: [DONE]\n\n");
+        return Ok(Some(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .header(header::CACHE_CONTROL, "no-cache")
+                .body(axum::body::Body::from(body))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        ));
+    }
+    Ok(Some(Json(completion_body(&workflow)).into_response()))
+}
+
+fn completion_body(workflow: &crate::orchestrator::Workflow) -> serde_json::Value {
+    serde_json::json!({
+        "id": format!("chatcmpl-{}", workflow.id),
+        "object": "chat.completion",
+        "model": workflow.nodes.iter().rev().find_map(|node| node.model.clone()).unwrap_or_else(|| "swarm/auto".into()),
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": workflow.final_text },
+            "finish_reason": "stop"
+        }],
+        "temu_borg": {
+            "workflow_id": workflow.id,
+            "status": format!("{:?}", workflow.status).to_lowercase(),
+            "consensus": workflow.consensus,
+            "error": workflow.error,
+        }
+    })
+}
+
+struct GatewayCompleter {
+    state: GatewayState,
+}
+
+#[async_trait]
+impl Completer for GatewayCompleter {
+    async fn complete(&self, request: CompleteRequest) -> Result<CompleteResponse, String> {
+        if request.cancel.load(Ordering::SeqCst) {
+            return Err("cancelled".into());
+        }
+        let target = self
+            .state
+            .router
+            .route(&request.model)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("no trusted node has model '{}'", request.model))?;
+        ensure_loaded(&self.state, &target, &request.model).await.map_err(|_| "model could not be loaded".to_string())?;
+        let body = serde_json::json!({
+            "model": request.model,
+            "messages": [
+                { "role": "system", "content": request.system },
+                { "role": "user", "content": request.prompt }
+            ],
+            "max_tokens": request.max_tokens,
+            "temperature": 0.2,
+            "stream": false
+        });
+        let value = self.state.proxy.chat_completion(&target, &body).await.map_err(|error| error.to_string())?;
+        let text = value.pointer("/choices/0/message/content").and_then(|content| content.as_str()).unwrap_or("").to_string();
+        if text.is_empty() {
+            return Err("model returned an empty completion".into());
+        }
+        let total_tokens = value.pointer("/usage/total_tokens").and_then(|value| value.as_u64()).unwrap_or(0) as u32;
+        Ok(CompleteResponse { text, total_tokens, model: request.model })
+    }
+}
+
+pub async fn status(State(state): State<GatewayState>) -> Json<serde_json::Value> {
+    Json(state.orchestrator.status_json())
+}
+
+pub async fn agents() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "agents": ["planner", "architect", "coder", "research", "analyst", "security", "debugging", "testing", "documentation", "judge", "synthesizer", "supervisor"]
+    }))
+}
+
+pub async fn list_workflows(State(state): State<GatewayState>) -> Json<serde_json::Value> {
+    let workflows: Vec<serde_json::Value> = state.orchestrator.workflows().into_iter().map(|workflow| {
+        serde_json::json!({
+            "id": workflow.id,
+            "status": format!("{:?}", workflow.status).to_lowercase(),
+            "mode": workflow.mode.to_string(),
+            "prompt": workflow.prompt,
+            "consensus": workflow.consensus.as_ref().map(|item| &item.verdict),
+            "error": workflow.error,
+        })
+    }).collect();
+    Json(serde_json::json!({ "workflows": workflows }))
+}
+
+pub async fn submit_task(State(state): State<GatewayState>, Json(body): Json<serde_json::Value>) -> Response {
+    if !state.orchestrator.enabled() {
+        return openai_error(StatusCode::SERVICE_UNAVAILABLE, "orchestrator is disabled").into_response();
+    }
+    let prompt = body.get("prompt").and_then(|value| value.as_str()).unwrap_or("").trim().to_string();
+    if prompt.is_empty() {
+        return openai_error(StatusCode::BAD_REQUEST, "prompt is required").into_response();
+    }
+    let mode = body.get("mode").and_then(|value| value.as_str()).and_then(OrchestratorMode::parse).unwrap_or(state.swarm.config().orchestrator.mode);
+    match state.orchestrator.run(
+        TaskRequest {
+            id: body.get("id").and_then(|value| value.as_str()).map(str::to_string),
+            prompt,
+            mode,
+            preferred_model: body.get("model").and_then(|value| value.as_str()).map(str::to_string),
+            max_tokens: body.get("max_tokens").and_then(|value| value.as_u64()).unwrap_or(512).min(4096) as u32,
+        },
+        &catalog(&state),
+        &GatewayCompleter { state: state.clone() },
+    ).await {
+        Ok(workflow) => Json(workflow_body(&workflow)).into_response(),
+        Err(error) => openai_error(StatusCode::BAD_GATEWAY, error).into_response(),
+    }
+}
+
+pub async fn get_task(State(state): State<GatewayState>, Path(id): Path<String>) -> Response {
+    match state.orchestrator.workflow(&id) {
+        Some(workflow) => Json(workflow_body(&workflow)).into_response(),
+        None => openai_error(StatusCode::NOT_FOUND, "workflow not found").into_response(),
+    }
+}
+
+pub async fn cancel_task(State(state): State<GatewayState>, Path(id): Path<String>) -> Response {
+    if state.orchestrator.cancel(&id) {
+        Json(serde_json::json!({ "id": id, "cancel": "requested" })).into_response()
+    } else {
+        openai_error(StatusCode::NOT_FOUND, "workflow is not running").into_response()
+    }
+}
+
+pub async fn consensus(State(state): State<GatewayState>, Path(id): Path<String>) -> Response {
+    match state.orchestrator.workflow(&id).and_then(|workflow| workflow.consensus) {
+        Some(consensus) => Json(consensus).into_response(),
+        None => openai_error(StatusCode::NOT_FOUND, "no consensus for that workflow").into_response(),
+    }
+}
+
+pub async fn circuit_breakers(State(state): State<GatewayState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "circuit_breakers": state.orchestrator.status_json()["circuit_breakers"] }))
+}
+
+pub async fn gpus(State(state): State<GatewayState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "gpus": state.orchestrator.status_json()["gpus"] }))
+}
+
+pub async fn metrics(State(state): State<GatewayState>) -> Json<serde_json::Value> {
+    Json(state.orchestrator.status_json())
+}
+
+fn workflow_body(workflow: &crate::orchestrator::Workflow) -> serde_json::Value {
+    serde_json::json!({
+        "id": workflow.id,
+        "status": format!("{:?}", workflow.status).to_lowercase(),
+        "mode": workflow.mode.to_string(),
+        "prompt": workflow.prompt,
+        "final_text": workflow.final_text,
+        "error": workflow.error,
+        "consensus": workflow.consensus,
+        "trace": workflow.trace,
+        "nodes": workflow.nodes.iter().map(|node| serde_json::json!({
+            "id": node.id,
+            "role": node.role.as_str(),
+            "state": format!("{:?}", node.state).to_lowercase(),
+            "model": node.model,
+            "substituted_from": node.substituted_from,
+            "gpu_index": node.gpu_index,
+            "placement": node.placement,
+            "error": node.error,
+            "verdict": node.verdict.as_ref().map(|verdict| &verdict.verdict),
+        })).collect::<Vec<_>>(),
+    })
+}

@@ -28,6 +28,15 @@ pub struct GpuInfo {
     /// Percent of the card's intended fan speed. RPM is not what the vendor tool reports.
     pub fan_speed_percent: Option<f32>,
     pub memory_type: Option<String>, // "discrete" | "unified"
+    /// Vendor UUID when the probe reports one. Never invented.
+    #[serde(default)]
+    pub uuid: Option<String>,
+    #[serde(default)]
+    pub power_watts: Option<f32>,
+    #[serde(default)]
+    pub power_limit_watts: Option<f32>,
+    #[serde(default)]
+    pub driver: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

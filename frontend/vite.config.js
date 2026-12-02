@@ -11,6 +11,7 @@ export default defineConfig({
       "/v1": { target, changeOrigin: true },
       "/api": { target, changeOrigin: true },
       "/health": { target, changeOrigin: true },
+      "/orchestrator": { target, changeOrigin: true },
       "/telemetry": { target, ws: true, changeOrigin: true },
     },
   },

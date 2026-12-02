@@ -7,7 +7,7 @@
 //! executes the call and returns the result to the same model.
 
 use super::capability::{self, Protocol};
-use super::extract::extract_call;
+use super::extract::extract_calls;
 use super::format::{ToolCall, ToolResult};
 use super::infer::{self, InferKind, ModelTurn};
 use super::prompt::{self, NUDGE};
@@ -15,7 +15,8 @@ use super::service::ToolService;
 use crate::agents::AgentOrchestrator;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -51,7 +52,7 @@ pub enum AgentEvent {
 }
 
 pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sender<AgentEvent>) {
-    let protocol = match resolve_protocol(service, &request, &events).await {
+    let mut protocol = match resolve_protocol(service, &request, &events).await {
         Ok(protocol) => protocol,
         Err(message) => {
             let _ = events.send(AgentEvent::Error { message: message.clone() }).await;
@@ -78,7 +79,10 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
     let mut turn = 0usize;
     let mut tool_calls_used = 0usize;
     let mut bad_format = 0usize;
-    let mut repeat: Option<(u64, usize)> = None;
+    let mut finish_rejects = 0usize;
+    let mut failures = Failures::default();
+    let mut outcomes: Vec<Outcome> = Vec::new();
+    let offered: Vec<String> = definitions.iter().map(|tool| tool.name.clone()).collect();
     let mut final_text = String::new();
 
     loop {
@@ -95,32 +99,35 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
             Protocol::Native => Some(schemas.as_slice()),
             Protocol::Assisted => None,
         };
-        let mut streamed_text = false;
-        let completed = infer::complete(
-            service.http(),
-            &request.kind,
-            &request.model,
-            &messages,
-            tools,
-            request.timeout,
-            request.temperature,
-            request.max_tokens.or(Some(limits.max_output_tokens)),
-            |delta| {
-                if !delta.text.is_empty() {
-                    streamed_text = true;
-                    let _ = events.try_send(AgentEvent::Text { delta: delta.text });
-                }
-                if delta.tool_index.is_some() && !delta.arguments_delta.is_empty() {
-                    let _ = events.try_send(AgentEvent::ToolCallDelta {
-                        index: delta.tool_index.unwrap_or(0),
-                        id: delta.tool_id,
-                        name: delta.tool_name,
-                        arguments_delta: delta.arguments_delta,
-                    });
-                }
-            },
+        let Some(completed) = until_disconnect(
+            &events,
+            infer::complete(
+                service.http(),
+                &request.kind,
+                &request.model,
+                &messages,
+                tools,
+                request.timeout,
+                request.temperature,
+                // The client's max_tokens is forwarded unchanged. Omitting it
+                // leaves the model's own context window in place.
+                request.max_tokens,
+                |delta| {
+                    if delta.tool_index.is_some() && !delta.arguments_delta.is_empty() {
+                        let _ = events.try_send(AgentEvent::ToolCallDelta {
+                            index: delta.tool_index.unwrap_or(0),
+                            id: delta.tool_id,
+                            name: delta.tool_name,
+                            arguments_delta: delta.arguments_delta,
+                        });
+                    }
+                },
+            ),
         )
-        .await;
+        .await
+        else {
+            return;
+        };
 
         let model_turn = match completed {
             Ok(turn) => turn,
@@ -130,27 +137,46 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
                 break;
             }
         };
-        // A non-streaming upstream emits text through the delta callback already.
-        // If nothing was streamed, surface the full content once.
-        if !streamed_text && !model_turn.content.is_empty() {
-            let _ = events.send(AgentEvent::Text { delta: model_turn.content.clone() }).await;
-        }
         turn += 1;
 
         match protocol {
             Protocol::Native => match native_step(&model_turn, turn) {
                 NativeStep::Answer(text) => {
+                    if tool_calls_used == 0 && bad_format < limits.max_format_retries {
+                        bad_format += 1;
+                        messages.push(json!({"role":"assistant","content": text}));
+                        if matches!(request.protocol, ProtocolChoice::Fixed(Protocol::Native)) {
+                            messages.push(json!({"role":"user","content": "That reply did not call a tool. Call one tool with the tool API. Do not describe the command in prose."}));
+                        } else {
+                            protocol = Protocol::Assisted;
+                            install_guidance(&mut messages, protocol, &schemas);
+                            messages.push(json!({"role":"user","content": NUDGE}));
+                        }
+                        let _ = events
+                            .send(AgentEvent::Error { message: "reply did not call a tool; asking the model to retry".into() })
+                            .await;
+                        continue;
+                    }
+                    if hold_finish(&mut messages, &mut finish_rejects, limits.max_format_retries, &text, &text, true, &request.workspace, &outcomes, &events).await {
+                        continue;
+                    }
+                    if !text.is_empty() {
+                        let _ = events.send(AgentEvent::Text { delta: text.clone() }).await;
+                    }
                     final_text = text;
                     break;
                 }
-                NativeStep::Calls { structured, calls } => {
+                NativeStep::Calls { structured, mut calls } => {
+                    if !structured && calls.len() > 1 {
+                        calls.truncate(1);
+                    }
                     if tool_calls_used + calls.len() > limits.max_tool_calls {
                         let message = format!("stopped: tool call limit {} reached", limits.max_tool_calls);
                         let _ = events.send(AgentEvent::Error { message: message.clone() }).await;
                         final_text = message;
                         break;
                     }
-                    if let Some(message) = repeat_guard(&calls, &mut repeat, limits.max_identical) {
+                    if let Some(message) = failures.block(&calls, limits.max_identical) {
                         let _ = events.send(AgentEvent::Error { message: message.clone() }).await;
                         final_text = message;
                         break;
@@ -162,14 +188,31 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
                         messages.push(json!({"role":"assistant","content": model_turn.content}));
                     }
                     let mut finished = false;
+                    let mut rejected_finish = false;
                     for call in &calls {
                         if call.name == "finish" {
-                            final_text = call.arguments.get("summary").and_then(|v| v.as_str()).unwrap_or("finished").to_string();
+                            let summary = call.arguments.get("summary").and_then(|v| v.as_str()).unwrap_or("finished").to_string();
+                            if hold_finish(&mut messages, &mut finish_rejects, limits.max_format_retries, &summary, &summary, false, &request.workspace, &outcomes, &events).await {
+                                rejected_finish = true;
+                                break;
+                            }
+                            final_text = summary;
+                            if !final_text.is_empty() {
+                                let _ = events.send(AgentEvent::Text { delta: final_text.clone() }).await;
+                            }
                             let _ = events.send(done_request(call)).await;
                             finished = true;
                             break;
                         }
-                        let result = execute_one(service, &policy, call, &events).await;
+                        let Some(result) = until_disconnect(
+                            &events,
+                            execute_one(service, &policy, call, &events, &mut failures, &offered, &request.workspace),
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        outcomes.push(Outcome { name: result.name.clone(), ok: result.ok });
                         if structured {
                             messages.push(json!({
                                 "role": "tool",
@@ -180,56 +223,95 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
                             messages.push(prompt::tool_result_message(&result.name, &result.output, result.ok));
                         }
                     }
+                    if rejected_finish {
+                        continue;
+                    }
                     if finished {
                         break;
                     }
                 }
             },
             Protocol::Assisted => {
-                let extracted = extract_call(&model_turn.content, &format!("call_{turn}"));
-                match extracted {
-                    Some(call) if call.name == "finish" => {
-                        final_text = call
+                let extracted = extract_calls(&model_turn.content, &format!("call_{turn}"));
+                let finish = extracted.iter().find(|call| call.name == "finish").cloned();
+                let mut calls: Vec<ToolCall> = extracted.into_iter().filter(|call| call.name != "finish").collect();
+                // One recovered action per turn, so the model sees that result
+                // before it chooses the next action.
+                if calls.len() > 1 {
+                    calls.truncate(1);
+                }
+                if calls.is_empty() {
+                    if let Some(call) = finish {
+                        let summary = call
                             .arguments
                             .get("summary")
                             .and_then(|v| v.as_str())
                             .unwrap_or("finished")
                             .to_string();
+                        if hold_finish(
+                            &mut messages,
+                            &mut finish_rejects,
+                            limits.max_format_retries,
+                            &summary,
+                            &model_turn.content,
+                            true,
+                            &request.workspace,
+                            &outcomes,
+                            &events,
+                        )
+                        .await
+                        {
+                            continue;
+                        }
+                        final_text = summary;
+                        if !final_text.is_empty() {
+                            let _ = events.send(AgentEvent::Text { delta: final_text.clone() }).await;
+                        }
                         break;
                     }
-                    Some(call) => {
-                        bad_format = 0;
-                        if tool_calls_used + 1 > limits.max_tool_calls {
-                            let message = format!("stopped: tool call limit {} reached", limits.max_tool_calls);
-                            let _ = events.send(AgentEvent::Error { message: message.clone() }).await;
-                            final_text = message;
-                            break;
+                    bad_format += 1;
+                    if bad_format > limits.max_format_retries || model_turn.truncated {
+                        final_text = if model_turn.content.trim().is_empty() {
+                            "model stopped without a tool call".into()
+                        } else {
+                            model_turn.content.clone()
+                        };
+                        if !final_text.is_empty() {
+                            let _ = events.send(AgentEvent::Text { delta: final_text.clone() }).await;
                         }
-                        if let Some(message) = repeat_guard(std::slice::from_ref(&call), &mut repeat, limits.max_identical) {
-                            let _ = events.send(AgentEvent::Error { message: message.clone() }).await;
-                            final_text = message;
-                            break;
-                        }
-                        tool_calls_used += 1;
-                        messages.push(json!({"role":"assistant","content": model_turn.content}));
-                        let result = execute_one(service, &policy, &call, &events).await;
-                        messages.push(prompt::tool_result_message(&result.name, &result.output, result.ok));
+                        break;
                     }
-                    None => {
-                        bad_format += 1;
-                        if bad_format > limits.max_format_retries || model_turn.truncated {
-                            final_text = if model_turn.content.trim().is_empty() {
-                                "model stopped without a tool call".into()
-                            } else {
-                                model_turn.content.clone()
-                            };
-                            break;
-                        }
-                        messages.push(json!({"role":"assistant","content": model_turn.content}));
-                        messages.push(json!({"role":"user","content": NUDGE}));
-                        let _ = events
-                            .send(AgentEvent::Error { message: "reply was not a tool call; asking the model to retry".into() })
-                            .await;
+                    messages.push(json!({"role":"assistant","content": model_turn.content}));
+                    messages.push(json!({"role":"user","content": NUDGE}));
+                    let _ = events
+                        .send(AgentEvent::Error { message: "reply was not a tool call; asking the model to retry".into() })
+                        .await;
+                } else {
+                    bad_format = 0;
+                    if tool_calls_used + calls.len() > limits.max_tool_calls {
+                        let message = format!("stopped: tool call limit {} reached", limits.max_tool_calls);
+                        let _ = events.send(AgentEvent::Error { message: message.clone() }).await;
+                        final_text = message;
+                        break;
+                    }
+                    if let Some(message) = failures.block(&calls, limits.max_identical) {
+                        let _ = events.send(AgentEvent::Error { message: message.clone() }).await;
+                        final_text = message;
+                        break;
+                    }
+                    tool_calls_used += calls.len();
+                    messages.push(json!({"role":"assistant","content": model_turn.content}));
+                    for call in &calls {
+                        let Some(result) = until_disconnect(
+                            &events,
+                            execute_one(service, &policy, call, &events, &mut failures, &offered, &request.workspace),
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        outcomes.push(Outcome { name: result.name.clone(), ok: result.ok });
+                        messages.push(prompt::tool_result_message(&result.name, &result.output, result.ok));
                     }
                 }
             }
@@ -256,17 +338,19 @@ fn native_step(turn: &ModelTurn, n: usize) -> NativeStep {
     if !structured.is_empty() {
         return NativeStep::Calls { structured: true, calls: structured };
     }
-    if let Some(call) = extract_call(&turn.content, &format!("call_{n}")) {
-        if call.name != "finish" || call.arguments.get("summary").is_some() {
-            // A bare finish is an answer. Any other recovered call is executed.
-            if call.name == "finish" {
-                let summary = call.arguments.get("summary").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                return NativeStep::Answer(if summary.is_empty() { turn.content.clone() } else { summary });
-            }
-            return NativeStep::Calls { structured: false, calls: vec![call] };
-        }
+    let recovered = extract_calls(&turn.content, &format!("call_{n}"));
+    if recovered.is_empty() {
+        return NativeStep::Answer(turn.content.clone());
     }
-    NativeStep::Answer(turn.content.clone())
+    if recovered.iter().all(|call| call.name == "finish") {
+        let summary = recovered[0].arguments.get("summary").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        return NativeStep::Answer(if summary.is_empty() { turn.content.clone() } else { summary });
+    }
+    let calls: Vec<ToolCall> = recovered.into_iter().filter(|call| call.name != "finish").collect();
+    if calls.is_empty() {
+        return NativeStep::Answer(turn.content.clone());
+    }
+    NativeStep::Calls { structured: false, calls }
 }
 
 fn done_request(call: &ToolCall) -> AgentEvent {
@@ -278,7 +362,15 @@ fn done_request(call: &ToolCall) -> AgentEvent {
     }
 }
 
-async fn execute_one(service: &ToolService, policy: &super::sandbox::SandboxPolicy, call: &ToolCall, events: &mpsc::Sender<AgentEvent>) -> ToolResult {
+async fn execute_one(
+    service: &ToolService,
+    policy: &super::sandbox::SandboxPolicy,
+    call: &ToolCall,
+    events: &mpsc::Sender<AgentEvent>,
+    failures: &mut Failures,
+    offered: &[String],
+    workspace: &Path,
+) -> ToolResult {
     let _ = events
         .send(AgentEvent::ToolRequest {
             id: call.id.clone(),
@@ -287,7 +379,7 @@ async fn execute_one(service: &ToolService, policy: &super::sandbox::SandboxPoli
             status: "running".into(),
         })
         .await;
-    let result = if let Some(error) = &call.parse_error {
+    let mut result = if let Some(error) = &call.parse_error {
         ToolResult {
             id: call.id.clone(),
             name: call.name.clone(),
@@ -299,6 +391,13 @@ async fn execute_one(service: &ToolService, policy: &super::sandbox::SandboxPoli
     } else {
         service.execute(policy, call).await
     };
+    let seen = failures.observe(call, result.ok);
+    if !result.ok && seen >= 2 {
+        if let Some(hint) = corrective_hint(&result.output, offered, workspace.join(".venv").is_dir()) {
+            result.output.push('\n');
+            result.output.push_str(&hint);
+        }
+    }
     let _ = events
         .send(AgentEvent::ToolResult {
             id: result.id.clone(),
@@ -310,20 +409,152 @@ async fn execute_one(service: &ToolService, policy: &super::sandbox::SandboxPoli
     result
 }
 
-fn repeat_guard(calls: &[ToolCall], repeat: &mut Option<(u64, usize)>, max_identical: usize) -> Option<String> {
-    for call in calls {
-        let fingerprint = fingerprint(&call.name, &call.arguments_raw);
-        let streak = match *repeat {
-            Some((prev, n)) if prev == fingerprint => n + 1,
-            _ => 1,
-        };
-        *repeat = Some((fingerprint, streak));
-        if streak >= max_identical {
-            return Some(format!(
-                "stopped: `{0}` was called with the same arguments {1} times",
-                call.name, streak
-            ));
+/// Returns true when the summary overclaims and the model should try again.
+async fn hold_finish(
+    messages: &mut Vec<Value>,
+    rejects: &mut usize,
+    max_rejects: usize,
+    summary: &str,
+    assistant: &str,
+    record_assistant: bool,
+    workspace: &Path,
+    outcomes: &[Outcome],
+    events: &mpsc::Sender<AgentEvent>,
+) -> bool {
+    let Some(problem) = finish_problem(summary, workspace, outcomes) else {
+        return false;
+    };
+    if *rejects >= max_rejects {
+        return false;
+    }
+    *rejects += 1;
+    if record_assistant {
+        messages.push(json!({"role":"assistant","content": assistant}));
+    }
+    messages.push(json!({"role":"user","content": format!(
+        "[TOOL RESULT] (ERROR) finish\n{problem}\nDo not claim a file, a command, or a check that a tool result does not show. Reply with one tool call, or finish with only what the results show."
+    )}));
+    let _ = events.send(AgentEvent::Error { message: problem }).await;
+    true
+}
+
+struct Outcome {
+    name: String,
+    ok: bool,
+}
+
+#[derive(Default)]
+struct Failures {
+    counts: HashMap<u64, usize>,
+}
+
+impl Failures {
+    fn block(&self, calls: &[ToolCall], max_identical: usize) -> Option<String> {
+        for call in calls {
+            let seen = self.counts.get(&fingerprint(&call.name, &call.arguments_raw)).copied().unwrap_or(0);
+            if seen >= max_identical {
+                return Some(format!(
+                    "stopped: `{0}` failed with the same arguments {1} times",
+                    call.name, seen
+                ));
+            }
         }
+        None
+    }
+
+    fn observe(&mut self, call: &ToolCall, ok: bool) -> usize {
+        let key = fingerprint(&call.name, &call.arguments_raw);
+        if ok {
+            self.counts.insert(key, 0);
+            return 0;
+        }
+        let seen = self.counts.get(&key).copied().unwrap_or(0) + 1;
+        self.counts.insert(key, seen);
+        seen
+    }
+}
+
+/// A finish summary may only mention paths that exist, and may only claim a
+/// command succeeded when `run_command` has already succeeded.
+fn finish_problem(summary: &str, workspace: &Path, outcomes: &[Outcome]) -> Option<String> {
+    let mut missing = Vec::new();
+    for path in mentioned_paths(summary) {
+        if claimed_present(summary, &path) && !workspace_has(workspace, &path) {
+            missing.push(path);
+        }
+    }
+    if !missing.is_empty() {
+        return Some(format!(
+            "these paths are not in the workspace: {}. Check with a tool before finishing.",
+            missing.join(", ")
+        ));
+    }
+    if claims_command_success(summary) && !outcomes.iter().any(|item| item.name == "run_command" && item.ok) {
+        return Some("the summary says a command succeeded, and no successful run_command is in the trace".into());
+    }
+    None
+}
+
+fn mentioned_paths(summary: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in summary.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}')) {
+        let token = token.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?'));
+        if token.is_empty() || token.contains("://") || token.starts_with("http") {
+            continue;
+        }
+        let ext = token.rsplit('.').next().unwrap_or("");
+        let file = matches!(ext, "py" | "png" | "txt" | "rs" | "js" | "ts" | "json" | "toml" | "md" | "html" | "css" | "sh" | "svg" | "jpg" | "jpeg");
+        if file || token.contains('/') || token.contains('\\') {
+            if !out.iter().any(|seen| seen == token) {
+                out.push(token.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn claimed_present(summary: &str, path: &str) -> bool {
+    let lower = summary.to_ascii_lowercase();
+    let path_l = path.to_ascii_lowercase();
+    let Some(idx) = lower.find(&path_l) else { return true };
+    let start = idx.saturating_sub(48);
+    let end = (idx + path_l.len() + 24).min(lower.len());
+    let window = &lower[start..end];
+    ![" not ", "missing", "failed", "cannot", "could not", "unable", "without ", "no such", "not created"].iter().any(|needle| window.contains(needle))
+}
+
+fn workspace_has(root: &Path, user_path: &str) -> bool {
+    if user_path.split(['/', '\\']).any(|part| part == "..") {
+        return false;
+    }
+    let relative = user_path.trim_start_matches("./").trim_start_matches('/');
+    root.join(relative).exists()
+}
+
+fn claims_command_success(summary: &str) -> bool {
+    let lower = summary.to_ascii_lowercase();
+    ["verified", "successfully", "ran the", "executed", "installed"].iter().any(|needle| lower.contains(needle))
+}
+
+fn corrective_hint(output: &str, offered: &[String], venv: bool) -> Option<String> {
+    let lower = output.to_ascii_lowercase();
+    if lower.contains("externally-managed-environment") {
+        return Some("Create .venv in the workspace with `python3 -m venv .venv` and install with `.venv/bin/pip`. Do not use system pip.".into());
+    }
+    if lower.contains("no module named") && venv {
+        return Some("That interpreter cannot see the workspace venv. Run `.venv/bin/python` instead of `python3`.".into());
+    }
+    if lower.contains("python: command not found") || lower.contains("python: not found") {
+        return Some("Use `python3` or `.venv/bin/python`.".into());
+    }
+    if let Some(rest) = output.split("missing required argument `").nth(1) {
+        let key = rest.split('`').next().unwrap_or("");
+        if !key.is_empty() {
+            return Some(format!("Send a JSON object that includes \"{key}\"."));
+        }
+    }
+    if lower.contains("unknown tool") && !offered.is_empty() {
+        return Some(format!("Use one of: {}.", offered.join(", ")));
     }
     None
 }
@@ -408,6 +639,17 @@ fn openai_tool(tool: &crate::tools::registry::Tool) -> Value {
             "parameters": tool.parameters,
         }
     })
+}
+
+/// Runs `work` until it finishes. If the client drops the event stream, the
+/// work is cancelled so the upstream request and any sandboxed command stop.
+async fn until_disconnect<T>(events: &mpsc::Sender<AgentEvent>, work: impl std::future::Future<Output = T>) -> Option<T> {
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        _ = events.closed() => None,
+        result = work => Some(result),
+    }
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -509,5 +751,249 @@ mod tests {
         assert!(saw_result);
         assert_eq!(summary, "wrote hello.txt");
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn assisted_json_writes_a_file_and_is_not_streamed_as_text() {
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|body: axum::Json<serde_json::Value>| async move {
+                let turns = body["messages"].as_array().unwrap().len();
+                if turns < 3 {
+                    axum::Json(json!({
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": "{\"tool\":\"write_file\",\"arguments\":{\"path\":\"note.txt\",\"content\":\"ok\"}}"
+                            }
+                        }]
+                    }))
+                } else {
+                    axum::Json(json!({
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": "{\"tool\":\"finish\",\"arguments\":{\"summary\":\"wrote note.txt\"}}"}
+                        }]
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = ToolsConfig::default();
+        cfg.workspace = Some(root.path().display().to_string());
+        let service = ToolService::bootstrap(&cfg, root.path()).await;
+        let workspace = service.prepare_workspace(Some("job")).unwrap();
+        let (tx, mut rx) = mpsc::channel(32);
+        let request = AgentRequest {
+            model: "mock".into(),
+            kind: InferKind::OpenAi { base: format!("http://{addr}") },
+            backend_name: "openai".into(),
+            protocol: ProtocolChoice::Fixed(crate::tools::capability::Protocol::Assisted),
+            messages: vec![json!({"role":"user","content":"create note.txt"})],
+            workspace,
+            temperature: Some(0.0),
+            max_tokens: Some(128),
+            timeout: std::time::Duration::from_secs(10),
+        };
+        run(&service, request, tx).await;
+        let text = std::fs::read_to_string(root.path().join("job/note.txt")).unwrap();
+        assert_eq!(text, "ok");
+        let mut saw_json = false;
+        let mut summary = String::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AgentEvent::Text { delta } if delta.contains("write_file") => saw_json = true,
+                AgentEvent::Done { content, .. } => summary = content,
+                _ => {}
+            }
+        }
+        assert!(!saw_json, "tool JSON must not be shown as chat text");
+        assert_eq!(summary, "wrote note.txt");
+    }
+
+    #[tokio::test]
+    async fn dropping_the_client_cancels_the_in_flight_turn() {
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|| async {
+                std::future::pending::<()>().await;
+                axum::Json(json!({}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = ToolsConfig::default();
+        cfg.workspace = Some(root.path().display().to_string());
+        let service = ToolService::bootstrap(&cfg, root.path()).await;
+        let workspace = service.prepare_workspace(Some("job")).unwrap();
+        let (tx, rx) = mpsc::channel(4);
+        let request = AgentRequest {
+            model: "mock".into(),
+            kind: InferKind::OpenAi { base: format!("http://{addr}") },
+            backend_name: "openai".into(),
+            protocol: ProtocolChoice::Fixed(crate::tools::capability::Protocol::Native),
+            messages: vec![json!({"role":"user","content":"keep going"})],
+            workspace,
+            temperature: Some(0.0),
+            max_tokens: Some(32),
+            timeout: std::time::Duration::from_secs(30),
+        };
+        let task = tokio::spawn(async move { run(&service, request, tx).await });
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        drop(rx);
+        tokio::time::timeout(std::time::Duration::from_secs(2), task).await.expect("loop stopped after the client left").unwrap();
+    }
+
+    #[test]
+    fn finish_rejects_a_missing_path_and_a_command_that_never_ran() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hello.txt"), "hello").unwrap();
+        assert!(finish_problem("wrote hello.txt", dir.path(), &[]).is_none());
+        assert!(finish_problem("verified qrgen/out.png exists", dir.path(), &[]).is_some());
+        assert!(finish_problem("ran the tests successfully", dir.path(), &[]).is_some());
+        let outcomes = vec![Outcome { name: "run_command".into(), ok: true }];
+        assert!(finish_problem("ran the tests successfully", dir.path(), &outcomes).is_none());
+        assert!(finish_problem("qrgen/out.png was not created", dir.path(), &[]).is_none());
+    }
+
+    #[test]
+    fn a_successful_call_does_not_count_as_a_repeat() {
+        let mut failures = Failures::default();
+        let call = ToolCall::new("1", "run_command", json!({"command": "pip install qrcode"}));
+        assert!(failures.block(std::slice::from_ref(&call), 3).is_none());
+        assert_eq!(failures.observe(&call, true), 0);
+        assert_eq!(failures.observe(&call, true), 0);
+        assert!(failures.block(std::slice::from_ref(&call), 3).is_none());
+        failures.observe(&call, false);
+        failures.observe(&call, false);
+        failures.observe(&call, false);
+        assert!(failures.block(std::slice::from_ref(&call), 3).is_some());
+        let hint = corrective_hint("error: externally-managed-environment", &["run_command".into()], false).unwrap();
+        assert!(hint.contains(".venv/bin/pip"));
+    }
+
+    #[tokio::test]
+    async fn finish_that_invents_a_file_is_sent_back() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits2 = Arc::clone(&hits);
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |_body: axum::Json<serde_json::Value>| {
+                let hits2 = Arc::clone(&hits2);
+                async move {
+                    let n = hits2.fetch_add(1, Ordering::SeqCst);
+                    let content = match n {
+                        0 => r#"{"tool":"write_file","arguments":{"path":"hello.txt","content":"hello"}}"#,
+                        1 => r#"{"tool":"finish","arguments":{"summary":"verified qrgen/out.png exists"}}"#,
+                        _ => r#"{"tool":"finish","arguments":{"summary":"wrote hello.txt"}}"#,
+                    };
+                    axum::Json(json!({"choices":[{"message":{"role":"assistant","content": content}}]}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = ToolsConfig::default();
+        cfg.workspace = Some(root.path().display().to_string());
+        let service = ToolService::bootstrap(&cfg, root.path()).await;
+        let workspace = service.prepare_workspace(Some("job")).unwrap();
+        let (tx, mut rx) = mpsc::channel(32);
+        let request = AgentRequest {
+            model: "mock".into(),
+            kind: InferKind::OpenAi { base: format!("http://{addr}") },
+            backend_name: "openai".into(),
+            protocol: ProtocolChoice::Fixed(crate::tools::capability::Protocol::Assisted),
+            messages: vec![json!({"role":"user","content":"create hello.txt"})],
+            workspace,
+            temperature: Some(0.0),
+            max_tokens: Some(128),
+            timeout: std::time::Duration::from_secs(10),
+        };
+        run(&service, request, tx).await;
+        assert_eq!(std::fs::read_to_string(root.path().join("job/hello.txt")).unwrap(), "hello");
+        let mut summary = String::new();
+        let mut saw_missing = false;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AgentEvent::Error { message } if message.contains("qrgen/out.png") => saw_missing = true,
+                AgentEvent::Done { content, .. } => summary = content,
+                _ => {}
+            }
+        }
+        assert!(saw_missing);
+        assert_eq!(summary, "wrote hello.txt");
+        assert!(hits.load(Ordering::SeqCst) >= 3);
+    }
+
+    #[tokio::test]
+    async fn agent_calls_an_mcp_echo_tool() {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp_echo.py");
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|body: axum::Json<serde_json::Value>| async move {
+                let echoed = body["messages"].as_array().unwrap().iter().any(|message| {
+                    message.get("content").and_then(|v| v.as_str()).unwrap_or("").contains("echo:pong")
+                });
+                let content = if echoed {
+                    r#"{"tool":"finish","arguments":{"summary":"echoed pong"}}"#
+                } else {
+                    r#"{"tool":"mcp_echo_echo","arguments":{"text":"pong"}}"#
+                };
+                axum::Json(json!({"choices":[{"message":{"role":"assistant","content": content}}]}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = ToolsConfig::default();
+        cfg.workspace = Some(root.path().display().to_string());
+        cfg.mcp.push(crate::config::McpServerConfig {
+            name: "echo".into(),
+            transport: "stdio".into(),
+            command: Some("python3".into()),
+            args: vec![script.display().to_string()],
+            url: None,
+            env: Default::default(),
+        });
+        let service = ToolService::bootstrap(&cfg, root.path()).await;
+        assert!(service.agent_definitions().iter().any(|tool| tool.name == "mcp_echo_echo"));
+        let workspace = service.prepare_workspace(Some("job")).unwrap();
+        let (tx, mut rx) = mpsc::channel(32);
+        let request = AgentRequest {
+            model: "mock".into(),
+            kind: InferKind::OpenAi { base: format!("http://{addr}") },
+            backend_name: "openai".into(),
+            protocol: ProtocolChoice::Fixed(crate::tools::capability::Protocol::Assisted),
+            messages: vec![json!({"role":"user","content":"echo pong"})],
+            workspace,
+            temperature: Some(0.0),
+            max_tokens: Some(64),
+            timeout: std::time::Duration::from_secs(10),
+        };
+        run(&service, request, tx).await;
+        let mut saw = false;
+        let mut summary = String::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AgentEvent::ToolResult { name, ok, output, .. } if name == "mcp_echo_echo" => {
+                    saw = ok && output.contains("echo:pong");
+                }
+                AgentEvent::Done { content, .. } => summary = content,
+                _ => {}
+            }
+        }
+        assert!(saw, "mcp echo result was not returned");
+        assert_eq!(summary, "echoed pong");
     }
 }

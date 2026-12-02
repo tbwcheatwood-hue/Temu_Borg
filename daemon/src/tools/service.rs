@@ -252,6 +252,8 @@ impl ToolService {
                 timeout_secs: 60,
                 permissions: vec!["mcp".into()],
                 available: true,
+                safety: crate::tools::registry::ToolSafety::ModerateRisk,
+                location: "local".into(),
             });
             self.executors.write().unwrap().insert(name, Exec::Mcp { server: server.into(), tool: raw_name.into() });
         }

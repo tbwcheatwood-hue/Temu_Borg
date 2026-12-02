@@ -22,6 +22,7 @@ pub mod tools;
 pub mod agents;
 pub mod mcp;
 pub mod capabilities;
+pub mod orchestrator;
 
 pub use config::Config;
 pub use identity::{GatewayAuth, NodeId, NodeIdentity, TrustState};
@@ -235,6 +236,7 @@ pub async fn run(config: Config) -> Result<()> {
             draft,
             config.llama.model_dir.as_ref().map(std::path::PathBuf::from),
         )),
+        orchestrator: crate::orchestrator::Orchestrator::new(config.orchestrator.clone(), Some(Arc::clone(&store))),
     };
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -371,6 +373,7 @@ pub async fn run(config: Config) -> Result<()> {
     // --- Telemetry loop: hardware sample for this node ---
     let hw = Arc::clone(&hardware);
     let swarm_tel = Arc::clone(&swarm);
+    let orchestrator_hw = Arc::clone(&state.orchestrator);
     let interval_ms = config.hardware.telemetry_interval_ms;
     let mut hardware_shutdown = shutdown_rx.clone();
     background.push(tokio::spawn(async move {
@@ -385,6 +388,7 @@ pub async fn run(config: Config) -> Result<()> {
                 }
                 _ = interval.tick() => {
                     let snapshot = hw.snapshot().await;
+                    orchestrator_hw.observe_gpus(crate::orchestrator::devices_from_hardware(&node_id.to_hex(), &snapshot.gpus));
                     swarm_tel.update_hardware(node_id, snapshot);
                 }
             }

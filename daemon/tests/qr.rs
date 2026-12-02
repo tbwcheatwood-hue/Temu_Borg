@@ -12,7 +12,7 @@ fn registry_crud() {
     use lm_swarm_daemon::tools::registry::{Tool, ToolRegistry};
     use serde_json::json;
     let r = ToolRegistry::new();
-    r.register(Tool { id:"qr".into(), name:"qr".into(), description:"gen".into(), parameters:json!({}), timeout_secs:10, permissions:vec![], available:true }).unwrap();
+    r.register(Tool { id:"qr".into(), name:"qr".into(), description:"gen".into(), parameters:json!({}), timeout_secs:10, permissions:vec![], available:true, safety: lm_swarm_daemon::tools::registry::ToolSafety::LowRisk, location:"local".into() }).unwrap();
     assert!(r.get("qr").is_some());
     assert_eq!(r.list().len(), 1);
     assert!(r.remove("qr"));

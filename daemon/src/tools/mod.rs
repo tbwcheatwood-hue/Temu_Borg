@@ -7,6 +7,7 @@ pub mod builtin;
 pub mod capability;
 pub mod extract;
 pub mod format;
+pub mod harness;
 pub mod infer;
 pub mod prompt;
 pub mod qr;

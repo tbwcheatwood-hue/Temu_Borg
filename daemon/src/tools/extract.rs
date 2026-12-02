@@ -18,23 +18,181 @@ const PAIRS: &[(&str, &str)] = &[
 
 /// First tool intent in `text`, if one can be recovered.
 pub fn extract_call(text: &str, id: &str) -> Option<ToolCall> {
-    // Reasoning traces are not tool calls. Search only what remains after them.
-    search(&strip_think(text), id)
+    extract_calls(text, id).into_iter().next()
 }
 
-fn search(source: &str, id: &str) -> Option<ToolCall> {
-    if let Some(call) = from_tagged(source, id) {
-        return Some(call);
-    }
-    if let Some(call) = from_fences(source, id) {
-        return Some(call);
-    }
-    if let Some(value) = parse_relaxed(source.trim()) {
-        if let Some(call) = as_call(&value, id) {
-            return Some(call);
+/// Every tool intent in `text`. Tagged blocks, fenced JSON, a bare object or
+/// array, and a `tool_calls` list are all accepted. Identical calls collapse
+/// to one so a fenced copy of the same object is not executed twice.
+pub fn extract_calls(text: &str, id_prefix: &str) -> Vec<ToolCall> {
+    let source = strip_think(text);
+    let mut found = Vec::new();
+    found.extend(tagged_all(&source));
+    found.extend(fence_all(&source));
+    found.extend(bracket_all(&source));
+    if found.is_empty() {
+        if let Some(value) = parse_relaxed(source.trim()) {
+            found.extend(values_to_calls(&value));
         }
     }
-    scan_objects(source, id)
+    if found.is_empty() {
+        found.extend(scan_all(&source));
+    }
+    dedup_calls(found, id_prefix)
+}
+
+/// Characters that sit outside JSON objects. A long answer that merely
+/// mentions a call stays prose; a reply that is the call itself does not.
+pub fn prose_outside_objects(text: &str) -> usize {
+    let source = strip_think(text);
+    let chars: Vec<char> = source.chars().collect();
+    let mut i = 0;
+    let mut n = 0usize;
+    while i < chars.len() {
+        if chars[i] == '{' {
+            if let Some(end) = balanced_end(&chars, i) {
+                i = end + 1;
+                continue;
+            }
+        }
+        if !chars[i].is_whitespace() {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+fn dedup_calls(found: Vec<ToolCall>, id_prefix: &str) -> Vec<ToolCall> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for call in found {
+        if call.name.is_empty() {
+            continue;
+        }
+        let key = format!("{}\n{}", call.name, call.arguments_raw);
+        if !seen.insert(key) {
+            continue;
+        }
+        out.push(call);
+    }
+    let single = out.len() == 1;
+    for (n, call) in out.iter_mut().enumerate() {
+        call.id = if single {
+            id_prefix.to_string()
+        } else {
+            format!("{id_prefix}_{n}")
+        };
+    }
+    out
+}
+
+fn values_to_calls(value: &Value) -> Vec<ToolCall> {
+    if let Some(items) = value.as_array() {
+        let mut out = Vec::new();
+        for item in items {
+            out.extend(values_to_calls(item));
+        }
+        return out;
+    }
+    if let Some(call) = as_call(value, "call") {
+        return vec![call];
+    }
+    let Some(items) = value.get("tool_calls").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(call) = as_call(item, "call") {
+            out.push(call);
+        } else {
+            out.extend(values_to_calls(item));
+        }
+    }
+    out
+}
+
+fn tagged_all(text: &str) -> Vec<ToolCall> {
+    let lower = text.to_ascii_lowercase();
+    let mut out = Vec::new();
+    for (open, close) in PAIRS {
+        let mut search_from = 0;
+        while let Some(start) = find_tag(&lower[search_from..], open) {
+            let abs = search_from + start + open.len();
+            let Some(end) = find_tag(&lower[abs..], close) else { break };
+            let inner = text[abs..abs + end].trim();
+            if let Some(value) = parse_relaxed(inner) {
+                out.extend(values_to_calls(&value));
+            } else if let Some(call) = loose_tagged(inner, "call") {
+                out.push(call);
+            }
+            search_from = abs + end + close.len();
+        }
+    }
+    out
+}
+
+fn fence_all(text: &str) -> Vec<ToolCall> {
+    let mut rest = text;
+    let mut out = Vec::new();
+    while let Some(start) = rest.find("```") {
+        let mut after = &rest[start + 3..];
+        after = after.trim_start();
+        if let Some(stripped) = after.strip_prefix("json").or_else(|| after.strip_prefix("JSON")) {
+            after = stripped.trim_start();
+        }
+        let Some(end) = after.find("```") else { break };
+        if let Some(value) = parse_relaxed(after[..end].trim()) {
+            out.extend(values_to_calls(&value));
+        }
+        rest = &after[end + 3..];
+    }
+    out
+}
+
+fn bracket_all(text: &str) -> Vec<ToolCall> {
+    let lower = text.to_ascii_lowercase();
+    let open = "[tool_call]";
+    let close = "[/tool_call]";
+    let mut search_from = 0;
+    let mut out = Vec::new();
+    while let Some(start) = lower[search_from..].find(open) {
+        let abs = search_from + start + open.len();
+        let Some(end) = lower[abs..].find(close) else { break };
+        let inner = text[abs..abs + end].trim();
+        if let Some(value) = parse_relaxed(inner) {
+            out.extend(values_to_calls(&value));
+        }
+        search_from = abs + end + close.len();
+    }
+    out
+}
+
+fn scan_all(text: &str) -> Vec<ToolCall> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < chars.len() {
+        if chars[i] != '{' {
+            i += 1;
+            continue;
+        }
+        if let Some(end) = balanced_end(&chars, i) {
+            let slice: String = chars[i..=end].iter().collect();
+            if let Some(value) = parse_relaxed(&slice) {
+                let calls = values_to_calls(&value);
+                if !calls.is_empty() {
+                    out.extend(calls);
+                    i = end + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 fn strip_think(text: &str) -> String {
@@ -53,31 +211,6 @@ fn strip_think(text: &str) -> String {
         }
     }
     out
-}
-
-fn from_tagged(text: &str, id: &str) -> Option<ToolCall> {
-    let lower = text.to_ascii_lowercase();
-    for (open, close) in PAIRS {
-        let mut search = 0;
-        while let Some(start) = find_tag(&lower[search..], open) {
-            let abs = search + start + open.len();
-            if let Some(end) = find_tag(&lower[abs..], close) {
-                let inner = text[abs..abs + end].trim();
-                if let Some(value) = parse_relaxed(inner) {
-                    if let Some(call) = as_call(&value, id) {
-                        return Some(call);
-                    }
-                }
-                if let Some(call) = loose_tagged(inner, id) {
-                    return Some(call);
-                }
-                search = abs + end + close.len();
-            } else {
-                break;
-            }
-        }
-    }
-    None
 }
 
 /// Match a tag without treating `<tool` as the start of `<tools>` or `<tool_call>`.
@@ -116,45 +249,6 @@ fn loose_tagged(inner: &str, id: &str) -> Option<ToolCall> {
         return None;
     };
     Some(ToolCall::new(id, name, arguments))
-}
-
-fn from_fences(text: &str, id: &str) -> Option<ToolCall> {
-    let mut rest = text;
-    while let Some(start) = rest.find("```") {
-        let after = &rest[start + 3..];
-        let after = after.strip_prefix("json").unwrap_or(after);
-        let after = after.strip_prefix("JSON").unwrap_or(after);
-        let after = after.trim_start_matches(['\r', '\n']);
-        let end = after.find("```")?;
-        if let Some(call) = as_call(&parse_relaxed(after[..end].trim())?, id) {
-            return Some(call);
-        }
-        rest = &after[end + 3..];
-    }
-    None
-}
-
-fn scan_objects(text: &str, id: &str) -> Option<ToolCall> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] != '{' {
-            i += 1;
-            continue;
-        }
-        if let Some(end) = balanced_end(&chars, i) {
-            let slice: String = chars[i..=end].iter().collect();
-            if let Some(value) = parse_relaxed(&slice) {
-                if let Some(call) = as_call(&value, id) {
-                    return Some(call);
-                }
-            }
-            i = end + 1;
-        } else {
-            break;
-        }
-    }
-    None
 }
 
 fn balanced_end(chars: &[char], start: usize) -> Option<usize> {
@@ -413,6 +507,21 @@ mod tests {
         let c = extract_call("note {name: \"write_file\", arguments: {path: \"b.txt\", content: \"hi\"}}", "3").unwrap();
         assert_eq!(c.name, "write_file");
         assert_eq!(c.arguments["content"], "hi");
+    }
+
+    #[test]
+    fn recovers_a_tool_calls_list_and_a_bracket_wrapper_once() {
+        let wrapped = r#"{"tool_calls":[{"name":"list_dir","arguments":{"path":"."}},{"name":"list_dir","arguments":{"path":"."}}]}"#;
+        let calls = extract_calls(wrapped, "c");
+        assert_eq!(calls.len(), 1, "the same call is not dispatched twice");
+        assert_eq!(calls[0].name, "list_dir");
+        assert_eq!(calls[0].arguments["path"], ".");
+
+        let bracket = "[TOOL_CALL]\n{\"tool\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}\n[/TOOL_CALL]";
+        let calls = extract_calls(bracket, "b");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].id, "b");
     }
 
     #[test]

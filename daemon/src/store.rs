@@ -312,6 +312,31 @@ impl Store {
         )?;
         Ok(())
     }
+
+    pub fn save_workflow(&self, id: &str, status: &str, body: &str) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO workflows (id, status, body, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+               status = excluded.status,
+               body = excluded.body,
+               updated_at = excluded.updated_at",
+            params![id, status, body, Utc::now().timestamp()],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_workflow(&self, id: &str) -> Result<Option<(String, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT status, body FROM workflows WHERE id = ?1")?;
+        let mut rows = stmt.query(params![id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some((row.get(0)?, row.get(1)?)))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 #[cfg(test)]

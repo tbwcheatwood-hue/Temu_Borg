@@ -24,6 +24,9 @@ pub struct Config {
     /// Local tool loop. Missing from older configs, which keep every default.
     #[serde(default)]
     pub tools: ToolsConfig,
+    /// Intelligent orchestration. Missing from older configs, which keep every default.
+    #[serde(default)]
+    pub orchestrator: OrchestratorConfig,
 }
 
 /// Sandboxed tools, assisted tool calling, and MCP servers.
@@ -177,6 +180,179 @@ pub struct LlamaConfig {
 
 fn default_llama_port() -> u16 {
     18080
+}
+
+/// Operating mode for the orchestration engine.
+///
+/// Ordinary `/v1/chat/completions` requests stay on the existing gateway
+/// unless the client asks for orchestration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OrchestratorMode {
+    Automatic,
+    Direct,
+    Swarm,
+    Consensus,
+    ResourceSaver,
+}
+
+impl Default for OrchestratorMode {
+    fn default() -> Self {
+        Self::Automatic
+    }
+}
+
+impl OrchestratorMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "automatic" | "auto" => Some(Self::Automatic),
+            "direct" => Some(Self::Direct),
+            "swarm" => Some(Self::Swarm),
+            "consensus" => Some(Self::Consensus),
+            "resource-saver" | "resource_saver" | "saver" => Some(Self::ResourceSaver),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for OrchestratorMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Automatic => "automatic",
+            Self::Direct => "direct",
+            Self::Swarm => "swarm",
+            Self::Consensus => "consensus",
+            Self::ResourceSaver => "resource-saver",
+        })
+    }
+}
+
+/// Limits for planning, judges, and circuit breakers.
+///
+/// A missing `[orchestrator]` table keeps these defaults. The engine does not
+/// replace the gateway.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrchestratorConfig {
+    #[serde(default = "default_tools_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: OrchestratorMode,
+    #[serde(default = "default_orch_parallel")]
+    pub max_parallel: usize,
+    #[serde(default = "default_orch_tokens")]
+    pub max_tokens_per_agent: u64,
+    #[serde(default = "default_orch_turns")]
+    pub max_turns_per_agent: u32,
+    #[serde(default = "default_orch_depth")]
+    pub max_delegation_depth: u32,
+    #[serde(default = "default_orch_retries")]
+    pub max_retries: u32,
+    #[serde(default = "default_orch_timeout")]
+    pub agent_timeout_secs: u64,
+    #[serde(default = "default_orch_ngram")]
+    pub repetition_ngram: usize,
+    #[serde(default = "default_orch_threshold")]
+    pub repetition_threshold: f32,
+    #[serde(default = "default_orch_temp")]
+    pub temp_limit_celsius: f32,
+    #[serde(default = "default_orch_resume")]
+    pub temp_resume_celsius: f32,
+    /// `0` disables the power trip. A reading is never invented to fill this.
+    #[serde(default)]
+    pub power_limit_watts: f32,
+    #[serde(default = "default_orch_margin")]
+    pub vram_safety_margin_bytes: u64,
+    #[serde(default = "default_orch_quorum")]
+    pub min_judge_passes: u32,
+    #[serde(default = "default_one")]
+    pub max_reassessment_rounds: u32,
+    /// Rough KV-cache estimate used only for admission. It is not a measurement.
+    #[serde(default = "default_kv_bytes")]
+    pub kv_bytes_per_token: u64,
+    /// When true, a backend that has been explicitly configured may be offered
+    /// both GPU indexes. VRAM is still checked per GPU and is never summed.
+    #[serde(default)]
+    pub multi_gpu_backend: bool,
+    #[serde(default = "default_orch_cooldown")]
+    pub breaker_cooldown_secs: u64,
+    #[serde(default = "default_orch_context")]
+    pub context_chars: usize,
+}
+
+fn default_orch_parallel() -> usize {
+    2
+}
+fn default_orch_tokens() -> u64 {
+    8192
+}
+fn default_orch_turns() -> u32 {
+    8
+}
+fn default_orch_depth() -> u32 {
+    3
+}
+fn default_orch_retries() -> u32 {
+    2
+}
+fn default_orch_timeout() -> u64 {
+    120
+}
+fn default_orch_ngram() -> usize {
+    4
+}
+fn default_orch_threshold() -> f32 {
+    0.6
+}
+fn default_orch_temp() -> f32 {
+    85.0
+}
+fn default_orch_resume() -> f32 {
+    75.0
+}
+fn default_orch_margin() -> u64 {
+    512 * 1024 * 1024
+}
+fn default_orch_quorum() -> u32 {
+    2
+}
+fn default_one() -> u32 {
+    1
+}
+fn default_kv_bytes() -> u64 {
+    2048
+}
+fn default_orch_cooldown() -> u64 {
+    30
+}
+fn default_orch_context() -> usize {
+    12_000
+}
+
+impl Default for OrchestratorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: OrchestratorMode::Automatic,
+            max_parallel: default_orch_parallel(),
+            max_tokens_per_agent: default_orch_tokens(),
+            max_turns_per_agent: default_orch_turns(),
+            max_delegation_depth: default_orch_depth(),
+            max_retries: default_orch_retries(),
+            agent_timeout_secs: default_orch_timeout(),
+            repetition_ngram: default_orch_ngram(),
+            repetition_threshold: default_orch_threshold(),
+            temp_limit_celsius: default_orch_temp(),
+            temp_resume_celsius: default_orch_resume(),
+            power_limit_watts: 0.0,
+            vram_safety_margin_bytes: default_orch_margin(),
+            min_judge_passes: default_orch_quorum(),
+            max_reassessment_rounds: default_one(),
+            kv_bytes_per_token: default_kv_bytes(),
+            multi_gpu_backend: false,
+            breaker_cooldown_secs: default_orch_cooldown(),
+            context_chars: default_orch_context(),
+        }
+    }
 }
 
 impl Default for LlamaConfig {
@@ -434,6 +610,7 @@ impl Default for Config {
             hardware: HardwareConfig { telemetry_interval_ms: 1000 },
             llama: LlamaConfig::default(),
             tools: ToolsConfig::default(),
+            orchestrator: OrchestratorConfig::default(),
         }
     }
 }
@@ -521,6 +698,19 @@ impl Config {
         }
         if self.tools.max_turns == 0 || self.tools.max_tool_calls == 0 || self.tools.command_timeout_secs == 0 {
             anyhow::bail!("tools.max_turns, tools.max_tool_calls, and tools.command_timeout_secs must be > 0");
+        }
+        let orch = &self.orchestrator;
+        if orch.max_parallel == 0
+            || orch.max_tokens_per_agent == 0
+            || orch.max_turns_per_agent == 0
+            || orch.agent_timeout_secs == 0
+            || orch.repetition_ngram == 0
+            || orch.vram_safety_margin_bytes == 0
+            || orch.min_judge_passes == 0
+            || orch.context_chars < 256
+            || orch.temp_resume_celsius > orch.temp_limit_celsius
+        {
+            anyhow::bail!("orchestrator limits are inconsistent or zero");
         }
         if self.llama.enabled {
             match self.llama.model_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -668,6 +858,9 @@ telemetry_interval_ms = 1000
         assert!(!cfg.llama.enabled);
         assert!(cfg.tools.enabled);
         assert_eq!(cfg.tools.max_turns, 40);
+        assert!(cfg.orchestrator.enabled);
+        assert_eq!(cfg.orchestrator.mode, OrchestratorMode::Automatic);
+        assert!(!cfg.orchestrator.multi_gpu_backend);
         assert_eq!(cfg.tools.ollama_base, "http://127.0.0.1:11434");
     }
 

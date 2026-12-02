@@ -1,6 +1,11 @@
 # Tool calling
 
-The daemon can run tools for a model and send the results back to that same model. Ordinary chat completions stay a proxy. A client that wants the upstream `tool_calls` field unchanged leaves `agent` unset.
+The repair notes, live qualification, and remaining limits are in `docs/TOOL_CALLING.md`.
+
+The daemon has two tool paths. They do not run the same call twice.
+
+- **Server agent.** `POST /v1/agent/completions`, or `POST /v1/chat/completions` with `"agent": true`, executes the daemon's tools (`list_dir`, `read_file`, `write_file`, `edit_file`, `run_command`, and configured MCP tools) and sends the real output back to the model. The built-in IDE uses this path when "agent tools" is on.
+- **Client harness.** `POST /v1/chat/completions` with a non-empty `tools` array and without `agent: true` is for clients that execute tools themselves, including Cline. The daemon translates the model reply into OpenAI `tool_calls` and does not run them. `tool_choice: "none"` and an empty `tools` array stay a plain proxy.
 
 ## Paths
 
@@ -8,37 +13,41 @@ The daemon can run tools for a model and send the results back to that same mode
 flowchart LR
     Client[Chat or agent request]
     Gateway[Gateway]
-    Loop[Tool loop]
-    Native[Native tool schema]
-    Assisted[Assisted JSON prompt]
-    Exec[Sandbox and MCP]
+    Harness[Client tool harness]
+    Loop[Server tool loop]
     Model[LM Studio, llama.cpp, or Ollama]
+    Exec[Sandbox and MCP]
 
     Client --> Gateway
-    Gateway -->|no agent flag| Model
+    Gateway -->|client tools| Harness
     Gateway -->|agent| Loop
-    Loop -->|protocol native| Native
-    Loop -->|protocol assisted| Assisted
-    Native --> Model
-    Assisted --> Model
+    Gateway -->|plain chat| Model
+    Harness --> Model
+    Loop --> Model
+    Model --> Harness
     Model --> Loop
     Loop --> Exec
     Exec --> Loop
+    Harness -->|tool_calls, not executed| Client
 ```
 
-One internal call is `{ id, name, arguments }`. OpenAI streamed fragments are joined by index before that call exists. Ollama's `/api/chat` objects are converted into the same shape. The assisted parser accepts a bare JSON object, a fenced block, or a tagged block such as `<tool_call>`, `<toolcall>`, or `<tools>`. It repairs trailing commas, single quotes, and bare keys when the result is unambiguous. `<tool>` does not match the longer tags.
+One internal call is `{ id, name, arguments }`. OpenAI streamed fragments are joined by index before that call exists. Ollama's `/api/chat` objects are converted into the same shape. The parser accepts a bare JSON object, a fenced block, a `tool_calls` list, or a tagged block such as `<tool_call>`, `<toolcall>`, `<tools>`, or `[tool_call]`. It repairs trailing commas, single quotes, bare keys, and smart quotes when the result is unambiguous. `<tool>` does not match the longer tags. Identical name and argument text is kept once.
+
+A client-tool reply that already has structured `tool_calls` for the client's tools is returned as those calls. Text is consulted only when it names one of those tools and the reply is the call, or it is wrapped in a fence or tag. A long answer that merely mentions a call stays chat text. History messages with `role: tool` or assistant `tool_calls` are context for the next turn and are not executed again.
 
 ## Protocols
 
 `protocol` is `auto`, `native`, or `assisted`.
 
-`auto` uses `tools.capability_overrides` first, then a saved result in `tool-capabilities.json`. If neither exists, the daemon sends one completion that asks for `capability_probe`. A structured tool call stores `native`. Any other reply stores `assisted`. The probe is a real completion, not a name-based guess.
+`auto` uses `tools.capability_overrides` first, then a saved result in `tool-capabilities.json`. On the server-agent path, if neither exists, the daemon sends one completion that asks for `capability_probe`. A structured tool call stores `native`. Any other reply stores `assisted`. The probe is a real completion, not a name-based guess. The client harness does not add that extra probe: the first request is the observation, and a protocol is stored only when a call was actually produced.
 
-`native` sends OpenAI-style `tools` (or Ollama's tool list) and reads `tool_calls`. If the server returns none, one JSON object in the text is still executed, and its result goes back as a user message. Structured calls go back as `role: tool`.
+`native` sends OpenAI-style `tools` (or Ollama's tool list) and reads `tool_calls`. If the server returns none, JSON calls recovered from the text are still used. On the server-agent path those calls run, and a text-recovered result goes back as a `[TOOL RESULT]` user message. Structured calls go back as `role: tool`. On the client path the same calls are returned as `tool_calls` and are not run.
 
-`assisted` does not send a tool schema to the server. The system prompt requires exactly one JSON object. A reply that is not a call is returned to the model with a correction, up to `tools.max_format_retries`. `{"tool":"finish","arguments":{"summary":"..."}}` ends the run.
+`assisted` does not send a tool schema to the server. The system prompt requires exactly one JSON object. A reply that is not a call is returned to the model with a correction, up to `tools.max_format_retries`. `{"tool":"finish","arguments":{"summary":"..."}}` ends the server-agent run only when the summary does not name a missing workspace path and does not claim a command succeeded without a successful `run_command`. A summary that overclaims is sent back as an error, up to `tools.max_format_retries`. If one reply contains several calls, the server runs the first and returns that result before the next decision. A repeated call counts toward `tools.max_identical` only after it fails. The second failure includes a short hint, such as using `.venv/bin/python` when the system interpreter cannot see a workspace virtualenv. Structured native `tool_calls` in one message all run, because that is how the client asked for them. If the upstream rejects the tool schema, `auto` retries that turn as assisted. A native reply with no call, before any tool has run, is sent back for another try. `auto` then continues in assisted mode. The same name and arguments stop the loop once they have occurred `tools.max_identical` times in the recent window, including when other calls sit between them.
 
-The assisted prompt and retry follow the same idea as Kayock's Local Forge (MIT): one JSON action per turn, light JSON repair, and a corrective message. The code here is Rust written for this daemon.
+The assisted prompt and retry follow the same idea as Kayock's Local Forge (MIT): one JSON action per turn, light JSON repair, and a corrective message. The code here is Rust written for this daemon. It does not copy Kayock's workspace, plan, or memory tools.
+
+`max_tokens` on the request is forwarded as the client sent it. Omitting it does not clamp the turn to `tools.max_output_tokens`. The capability probe still asks for a short reply. `gateway.request_timeout_secs` is unchanged.
 
 ## Backends
 
@@ -80,7 +89,9 @@ args = ["server.py"]
 
 ## Streaming
 
-Native tool-call deltas are assembled while they arrive. The client stream emits `tool_call_delta` for each fragment, then `tool_request` and `tool_result` when the call runs. Text fragments use `text`. The event list is in `docs/API.md`.
+Native tool-call deltas are assembled while they arrive. The server-agent stream emits `tool_call_delta` for each fragment, then `tool_request` and `tool_result` when the call runs. Answer text is one `text` event after the turn is classified. Tool JSON is not streamed as chat text. The event list is in `docs/API.md`.
+
+A client-tool request with `stream: true` returns OpenAI chunks: `delta.tool_calls` (name, then arguments), `finish_reason: tool_calls`, and `data: [DONE]`. The assistant content is null when calls were produced. The daemon does not invent `usage` counts.
 
 ## Config
 

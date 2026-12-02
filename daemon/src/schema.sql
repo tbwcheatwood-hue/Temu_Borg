@@ -3,6 +3,7 @@
 
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
+PRAGMA busy_timeout = 5000;
 
 CREATE TABLE IF NOT EXISTS nodes (
     node_id    TEXT PRIMARY KEY,
@@ -60,3 +61,10 @@ CREATE INDEX IF NOT EXISTS idx_routing_request
 
 CREATE INDEX IF NOT EXISTS idx_routing_time
     ON routing_log(decided_at);
+
+CREATE TABLE IF NOT EXISTS workflows (
+    id          TEXT PRIMARY KEY,
+    status      TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    updated_at  INTEGER NOT NULL
+);

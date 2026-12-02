@@ -75,6 +75,28 @@ openai_base = null                      # OpenAI-compatible origin, no /v1 suffi
 
 [tools.capability_overrides]
 # "model-id" = "assisted"               # native or assisted; wins over a probe
+
+[orchestrator]
+enabled = true
+mode = "automatic"                      # automatic | direct | swarm | consensus | resource-saver
+max_parallel = 2
+max_tokens_per_agent = 8192
+max_turns_per_agent = 8
+max_delegation_depth = 3
+max_retries = 2
+agent_timeout_secs = 120
+repetition_ngram = 4
+repetition_threshold = 0.6
+temp_limit_celsius = 85
+temp_resume_celsius = 75
+power_limit_watts = 0                   # 0 disables the power trip
+vram_safety_margin_bytes = 536870912    # per GPU, not a combined pool
+min_judge_passes = 2
+max_reassessment_rounds = 1
+kv_bytes_per_token = 2048               # admission estimate, not a measurement
+multi_gpu_backend = false               # true only after that backend is validated
+breaker_cooldown_secs = 30
+context_chars = 12000
 ```
 
 `--init-config` fills both API keys, leaves auth on, binds `127.0.0.1:8080`, and sets the file mode to `0600`. `node.inference_port` defaults to `1234` and is what peers are told to call for LM Studio.
@@ -86,3 +108,5 @@ openai_base = null                      # OpenAI-compatible origin, no /v1 suffi
 `llama.enabled` does not turn on speculative decoding or distributed inference by itself. See `docs/LIMITATIONS.md`.
 
 `tools` is local. A missing `[tools]` table keeps the defaults above. MCP servers are `[[tools.mcp]]` tables with `name`, `transport` (`stdio` or `http`), `command`, `args`, and `url`. See `docs/TOOLS.md`.
+
+A missing `[orchestrator]` table keeps the defaults above. `mode = "automatic"` leaves a short chat on the existing streaming path and plans a workflow only when the prompt looks like a multi-step task. `direct` always uses the existing path. `multi_gpu_backend` does not turn two cards into one VRAM pool. See `docs/ORCHESTRATOR.md`.

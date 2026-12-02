@@ -3,6 +3,26 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::RwLock;
 
+/// How much supervision a tool needs before an unattended agent may run it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSafety {
+    ReadOnly,
+    LowRisk,
+    #[default]
+    ModerateRisk,
+    HighRisk,
+    Destructive,
+}
+
+impl ToolSafety {
+    /// Unattended orchestration may run read-only and low-risk tools.
+    /// The interactive agent loop does not consult this.
+    pub fn admits_unattended(self) -> bool {
+        matches!(self, Self::ReadOnly | Self::LowRisk)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Tool {
     pub id: String,
@@ -12,6 +32,16 @@ pub struct Tool {
     pub timeout_secs: u64,
     pub permissions: Vec<String>,
     pub available: bool,
+    /// Omitted by older clients. Those tools stay moderate-risk.
+    #[serde(default)]
+    pub safety: ToolSafety,
+    /// `local` or a node id. Remote execution still uses the existing MCP client.
+    #[serde(default = "default_location")]
+    pub location: String,
+}
+
+fn default_location() -> String {
+    "local".into()
 }
 
 pub struct ToolRegistry {

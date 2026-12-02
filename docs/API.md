@@ -8,7 +8,7 @@ When `auth.enabled` is true, `/v1` accepts only `auth.gateway_api_key`. `/api/no
 
 `{ status, service, endpoint, node_id, thermal }`
 
-`thermal` is `{ cpu_temperature_c, cpu_fan_rpm, gpus: [ { index, temperature_c, fan_speed_percent } ] }` for this node. A sensor that was not read is null. CPU fan RPM is set only when a hwmon label names the CPU fan. GPU fan speed is a percent.
+`thermal` is `{ cpu_temperature_c, cpu_fan_rpm, gpus: [ { index, name, temperature_c, fan_speed_percent, utilization_percent, vram_total_bytes, vram_used_bytes } ] }` for this node. Each GPU is a separate object. The fields are not summed into one memory pool. A sensor that was not read is null. CPU fan RPM is set only when a hwmon label names the CPU fan. GPU fan speed is a percent.
 
 ## GET /v1/models
 
@@ -18,11 +18,17 @@ When `auth.enabled` is true, `/v1` accepts only `auth.gateway_api_key`. `/api/no
 
 ## POST /v1/chat/completions
 
-Body: `{ model, messages[], stream?, ... }`. Unknown OpenAI fields (`tools`, images, `response_format`) are forwarded to LM Studio. Clients that execute tools themselves keep that path.
+Body: `{ model, messages[], stream?, tools?, tool_choice?, protocol?, max_tokens?, ... }`.
 
-Set `"agent": true` to run the server tool loop instead of proxying. That uses the same body fields as `POST /v1/agent/completions`. A request without `agent` is not executed by the daemon.
+Three behaviors:
 
-`model` may be `swarm/<role>` after `POST /api/roles` tagged that role.
+- No `tools`, or `tool_choice: "none"`, and no `agent`: the body is proxied. `max_tokens` is the client's value.
+- `tools` is a non-empty array and `agent` is not true: the client harness translates the model reply into OpenAI `tool_calls`. The daemon does not execute those tools. Optional `protocol` is `auto` (default), `native`, or `assisted`. `stream: true` returns synthetic OpenAI chunks with `delta.tool_calls` and `finish_reason: tool_calls`.
+- `"agent": true` runs the server tool loop. That uses the same body fields as `POST /v1/agent/completions`. If both `agent` and `tools` are set, the server loop wins and the client tool list is not executed.
+
+`model` may be `swarm/<role>` after `POST /api/roles` tagged that role. `swarm/coder` and `swarm/architect` are unchanged.
+
+`temu_borg.orchestrate: true`, or `model` `swarm/auto` / `swarm/orchestrate`, asks the orchestrator to handle that chat. `temu_borg.mode` selects `automatic`, `direct`, `swarm`, `consensus`, or `resource-saver`; otherwise the configured mode is used. A simple automatic prompt still uses the existing streaming path. `swarm/orchestrate` always runs a workflow. `swarm/auto` on a direct reply is rejected, because that alias is not a model id. `agent: true` and a client `tools` array stay on the existing paths and win over orchestration. `temu_borg` is removed before the body reaches LM Studio. A workflow reply is one assembled message, then SSE `[DONE]` when `stream` is true. It is not token-by-token streaming.
 
 `stream: true` returns `text/event-stream`.
 
@@ -52,7 +58,7 @@ Gateway key. Runs the tool loop and returns tool results to the same model.
 | type | meaning |
 | --- | --- |
 | `status` | protocol, backend, and model. `protocol: probing` is a capability check. |
-| `text` | assistant text fragment |
+| `text` | assistant answer text, after the turn is classified. Tool JSON is not emitted as `text`. |
 | `tool_call_delta` | one fragment of a streamed tool call (`index`, `id`, `name`, `arguments_delta`) |
 | `tool_request` | a call about to run (`status`: `running`) |
 | `tool_result` | `ok` and `output` |
@@ -142,6 +148,48 @@ Signed node request. `{ "trusts_caller": true }` when this node trusts the calle
 ## POST /api/node/models/unload
 
 Signed node requests from a node this operator trusts. Load and unload go through the VRAM broker. A model that is serving is not unloaded.
+
+## GET /orchestrator/status
+
+Gateway key, same limiter as `/v1`. `{ enabled, mode, active_workflows, current_task, current_id, agents, consensus, gpus, circuit_breakers, multi_gpu_backend }`. `gpus` lists each card the orchestrator has observed. VRAM is per card.
+
+## GET /orchestrator/agents
+
+`{ agents: [planner, architect, coder, research, analyst, security, debugging, testing, documentation, judge, synthesizer, supervisor] }`
+
+## GET /orchestrator/workflows
+
+`{ workflows: [ { id, status, mode, prompt, consensus, error } ] }`
+
+## POST /orchestrator/tasks
+
+`{ prompt, mode?, model?, id?, max_tokens? }`. Returns the finished workflow: `{ id, status, mode, prompt, final_text, error, consensus, trace, nodes }`. `nodes` includes `role`, `state`, `model`, `gpu_index`, `placement`, and `verdict`.
+
+## GET /orchestrator/tasks/{id}
+
+The same workflow object. 404 when the id is unknown.
+
+## POST /orchestrator/tasks/{id}/cancel
+
+`{ id, cancel: "requested" }` while that workflow is running. Cancellation is checked between steps. A partial stream is not retried.
+
+## GET /orchestrator/consensus/{id}
+
+The consensus object for that workflow, or 404.
+
+## GET /orchestrator/circuit-breakers
+
+`{ circuit_breakers: [ { key, state, reason } ] }` for breakers that are not closed.
+
+## GET /orchestrator/gpus
+
+`{ gpus }` from the same observation as status. This is admission state, not a claim that LM Studio pinned the request to that index.
+
+## GET /orchestrator/metrics
+
+Same body as `GET /orchestrator/status`.
+
+Connected computers stay on `GET /api/nodes`. Each node includes a `gpus` array. The older `vram_total_bytes` field is still the largest card, kept so existing clients do not break.
 
 ## Integration
 

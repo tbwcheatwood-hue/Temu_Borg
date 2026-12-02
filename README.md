@@ -34,6 +34,7 @@ Every machine runs `lm-swarm`. Each daemon:
 4. **Schedules** `/v1/chat/completions` onto a trusted node that actually has the requested model. Scoring uses VRAM, load state, health, GPU and CPU samples, and manual priority.
 5. **Brokers VRAM** on the node that will serve the request. Idle models can be unloaded. A model with in-flight requests is not unloaded.
 6. **Serves** `http://<swarm-ip>:8080/v1` and proxies the completion, including SSE streams, to that node's LM Studio.
+7. **Plans** a workflow when a task needs one. Automatic mode leaves a short chat on the streaming path. Swarm, consensus, and resource-saver modes use the orchestrator. Each GPU is scheduled on its own VRAM, temperature, and load. See `docs/ORCHESTRATOR.md`.
 
 Beacons are signed with the node's Ed25519 key. The node id is SHA-256 of the public key. Node-to-node load and unload calls are signed too. Discovery does not grant trust.
 

@@ -29,42 +29,48 @@ impl Builtin {
     }
 
     pub fn definition(self) -> Tool {
-        let (description, parameters, permissions, timeout) = match self {
+        let (description, parameters, permissions, timeout, safety) = match self {
             Self::ListDir => (
                 "List files and directories inside the workspace.",
                 json!({"type":"object","properties":{"path":{"type":"string","description":"Relative directory. Use . for the workspace root."}},"required":["path"]}),
                 vec!["fs.read".into()],
                 15,
+                crate::tools::registry::ToolSafety::ReadOnly,
             ),
             Self::ReadFile => (
                 "Read a UTF-8 text file inside the workspace.",
                 json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
                 vec!["fs.read".into()],
                 15,
+                crate::tools::registry::ToolSafety::ReadOnly,
             ),
             Self::WriteFile => (
                 "Create or replace a file inside the workspace.",
                 json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}),
                 vec!["fs.write".into()],
                 15,
+                crate::tools::registry::ToolSafety::HighRisk,
             ),
             Self::EditFile => (
                 "Replace one unique snippet in a workspace file.",
                 json!({"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}),
                 vec!["fs.write".into()],
                 15,
+                crate::tools::registry::ToolSafety::ModerateRisk,
             ),
             Self::RunCommand => (
                 "Run a shell command with the workspace as the working directory. Network is available. The filesystem outside the workspace is not writable.",
                 json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}),
                 vec!["process.exec".into()],
                 180,
+                crate::tools::registry::ToolSafety::Destructive,
             ),
             Self::Qr => (
                 "Generate a PNG QR code and return it as base64. This is a direct helper, not a project the agent should build.",
                 json!({"type":"object","properties":{"text":{"type":"string"},"size":{"type":"integer"}},"required":["text"]}),
                 vec!["qr".into()],
                 15,
+                crate::tools::registry::ToolSafety::LowRisk,
             ),
         };
         Tool {
@@ -75,6 +81,8 @@ impl Builtin {
             timeout_secs: timeout,
             permissions,
             available: true,
+            safety,
+            location: "local".into(),
         }
     }
 

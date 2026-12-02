@@ -4,6 +4,7 @@ import {
   agentCompletion,
   assignRole,
   chatCompletion,
+  type ChatMessage,
   clearRole,
   endpointUrl,
   getAdminKey,
@@ -13,6 +14,12 @@ import {
   listModels,
   listNodes,
   listOllamaModels,
+  orchestratorStatus,
+  submitTask,
+  cancelTask,
+  type OrchestratorStatus,
+  type RunMode,
+  type WorkflowView,
   setAdminKey,
   setApiKey,
   setSchedulingProfile,
@@ -103,18 +110,28 @@ function thermalFromSample(frame: TelemetrySample): Thermal | null {
     cpu_fan_rpm: hw.cpu_fan_rpm ?? null,
     gpus: (hw.gpus ?? []).map((gpu, index) => ({
       index: gpu.index ?? index,
+      name: gpu.name ?? null,
       temperature_c: gpu.temperature_c ?? null,
       fan_speed_percent: gpu.fan_speed_percent ?? null,
+      utilization_percent: gpu.utilization_percent ?? null,
+      vram_total_bytes: gpu.vram_total_bytes ?? null,
+      vram_used_bytes: gpu.vram_used_bytes ?? null,
     })),
   };
 }
 
-function SensorChip({ label, temp, fan }: { label: string; temp: string; fan: string }) {
+function formatMiB(bytes: number | null | undefined): string {
+  if (bytes == null || Number.isNaN(bytes)) return "—";
+  return `${Math.round(bytes / (1024 * 1024))} MiB`;
+}
+
+function SensorChip({ label, temp, fan, detail, title }: { label: string; temp: string; fan: string; detail?: string; title?: string }) {
   return (
-    <span className="pill shrink-0 inline-flex items-center gap-1.5 px-2 py-0.5 text-xs whitespace-nowrap">
+    <span className="pill shrink-0 inline-flex items-center gap-1.5 px-2 py-0.5 text-xs whitespace-nowrap" title={title ?? detail}>
       <span className="uppercase tracking-wider">{label}</span>
       <span className="text-foreground" title={`${label} temperature`}>{temp}</span>
       <span title={`${label} fan`}>{fan}</span>
+      {detail ? <span className="text-muted">{detail}</span> : null}
     </span>
   );
 }
@@ -129,6 +146,7 @@ export default function App() {
   const [nodes, setNodes] = useState<NodeInfo[] | null>(null);
   const [model, setModel] = useState(AUTO_MODEL);
   const [prompt, setPrompt] = useState("");
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [output, setOutput] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -136,12 +154,26 @@ export default function App() {
   const [roleModel, setRoleModel] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [thermal, setThermal] = useState<Thermal | null>(null);
-  const [useTools, setUseTools] = useState(false);
+  const [useTools, setUseTools] = useState(true);
+  const [runMode, setRunMode] = useState<RunMode>("automatic");
+  const [swarm, setSwarm] = useState<OrchestratorStatus | null>(null);
+  const [stages, setStages] = useState<WorkflowView["nodes"]>([]);
+  const [consensusLine, setConsensusLine] = useState("");
   const [protocol, setProtocol] = useState<"auto" | "native" | "assisted">("auto");
   const [backend, setBackend] = useState<"swarm" | "ollama" | "openai">("swarm");
   const [ollamaModels, setOllamaModels] = useState<string[]>([]);
   const [trace, setTrace] = useState<ToolTrace[]>([]);
   const localId = useRef("");
+  const chatAbort = useRef<AbortController | null>(null);
+  const orchId = useRef<string | null>(null);
+
+  useEffect(() => {
+    setMessages([]);
+    setOutput("");
+    setTrace([]);
+    setStages([]);
+    setConsensusLine("");
+  }, [model, protocol, backend, useTools, runMode]);
 
   const applyTelemetry = useCallback((frame: TelemetrySample) => {
     if (!frame.node_id) return;
@@ -171,6 +203,24 @@ export default function App() {
     } catch (e) {
       setStatus(e instanceof ApiError && e.status === 401 ? "API key required" : "gateway unreachable");
     }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const pull = async () => {
+      try {
+        const next = await orchestratorStatus();
+        if (!cancelled) setSwarm(next);
+      } catch {
+        if (!cancelled) setSwarm(null);
+      }
+    };
+    void pull();
+    const timer = window.setInterval(() => void pull(), 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, []);
 
   useEffect(() => {
@@ -321,47 +371,110 @@ export default function App() {
     }
   };
 
-  const send = async () => {
-    if (!prompt.trim() || busy) return;
-    const pool = backend === "ollama" ? ollamaModels.map((id) => ({ id, loaded: true, local: true })) : models;
-    const chosen =
-      model === AUTO_MODEL ? (pool.find((m) => m.loaded && m.local) ?? pool.find((m) => m.local))?.id : model;
-    if (!chosen) {
-      setError(backend === "ollama" ? "No Ollama model is listed." : "No model available. Wait for the model list to load.");
-      return;
-    }
-    setBusy(true);
+  const clearChat = () => {
+    chatAbort.current?.abort();
+    setMessages([]);
     setOutput("");
     setTrace([]);
     setError("");
+  };
+
+  const send = async () => {
+    if (!prompt.trim() || busy) return;
+    const direct = runMode === "direct";
+    const pool = backend === "ollama" ? ollamaModels.map((id) => ({ id, loaded: true, local: true })) : models;
+    const chosen =
+      model === AUTO_MODEL ? (pool.find((m) => m.loaded && m.local) ?? pool.find((m) => m.local))?.id : model;
+    if (direct && !chosen) {
+      setError(backend === "ollama" ? "No Ollama model is listed." : "No model available. Wait for the model list to load.");
+      return;
+    }
+    const user: ChatMessage = { role: "user", content: prompt.trim() };
+    const outbound = [...messages, user];
+    setMessages(outbound);
+    setPrompt("");
+    setBusy(true);
+    setOutput("");
+    setTrace([]);
+    setStages([]);
+    setConsensusLine("");
+    setError("");
     const controller = new AbortController();
+    chatAbort.current = controller;
     const streamed = { yes: false };
+    const toolNotes: string[] = [];
+    let assistant = "";
     try {
-      if (useTools) {
+      if (!direct) {
+        const id = crypto.randomUUID().replace(/-/g, "");
+        orchId.current = id;
+        const workflow = await submitTask(
+          {
+            id,
+            prompt: user.content,
+            mode: runMode,
+            model: model === AUTO_MODEL ? undefined : model,
+          },
+          controller.signal,
+        );
+        assistant = workflow.final_text || "";
+        setStages(workflow.nodes);
+        if (workflow.consensus) {
+          const how = workflow.consensus.automatic ? "automatic" : "needs a person";
+          setConsensusLine(`${workflow.consensus.verdict} · ${how}${workflow.consensus.security_veto ? " · security veto" : ""}`);
+        }
+        if (workflow.error) setError(workflow.error);
+        setOutput(assistant);
+      } else if (useTools) {
         await agentCompletion(
           {
             model: chosen,
-            messages: [{ role: "user", content: prompt }],
+            messages: outbound,
             protocol,
             backend,
           },
-          (event) => applyAgentEvent(event, streamed),
+          (event) => {
+            applyAgentEvent(event, streamed);
+            if (event.type === "tool_result") {
+              const status = event.ok ? "ok" : "error";
+              toolNotes.push(`${event.name || "tool"}: ${status} ${(event.output || "").slice(0, 400)}`);
+            }
+            if (event.type === "text" && event.delta) assistant += event.delta;
+            if (event.type === "done" && event.content) assistant = event.content;
+          },
           controller.signal,
         );
       } else {
         await chatCompletion(
-          { model: chosen, messages: [{ role: "user", content: prompt }] },
-          (t) => setOutput((o) => o + t),
+          { model: chosen, messages: outbound },
+          (t) => {
+            assistant += t;
+            setOutput((o) => o + t);
+          },
           controller.signal,
         );
       }
+      const notes = toolNotes.length ? `\n\nTool results:\n${toolNotes.join("\n")}` : "";
+      const content = `${assistant.trim()}${notes}`.trim();
+      setMessages([...outbound, { role: "assistant", content: content || "(no reply)" }]);
+      setOutput("");
     } catch (e) {
-      if (!(e instanceof DOMException && e.name === "AbortError")) {
+      if (e instanceof DOMException && e.name === "AbortError") {
+        setOutput((current) => (current ? `${current}\n\nStopped.` : "Stopped."));
+      } else {
         setError(e instanceof Error ? e.message : String(e));
       }
     } finally {
+      if (chatAbort.current === controller) chatAbort.current = null;
+      orchId.current = null;
       setBusy(false);
     }
+  };
+
+  const stop = () => {
+    const id = orchId.current;
+    chatAbort.current?.abort();
+    if (id) void cancelTask(id).catch(() => undefined);
   };
 
   const saveRole = async () => {
@@ -385,7 +498,7 @@ export default function App() {
   return (
     <div className="min-h-screen flex flex-col text-sm">
       <header className="border-b border-border">
-        <div className="flex flex-nowrap items-center gap-2 px-3 py-2 overflow-x-auto">
+        <div className="flex flex-wrap items-center gap-2 px-3 py-2">
           <h1 className="shrink-0 font-semibold tracking-wide">Temu Borg</h1>
           <span className={`pill shrink-0 text-xs px-2 py-0.5 whitespace-nowrap ${status.startsWith("ok") ? "" : "pill-alert"}`}>
             {status.split(" · ")[0]}
@@ -397,8 +510,18 @@ export default function App() {
               label={`GPU${gpu.index}`}
               temp={formatTemp(gpu.temperature_c)}
               fan={formatFan(null, gpu.fan_speed_percent)}
+              detail={`${gpu.utilization_percent == null ? "—" : `${Math.round(gpu.utilization_percent)}%`} · ${formatMiB(gpu.vram_used_bytes)}/${formatMiB(gpu.vram_total_bytes)}`}
+              title={`${gpu.name ?? `GPU${gpu.index}`} · ${formatMiB(gpu.vram_used_bytes)} used of ${formatMiB(gpu.vram_total_bytes)}`}
             />
           ))}
+          {swarm && (
+            <span className={`pill shrink-0 text-xs px-2 py-0.5 whitespace-nowrap ${swarm.circuit_breakers.length ? "pill-alert" : ""}`}>
+              {swarm.active_workflows} active
+              {swarm.agents.length ? ` · ${swarm.agents.join(", ")}` : ""}
+              {swarm.consensus ? ` · ${swarm.consensus}` : ""}
+              {swarm.circuit_breakers.length ? ` · breaker ${swarm.circuit_breakers.map((item) => item.state).join(", ")}` : ""}
+            </span>
+          )}
           <button
             type="button"
             aria-pressed={settingsOpen}
@@ -568,6 +691,19 @@ export default function App() {
 
         <section className="panel flex flex-col">
           <div className="px-4 py-2 border-b border-border flex flex-wrap items-center gap-2">
+            <span className="text-muted text-xs">mode</span>
+            <select
+              value={runMode}
+              onChange={(e) => setRunMode(e.target.value as RunMode)}
+              className="field px-2 py-1 text-xs"
+              aria-label="run mode"
+            >
+              <option value="automatic">automatic</option>
+              <option value="direct">direct</option>
+              <option value="swarm">swarm</option>
+              <option value="consensus">consensus</option>
+              <option value="resource-saver">resource-saver</option>
+            </select>
             <span className="text-muted text-xs">model</span>
             <select
               value={model}
@@ -581,11 +717,11 @@ export default function App() {
                 </option>
               ))}
             </select>
-            <label className="text-xs text-muted inline-flex items-center gap-1">
-              <input type="checkbox" checked={useTools} onChange={(e) => setUseTools(e.target.checked)} />
-              tools
+            <label className="text-xs text-muted inline-flex items-center gap-1" title="Agent tools run only in Direct mode.">
+              <input type="checkbox" checked={useTools} disabled={runMode !== "direct"} onChange={(e) => setUseTools(e.target.checked)} />
+              agent tools
             </label>
-            {useTools && (
+            {runMode === "direct" && useTools && (
               <>
                 <select value={backend} onChange={(e) => setBackend(e.target.value as "swarm" | "ollama" | "openai")} className="field px-2 py-1 text-xs">
                   <option value="swarm">swarm</option>
@@ -600,6 +736,20 @@ export default function App() {
               </>
             )}
           </div>
+          {(stages.length > 0 || consensusLine) && (
+            <div className="px-4 py-2 border-b border-border text-xs text-muted space-y-1">
+              {consensusLine ? <div>consensus {consensusLine}</div> : null}
+              {stages.map((stage) => (
+                <div key={stage.id}>
+                  {stage.role} · {stage.state}
+                  {stage.model ? ` · ${stage.model}` : ""}
+                  {stage.gpu_index != null ? ` · GPU${stage.gpu_index}` : ""}
+                  {stage.verdict ? ` · ${stage.verdict}` : ""}
+                  {stage.error ? ` · ${stage.error}` : ""}
+                </div>
+              ))}
+            </div>
+          )}
           {trace.length > 0 && (
             <ul className="px-4 py-2 border-b border-border space-y-1 max-h-48 overflow-y-auto">
               {trace.map((item) => (
@@ -613,13 +763,21 @@ export default function App() {
               ))}
             </ul>
           )}
-          <div className="flex-1 p-4 whitespace-pre-wrap overflow-y-auto min-h-[40vh]">
-            {output ||
+          <div className="flex-1 p-4 whitespace-pre-wrap overflow-y-auto min-h-[40vh] space-y-3">
+            {messages.map((message, index) => (
+              <div key={`${message.role}-${index}`}>
+                <div className="text-xs uppercase tracking-wide text-muted">{message.role}</div>
+                <div>{message.content}</div>
+              </div>
+            ))}
+            {output ? <div>{output}</div> : null}
+            {!output && messages.length === 0 &&
               (busy ? (
                 <span className="text-muted">waiting for the first token…</span>
               ) : (
                 <span className="text-muted">Ask the swarm something.</span>
               ))}
+            {busy && !output && <div className="text-muted">waiting for the first token…</div>}
           </div>
           {error && <div className="notice px-4 py-2 text-xs border-t border-border">error: {error}</div>}
           <div className="p-4 border-t border-border flex gap-2">
@@ -637,9 +795,17 @@ export default function App() {
               disabled={busy}
               className="field flex-1 p-2 resize-none"
             />
-            <button onClick={send} disabled={busy || !prompt.trim()} className="btn btn-primary self-end px-4 py-2">
-              {busy ? "streaming…" : "send"}
-            </button>
+            <div className="flex gap-2 self-end">
+              <button onClick={send} disabled={busy || !prompt.trim()} className="btn btn-primary px-4 py-2">
+                {busy ? (runMode === "direct" ? "streaming…" : "working…") : "send"}
+              </button>
+              <button type="button" onClick={stop} disabled={!busy} className="btn px-4 py-2">
+                stop
+              </button>
+              <button type="button" onClick={clearChat} disabled={busy || (messages.length === 0 && !output)} className="btn px-4 py-2">
+                clear
+              </button>
+            </div>
           </div>
         </section>
       </main>

@@ -66,8 +66,12 @@ async function request(path: string, init: RequestInit = {}, auth: AuthKind = "g
 
 export interface ThermalGpu {
   index: number;
+  name?: string | null;
   temperature_c: number | null;
   fan_speed_percent: number | null;
+  utilization_percent?: number | null;
+  vram_total_bytes?: number | null;
+  vram_used_bytes?: number | null;
 }
 
 export interface Thermal {
@@ -90,8 +94,10 @@ export interface TelemetrySample {
     cpu_fan_rpm?: number | null;
     gpus?: {
       index?: number;
+      name?: string | null;
       temperature_c?: number | null;
       fan_speed_percent?: number | null;
+      utilization_percent?: number | null;
       vram_total_bytes?: number | null;
       vram_used_bytes?: number | null;
     }[];
@@ -285,6 +291,67 @@ export async function agentCompletion(
   }
   buffer += decoder.decode();
   if (buffer) handle(buffer);
+}
+
+export type RunMode = "automatic" | "direct" | "swarm" | "consensus" | "resource-saver";
+
+export interface OrchestratorStatus {
+  enabled: boolean;
+  mode: string;
+  active_workflows: number;
+  current_task: string | null;
+  agents: string[];
+  consensus: string | null;
+  circuit_breakers: { key: string; state: string; reason?: string | null }[];
+  gpus: {
+    index: number;
+    name?: string | null;
+    vram_total?: number | null;
+    vram_used?: number | null;
+    utilization?: number | null;
+    temperature_c?: number | null;
+    hot?: boolean;
+  }[];
+}
+
+export interface WorkflowView {
+  id: string;
+  status: string;
+  final_text: string;
+  error: string | null;
+  consensus: { verdict: string; summary: string; security_veto: boolean; escalation: boolean; automatic: boolean } | null;
+  nodes: {
+    id: string;
+    role: string;
+    state: string;
+    model: string | null;
+    gpu_index: number | null;
+    placement: string;
+    verdict: string | null;
+    error: string | null;
+  }[];
+}
+
+export async function orchestratorStatus(): Promise<OrchestratorStatus> {
+  return (await request("/orchestrator/status")).json();
+}
+
+export async function submitTask(
+  body: { id: string; prompt: string; mode: RunMode; model?: string },
+  signal?: AbortSignal,
+): Promise<WorkflowView> {
+  return (
+    await request("/orchestrator/tasks", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    })
+  ).json();
+}
+
+export async function cancelTask(id: string): Promise<void> {
+  await request(`/orchestrator/tasks/${encodeURIComponent(id)}/cancel`, { method: "POST" });
 }
 
 export async function listOllamaModels(): Promise<string[]> {

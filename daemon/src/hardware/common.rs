@@ -103,15 +103,12 @@ fn probe_windows_gpu() -> Vec<GpuInfo> {
             index: i as u32,
             vendor,
             name: Some(name),
-            vram_used_bytes: None,
             vram_total_bytes: adapter_ram,
-            utilization_percent: None,
-            temperature_c: None,
-            fan_speed_percent: None,
             memory_type: entry
                 .get("VideoMemoryType")
                 .and_then(|v| v.as_str())
                 .map(|s| if s.contains("Dedicated") { "discrete".into() } else { "unified".into() }),
+            ..GpuInfo::default()
         });
     }
     out
@@ -122,7 +119,7 @@ fn probe_linux_gpu() -> Vec<GpuInfo> {
     let mut out = Vec::new();
     // NVIDIA via nvidia-smi
     if let Ok(o) = std::process::Command::new("nvidia-smi")
-        .args(["--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu,fan.speed", "--format=csv,noheader,nounits"])
+        .args(["--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu,temperature.gpu,fan.speed,power.draw,power.limit,driver_version", "--format=csv,noheader,nounits"])
         .output()
         && o.status.success()
     {
@@ -172,12 +169,9 @@ fn probe_macos_gpu() -> Vec<GpuInfo> {
                         index: i as u32,
                         vendor: GpuVendor::Apple,
                         name: Some(name),
-                        vram_used_bytes: None,
                         vram_total_bytes: vram,
-                        utilization_percent: None,
-                        temperature_c: None,
-                        fan_speed_percent: None,
                         memory_type: Some("unified".into()),
+                        ..GpuInfo::default()
                     });
                 }
             }
@@ -186,9 +180,11 @@ fn probe_macos_gpu() -> Vec<GpuInfo> {
     out
 }
 
-/// One `nvidia-smi` CSV row: index, name, memory.used, memory.total,
-/// utilization.gpu, temperature.gpu, and optional fan.speed. Missing or
-/// `N/A` cells stay unset.
+/// One `nvidia-smi` CSV row.
+///
+/// The current probe asks for index, uuid, name, memory, utilization,
+/// temperature, fan, power, power limit, and driver. Older rows without a
+/// UUID still parse. Missing or `N/A` cells stay unset.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 fn parse_nvidia_smi_line(line: &str, fallback_index: u32) -> Option<GpuInfo> {
     let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
@@ -196,16 +192,51 @@ fn parse_nvidia_smi_line(line: &str, fallback_index: u32) -> Option<GpuInfo> {
         return None;
     }
     let index = parts[0].parse::<u32>().unwrap_or(fallback_index);
+    let extended = parts.get(1).is_some_and(|value| value.starts_with("GPU-"));
+    let (uuid, name, used, total, util, temp, fan, power, limit, driver) = if extended {
+        if parts.len() < 7 {
+            return None;
+        }
+        (
+            Some(parts[1].to_string()),
+            parts[2],
+            parts[3],
+            parts[4],
+            parts[5],
+            parts[6],
+            parts.get(7).copied(),
+            parts.get(8).copied(),
+            parts.get(9).copied(),
+            parts.get(10).copied(),
+        )
+    } else {
+        (
+            None,
+            parts[1],
+            parts[2],
+            parts[3],
+            parts[4],
+            parts[5],
+            parts.get(6).copied(),
+            None,
+            None,
+            None,
+        )
+    };
     Some(GpuInfo {
         index,
         vendor: GpuVendor::Nvidia,
-        name: Some(parts[1].to_string()),
-        vram_used_bytes: parts[2].parse::<u64>().ok().map(|m| m * 1024 * 1024),
-        vram_total_bytes: parts[3].parse::<u64>().ok().map(|m| m * 1024 * 1024),
-        utilization_percent: parse_metric(parts[4]),
-        temperature_c: parse_metric(parts[5]),
-        fan_speed_percent: parts.get(6).copied().and_then(parse_metric),
+        name: Some(name.to_string()),
+        vram_used_bytes: used.parse::<u64>().ok().map(|m| m * 1024 * 1024),
+        vram_total_bytes: total.parse::<u64>().ok().map(|m| m * 1024 * 1024),
+        utilization_percent: parse_metric(util),
+        temperature_c: parse_metric(temp),
+        fan_speed_percent: fan.and_then(parse_metric),
         memory_type: Some("discrete".into()),
+        uuid,
+        power_watts: power.and_then(parse_metric),
+        power_limit_watts: limit.and_then(parse_metric),
+        driver: driver.map(str::to_string).filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("n/a")),
     })
 }
 
@@ -310,6 +341,18 @@ mod tests {
         assert_eq!(gpu.temperature_c, Some(32.0));
         assert_eq!(gpu.fan_speed_percent, Some(48.0));
         assert_eq!(gpu.vram_total_bytes, Some(8192 * 1024 * 1024));
+        assert!(gpu.uuid.is_none());
+        let dual = parse_nvidia_smi_line(
+            "1, GPU-abc, NVIDIA GeForce RTX 3050, 512, 6144, 10, 70, 40, 45, 70, 550.54",
+            0,
+        )
+        .unwrap();
+        assert_eq!(dual.index, 1);
+        assert_eq!(dual.uuid.as_deref(), Some("GPU-abc"));
+        assert_eq!(dual.power_watts, Some(45.0));
+        assert_eq!(dual.power_limit_watts, Some(70.0));
+        assert_eq!(dual.driver.as_deref(), Some("550.54"));
+        assert_eq!(dual.vram_total_bytes, Some(6144 * 1024 * 1024));
         let stopped = parse_nvidia_smi_line("1, NVIDIA GeForce RTX 3050, 0, 8192, 0, 28, 0", 0).unwrap();
         assert_eq!(stopped.fan_speed_percent, Some(0.0));
         let missing = parse_nvidia_smi_line("2, NVIDIA GeForce RTX 3050, 0, 8192, 0, 28, [N/A]", 0).unwrap();

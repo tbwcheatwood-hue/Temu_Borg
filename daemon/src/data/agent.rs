@@ -136,9 +136,9 @@ pub async fn run(state: GatewayState, mut body: Value) -> Response {
     .into_response()
 }
 
-struct Resolved {
-    kind: InferKind,
-    name: String,
+pub(crate) struct Resolved {
+    pub(crate) kind: InferKind,
+    pub(crate) name: String,
     guard: Option<ActiveModel>,
 }
 
@@ -154,7 +154,7 @@ impl Drop for ActiveModel {
     }
 }
 
-async fn resolve(state: &GatewayState, backend: &str, model: &str, requested_base: Option<&str>) -> Result<Resolved, Response> {
+pub(crate) async fn resolve(state: &GatewayState, backend: &str, model: &str, requested_base: Option<&str>) -> Result<Resolved, Response> {
     match backend {
         "ollama" => Ok(Resolved {
             kind: InferKind::Ollama { base: state.tools.ollama_base().trim_end_matches('/').to_string() },

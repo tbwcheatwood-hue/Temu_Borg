@@ -12,7 +12,9 @@ pub fn assisted_instructions(tools: &[Value]) -> String {
          Shape: {\"tool\":\"<name>\",\"arguments\":{...}}\n\
          When the task is finished, reply with {\"tool\":\"finish\",\"arguments\":{\"summary\":\"what you changed and how you checked it\"}}.\n\
          If you cannot finish, use finish anyway and say why in the summary.\n\
-         Do not wrap the JSON in markdown.\n\n\
+         Do not wrap the JSON in markdown.\n\
+         A message that starts with [TOOL RESULT] is the real output of a tool that already ran. Use that output. Do not claim a tool ran unless that message is in the conversation. Do not write the words [TOOL RESULT] into a file.\n\
+         Install Python packages in a virtualenv inside the workspace (`.venv`) and run programs with `.venv/bin/python`. System pip may refuse a system-wide install.\n\n\
          Available tools:\n",
     );
     for tool in tools {
@@ -24,7 +26,9 @@ pub fn assisted_instructions(tools: &[Value]) -> String {
 
 pub fn native_instructions() -> &'static str {
     "You can call the provided tools to inspect files, change files, and run commands in the workspace. \
-     Use the tool API rather than describing a call in prose. When the task is done, stop calling tools and summarize what you verified."
+     Use the tool API rather than describing a call in prose. A tool result in the conversation is the real output of a call that already ran; do not invent a result or repeat the same call. \
+     Install Python packages in a virtualenv inside the workspace (`.venv`) and run programs with `.venv/bin/python`. System pip may refuse a system-wide install. \
+     When the task is done, stop calling tools and summarize only what a tool result showed."
 }
 
 pub fn tool_result_message(name: &str, output: &str, ok: bool) -> Value {

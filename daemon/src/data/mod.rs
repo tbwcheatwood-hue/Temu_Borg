@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod gateway;
 pub mod limit;
+pub mod orchestrate;
 pub mod routing;
 pub mod streaming;
 

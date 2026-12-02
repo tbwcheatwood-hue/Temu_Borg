@@ -26,6 +26,7 @@ This is the LM Studio Native LAN AI Swarm & Node Orchestrator.
 - `daemon/src/mcp/` — MCP catalog and stdio/HTTP client.
 - `daemon/src/telemetry.rs` — WebSocket fan-out. Publishing does not block inference.
 - `daemon/src/llama.rs` — optional llama.cpp server and RPC planning. Off unless configured, and never claimed as LM Studio.
+- `daemon/src/orchestrator/` — task planning, DAG execution, per-GPU admission, judge consensus, and circuit breakers. It calls the existing gateway router. It does not discover peers or open a second port.
 
 ## Non-negotiable constraints
 

@@ -212,6 +212,8 @@ pub async fn run_command(policy: &SandboxPolicy, command: &str) -> Result<String
     }
     command_allowed(command)?;
     let root = std::fs::canonicalize(&policy.root).map_err(|e| format!("workspace unavailable: {e}"))?;
+    let tmp = root.join(".tmp");
+    std::fs::create_dir_all(&tmp).map_err(|e| format!("workspace temp dir: {e}"))?;
     let mut cmd = if policy.bwrap && which_bwrap() {
         bubblewrap(&root, command)?
     } else {
@@ -219,6 +221,7 @@ pub async fn run_command(policy: &SandboxPolicy, command: &str) -> Result<String
         cmd.arg("-c").arg(command);
         cmd.current_dir(&root);
         cmd.env("HOME", &root);
+        cmd.env("TMPDIR", &tmp);
         cmd.env("PYTHONUNBUFFERED", "1");
         cmd
     };
@@ -298,6 +301,7 @@ fn bubblewrap(root: &Path, command: &str) -> Result<tokio::process::Command, Str
     cmd.arg("--setenv").arg("PATH").arg("/usr/local/bin:/usr/bin:/bin");
     cmd.arg("--setenv").arg("LANG").arg("C.UTF-8");
     cmd.arg("--setenv").arg("LC_ALL").arg("C.UTF-8");
+    cmd.arg("--setenv").arg("TMPDIR").arg("/work/.tmp");
     cmd.arg("--setenv").arg("PYTHONUNBUFFERED").arg("1");
     cmd.arg("--setenv").arg("PIP_DISABLE_PIP_VERSION_CHECK").arg("1");
     // Non-login shell: `bash -l` runs host profile scripts that expect sockets
@@ -365,6 +369,8 @@ mod tests {
         };
         let out = run_command(&policy, "python3 -c 'print(40+2)'").await.unwrap();
         assert!(out.contains("42"), "{out}");
+        let tmp = run_command(&policy, "printf %s \"$TMPDIR\"").await.unwrap();
+        assert!(tmp.contains(".tmp"), "{tmp}");
         assert!(!out.contains("Failed to create stream fd"), "{out}");
         assert!(command_allowed("sudo reboot").is_err());
     }

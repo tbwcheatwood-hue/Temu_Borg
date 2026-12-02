@@ -364,12 +364,16 @@ fn clip(text: &str) -> String {
 }
 
 pub fn loopback_base(url: &str) -> bool {
-    let rest = url.trim().trim_end_matches('/');
-    let rest = rest.strip_prefix("https://").or_else(|| rest.strip_prefix("http://")).unwrap_or(rest);
-    let host = rest.split('/').next().unwrap_or("");
-    let host = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
-    let host = host.trim_matches(['[', ']']);
-    host == "127.0.0.1" || host == "localhost" || host == "::1"
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "::1"))
 }
 
 #[cfg(test)]
@@ -419,5 +423,6 @@ mod tests {
         assert!(pieces.contains("a.txt"));
         assert!(loopback_base("http://127.0.0.1:9"));
         assert!(!loopback_base("http://example.com"));
+        assert!(!loopback_base("http://127.0.0.1:9@evil.example/v1"));
     }
 }

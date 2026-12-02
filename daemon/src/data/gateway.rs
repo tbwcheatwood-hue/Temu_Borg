@@ -39,6 +39,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tower_http::trace::TraceLayer;
 
+#[path = "orch_http.rs"]
+mod orch_http;
+
 /// Error shape used for every API under `/api` except `/v1`.
 pub fn api_error(status: StatusCode, message: impl Into<String>) -> Response {
     (
@@ -79,6 +82,7 @@ pub struct GatewayState {
     pub probe_limiter: Arc<RateLimiter>,
     pub beacon: Arc<dyn Fn() -> Option<Beacon> + Send + Sync>,
     pub llama: Arc<LlamaRuntime>,
+    pub orchestrator: Arc<crate::orchestrator::Orchestrator>,
 }
 
 /// Optional llama.cpp process. Absent binaries leave this idle.
@@ -185,6 +189,16 @@ pub fn app(state: GatewayState) -> AxumRouter {
         .route("/v1/agent/completions", post(crate::data::agent::handle))
         .route("/v1/ollama/models", get(crate::data::agent::ollama_models))
         .route("/v1/embeddings", post(embeddings))
+        .route("/orchestrator/status", get(orch_http::status))
+        .route("/orchestrator/agents", get(orch_http::agents))
+        .route("/orchestrator/workflows", get(orch_http::list_workflows))
+        .route("/orchestrator/tasks", post(orch_http::submit_task))
+        .route("/orchestrator/tasks/{id}", get(orch_http::get_task))
+        .route("/orchestrator/tasks/{id}/cancel", post(orch_http::cancel_task))
+        .route("/orchestrator/consensus/{id}", get(orch_http::consensus))
+        .route("/orchestrator/circuit-breakers", get(orch_http::circuit_breakers))
+        .route("/orchestrator/gpus", get(orch_http::gpus))
+        .route("/orchestrator/metrics", get(orch_http::metrics))
         .layer(axum::middleware::from_fn_with_state(state.clone(), rate_limit))
         .layer(axum::middleware::from_fn_with_state(state.clone(), require_api_key));
     let admin: AxumRouter<GatewayState> = AxumRouter::new()
@@ -272,9 +286,15 @@ async fn rate_limit(State(state): State<GatewayState>, req: Request, next: Next)
 
 async fn telemetry_ws(
     ws: WebSocketUpgrade,
+    headers: axum::http::HeaderMap,
     State(state): State<GatewayState>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
+    let origin = headers.get(header::ORIGIN).and_then(|value| value.to_str().ok());
+    let host = headers.get(header::HOST).and_then(|value| value.to_str().ok());
+    if !crate::data::orchestrate::origin_allowed(origin, host) {
+        return openai_error(StatusCode::FORBIDDEN, "websocket origin is not local").into_response();
+    }
     // The key is not accepted in the URL. A query string is written into access logs.
     if q.contains_key("api_key") {
         return openai_error(
@@ -458,8 +478,12 @@ fn thermal_body(hw: Option<&crate::hardware::traits::HardwareSnapshot>) -> serde
         .map(|gpu| {
             serde_json::json!({
                 "index": gpu.index,
+                "name": gpu.name,
                 "temperature_c": gpu.temperature_c,
                 "fan_speed_percent": gpu.fan_speed_percent,
+                "utilization_percent": gpu.utilization_percent,
+                "vram_total_bytes": gpu.vram_total_bytes,
+                "vram_used_bytes": gpu.vram_used_bytes,
             })
         })
         .collect();
@@ -511,6 +535,17 @@ fn node_json(n: &crate::control::NodeInfo) -> serde_json::Value {
         "vram_used_bytes": n.hardware.as_ref().and_then(|hw| {
             hw.gpus.iter().max_by_key(|g| g.vram_total_bytes.unwrap_or(0)).and_then(|g| g.vram_used_bytes)
         }),
+        "gpus": n.hardware.as_ref().map(|hw| {
+            hw.gpus.iter().map(|gpu| serde_json::json!({
+                "index": gpu.index,
+                "name": gpu.name,
+                "uuid": gpu.uuid,
+                "vram_total_bytes": gpu.vram_total_bytes,
+                "vram_used_bytes": gpu.vram_used_bytes,
+                "utilization_percent": gpu.utilization_percent,
+                "temperature_c": gpu.temperature_c,
+            })).collect::<Vec<_>>()
+        }).unwrap_or_default(),
         "link_class": n.link.as_ref().filter(|l| l.error.is_none()).map(|l| link_class_name(l.class)),
         "rpc_port": n.rpc_port,
         "pending_address": n.pending_address.map(|(addr, _, _)| addr.to_string()),
@@ -606,6 +641,16 @@ async fn chat_completions(
 ) -> Response {
     if req.get("agent").and_then(|v| v.as_bool()).unwrap_or(false) {
         return crate::data::agent::run(state, req).await;
+    }
+    match orch_http::maybe_chat(&state, &mut req).await {
+        Ok(Some(response)) => return response,
+        Ok(None) => {}
+        Err(response) => return response,
+    }
+    // A client that sent `tools` executes those tools itself. Translate a
+    // text-only model reply into OpenAI tool_calls, and do not run them here.
+    if crate::tools::harness::client_tool_list(&req).is_some() {
+        return crate::tools::harness::handle(state, req).await;
     }
     match chat_completions_inner(&state, &mut req).await {
         Ok(response) => response,
