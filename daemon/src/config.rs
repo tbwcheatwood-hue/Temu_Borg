@@ -745,9 +745,27 @@ fn restrict_config_file(path: &Path) -> Result<()> {
         perms.set_mode(0o600);
         fs::set_permissions(path, perms).context("restricting config file to owner read/write")?;
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = path;
+        // ProgramData is readable by every local user. The file holds both API keys.
+        let user = std::env::var("USERNAME").context("reading USERNAME to restrict the config file")?;
+        let file = path.display().to_string();
+        let status = std::process::Command::new("icacls")
+            .args([
+                file.as_str(),
+                "/inheritance:r",
+                "/grant:r",
+                &format!("{user}:(R,W)"),
+                "/grant:r",
+                "SYSTEM:(R)",
+                "/grant:r",
+                "*S-1-5-32-544:(R)",
+            ])
+            .status()
+            .context("running icacls")?;
+        if !status.success() {
+            anyhow::bail!("icacls could not restrict {}", path.display());
+        }
     }
     Ok(())
 }

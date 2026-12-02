@@ -278,12 +278,37 @@ fn which_bwrap() -> bool {
     std::path::Path::new("/usr/bin/bwrap").exists() || std::path::Path::new("/bin/bwrap").exists()
 }
 
-fn bash() -> &'static str {
-    if Path::new("/bin/bash").exists() {
-        "/bin/bash"
-    } else {
-        "bash"
+fn bash() -> String {
+    if Path::new("/bin/bash").is_file() {
+        return "/bin/bash".to_string();
     }
+    if let Some(found) = program_on_path("bash") {
+        return found;
+    }
+    for candidate in [
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files\Git\usr\bin\bash.exe",
+    ] {
+        if Path::new(candidate).is_file() {
+            return candidate.to_string();
+        }
+    }
+    "bash".to_string()
+}
+
+fn program_on_path(name: &str) -> Option<String> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let plain = dir.join(name);
+        if plain.is_file() {
+            return Some(plain.display().to_string());
+        }
+        let exe = dir.join(format!("{name}.exe"));
+        if exe.is_file() {
+            return Some(exe.display().to_string());
+        }
+    }
+    None
 }
 
 const BWRAP_LEAD: &[&str] = &["--die-with-parent", "--unshare-pid", "--proc", "/proc"];

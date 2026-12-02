@@ -54,91 +54,136 @@ impl HardwareAdapter for CommonHardwareAdapter {
 
 /// Best-effort GPU probe. Returns empty vec when no vendor tooling is available.
 fn probe_gpus() -> Vec<GpuInfo> {
-    let mut out: Vec<GpuInfo> = Vec::new();
-    // Platform-specific probes are attempted below; failures are silent.
+    #[allow(unused_mut)]
+    let mut out = probe_nvidia_smi();
     #[cfg(target_os = "windows")]
-    {
-        out.extend(probe_windows_gpu());
-    }
+    merge_unnamed(&mut out, probe_windows_cim());
     #[cfg(target_os = "linux")]
     {
-        out.extend(probe_linux_gpu());
+        // rocm-smi text is not parsed. A failed or empty NVIDIA probe stays empty
+        // rather than inventing an AMD card from an unparsed listing.
+        let _ = std::process::Command::new("rocm-smi")
+            .args(["--showproductname", "--showmeminfo", "vram", "--showuse", "--showtemp"])
+            .output();
     }
     #[cfg(target_os = "macos")]
-    {
+    if out.is_empty() {
         out.extend(probe_macos_gpu());
     }
     out
 }
 
-#[cfg(target_os = "windows")]
-fn probe_windows_gpu() -> Vec<GpuInfo> {
-    // Attempt WMI/CIM query via PowerShell. Falls back to empty on failure.
-    let output = std::process::Command::new("powershell")
+/// `nvidia-smi` is the VRAM source on Windows and Linux. A missing driver tool
+/// is an empty list, not an error.
+fn probe_nvidia_smi() -> Vec<GpuInfo> {
+    let Ok(output) = std::process::Command::new("nvidia-smi")
         .args([
-            "-NoProfile",
-            "-Command",
-            "Get-CimInstance Win32_VideoController | Select-Object Name, VideoProcessor, AdapterRAM, VideoMemoryType | ConvertTo-Json",
+            "--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu,temperature.gpu,fan.speed,power.draw,power.limit,driver_version",
+            "--format=csv,noheader,nounits",
         ])
-        .output();
-    let Ok(output) = output else {
-        return vec![];
+        .output()
+    else {
+        return Vec::new();
     };
     if !output.status.success() {
-        return vec![];
+        return Vec::new();
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return vec![];
-    };
-    let arr = match val {
-        serde_json::Value::Array(a) => a,
-        _ => return vec![],
-    };
-    let mut out: Vec<GpuInfo> = Vec::new();
-    for (i, entry) in arr.into_iter().enumerate() {
-        let name = entry.get("Name").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
-        let adapter_ram = entry.get("AdapterRAM").and_then(|v| v.as_u64());
-        let vendor = guess_vendor(&name);
-        out.push(GpuInfo {
-            index: i as u32,
-            vendor,
-            name: Some(name),
-            vram_total_bytes: adapter_ram,
-            memory_type: entry
-                .get("VideoMemoryType")
-                .and_then(|v| v.as_str())
-                .map(|s| if s.contains("Dedicated") { "discrete".into() } else { "unified".into() }),
-            ..GpuInfo::default()
-        });
-    }
-    out
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| parse_nvidia_smi_line(line, i as u32))
+        .collect()
 }
 
-#[cfg(target_os = "linux")]
-fn probe_linux_gpu() -> Vec<GpuInfo> {
-    let mut out = Vec::new();
-    // NVIDIA via nvidia-smi
-    if let Ok(o) = std::process::Command::new("nvidia-smi")
-        .args(["--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu,temperature.gpu,fan.speed,power.draw,power.limit,driver_version", "--format=csv,noheader,nounits"])
-        .output()
-        && o.status.success()
-    {
-        for (i, line) in String::from_utf8_lossy(&o.stdout).lines().enumerate() {
-            if let Some(gpu) = parse_nvidia_smi_line(line, i as u32) {
-                out.push(gpu);
-            }
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn merge_unnamed(into: &mut Vec<GpuInfo>, extra: Vec<GpuInfo>) {
+    for mut gpu in extra {
+        let name = gpu.name.clone().unwrap_or_default();
+        let seen = into.iter().any(|have| {
+            have.name.as_deref().unwrap_or("").eq_ignore_ascii_case(&name) && !name.is_empty()
+        });
+        if seen {
+            continue;
         }
+        gpu.index = into.len() as u32;
+        into.push(gpu);
     }
-    // AMD via rocm-smi
-    if let Ok(o) = std::process::Command::new("rocm-smi")
-        .args(["--showproductname", "--showmeminfo vram", "--showuse", "--showtemp"])
+}
+
+#[cfg(target_os = "windows")]
+fn probe_windows_cim() -> Vec<GpuInfo> {
+    // One video controller makes ConvertTo-Json emit an object. An array is
+    // only produced when Windows has two or more controllers.
+    let Ok(output) = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-CimInstance Win32_VideoController | Select-Object Name, AdapterRAM | ConvertTo-Json -Compress",
+        ])
         .output()
-        && o.status.success() {
-            // rocm-smi output is text; best-effort parse, mark unknown on failure.
-            // Intentionally left unparsed to avoid fabricating values.
-        }
-    out
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    gpus_from_cim_json(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// CIM is the fallback when `nvidia-smi` is absent. `AdapterRAM` is a uint32,
+/// so cards with 4 GiB or more wrap; those values are discarded instead of
+/// reported as capacity.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn gpus_from_cim_json(text: &str) -> Vec<GpuInfo> {
+    let text = text.trim().trim_start_matches('\u{feff}');
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    let entries = match value {
+        serde_json::Value::Array(items) => items,
+        serde_json::Value::Object(_) => vec![value],
+        _ => return Vec::new(),
+    };
+    entries
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let name = entry.get("Name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let vendor = guess_vendor(&name);
+            Some(GpuInfo {
+                index: index as u32,
+                vendor,
+                name: Some(name),
+                vram_total_bytes: cim_adapter_ram_bytes(entry.get("AdapterRAM")),
+                memory_type: match vendor {
+                    GpuVendor::Nvidia | GpuVendor::Amd => Some("discrete".into()),
+                    GpuVendor::Intel | GpuVendor::Apple => Some("unified".into()),
+                    GpuVendor::Unknown => None,
+                },
+                ..GpuInfo::default()
+            })
+        })
+        .collect()
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn cim_adapter_ram_bytes(value: Option<&serde_json::Value>) -> Option<u64> {
+    let value = value?;
+    let bytes = value.as_u64().or_else(|| value.as_i64().and_then(|n| u64::try_from(n).ok()))?;
+    // Win32_VideoController.AdapterRAM saturates near 4 GiB. 0xFFF00000 is the
+    // usual wrapped reading for an 8 GiB card such as an RTX 3050.
+    if bytes == 0 || bytes >= 0xF000_0000 {
+        None
+    } else {
+        Some(bytes)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -360,6 +405,51 @@ mod tests {
         assert_eq!(missing.temperature_c, Some(28.0));
         assert_eq!(missing.fan_speed_percent, None);
         assert!(parse_nvidia_smi_line("short, row", 0).is_none());
+    }
+
+    #[test]
+    fn one_cim_gpu_object_is_kept_and_a_wrapped_adapter_ram_is_not_capacity() {
+        let one = gpus_from_cim_json(
+            r#"{"Name":"NVIDIA GeForce RTX 3050","AdapterRAM":4293918720,"VideoMemoryType":2}"#,
+        );
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].index, 0);
+        assert_eq!(one[0].vendor, GpuVendor::Nvidia);
+        assert_eq!(one[0].name.as_deref(), Some("NVIDIA GeForce RTX 3050"));
+        assert_eq!(one[0].vram_total_bytes, None);
+        assert_eq!(one[0].memory_type.as_deref(), Some("discrete"));
+
+        let two = gpus_from_cim_json(
+            r#"[{"Name":"Intel(R) UHD Graphics","AdapterRAM":1073741824},{"Name":"NVIDIA GeForce RTX 3050 Laptop GPU","AdapterRAM":-1024}]"#,
+        );
+        assert_eq!(two.len(), 2);
+        assert_eq!(two[0].vendor, GpuVendor::Intel);
+        assert_eq!(two[0].vram_total_bytes, Some(1_073_741_824));
+        assert_eq!(two[0].memory_type.as_deref(), Some("unified"));
+        assert_eq!(two[1].vendor, GpuVendor::Nvidia);
+        assert_eq!(two[1].vram_total_bytes, None);
+        assert!(gpus_from_cim_json("").is_empty());
+        assert!(gpus_from_cim_json("not json").is_empty());
+    }
+
+    #[test]
+    fn cim_does_not_duplicate_a_card_nvidia_smi_already_reported() {
+        let mut out = vec![GpuInfo {
+            index: 0,
+            vendor: GpuVendor::Nvidia,
+            name: Some("NVIDIA GeForce RTX 3050".into()),
+            vram_total_bytes: Some(8 * 1024 * 1024 * 1024),
+            ..GpuInfo::default()
+        }];
+        let cim = gpus_from_cim_json(
+            r#"[{"Name":"NVIDIA GeForce RTX 3050","AdapterRAM":4293918720},{"Name":"Intel(R) UHD Graphics","AdapterRAM":1073741824}]"#,
+        );
+        merge_unnamed(&mut out, cim);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].index, 0);
+        assert_eq!(out[0].vram_total_bytes, Some(8 * 1024 * 1024 * 1024));
+        assert_eq!(out[1].vendor, GpuVendor::Intel);
+        assert_eq!(out[1].index, 1);
     }
 
     #[test]

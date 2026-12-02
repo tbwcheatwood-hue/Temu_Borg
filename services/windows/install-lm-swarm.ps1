@@ -40,11 +40,8 @@ Build it on Windows first (cargo build --release). A Windows build needs the Win
 "@
 }
 
-# Stop/remove existing service if present
 if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
   Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
-  & $WinswExe stop --force
-  & $WinswExe uninstall --force
 }
 
 # Create directories
@@ -64,7 +61,7 @@ $xml = @"
   <name>$DisplayName</name>
   <description>LM Studio native LAN AI swarm node daemon and OpenAI-compatible gateway.</description>
   <executable>$InstallDir\lm-swarm.exe</executable>
-  <arguments>--config $ConfigPath --data-dir $DataDir</arguments>
+  <arguments>--config "$ConfigPath" --data-dir "$DataDir"</arguments>
   <workingdirectory>$InstallDir</workingdirectory>
   <logmode>rotate</logmode>
   <logpath>$DataDir</logpath>
@@ -74,11 +71,22 @@ $xml = @"
 </service>
 "@
 
-Set-Content -Path "$InstallDir\lm-swarm-service.xml" -Value $xml -Encoding UTF8
+# WinSW loads the XML that shares its own file name. The daemon is already
+# lm-swarm.exe, so the wrapper has to use a different name.
+$serviceExe = Join-Path $InstallDir "lm-swarm-service.exe"
+Copy-Item -LiteralPath $WinswExe -Destination $serviceExe -Force
+$utf8 = New-Object System.Text.UTF8Encoding $false
+[System.IO.File]::WriteAllText((Join-Path $InstallDir "lm-swarm-service.xml"), $xml.TrimStart(), $utf8)
 
-# Install & start
-& $WinswExe install
-& $WinswExe start
+if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
+  & $serviceExe stop
+  & $serviceExe uninstall
+}
+
+& $serviceExe install
+if ($LASTEXITCODE -ne 0) { throw "WinSW install failed with exit $LASTEXITCODE" }
+& $serviceExe start
+if ($LASTEXITCODE -ne 0) { throw "WinSW start failed with exit $LASTEXITCODE" }
 
 Write-Host "Installed $ServiceName. Gateway: http://localhost:8080/v1" -ForegroundColor Green
 Write-Host "Config: $ConfigPath" -ForegroundColor Green
