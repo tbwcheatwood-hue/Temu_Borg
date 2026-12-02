@@ -6,6 +6,7 @@ import {
   formatGb,
   formatTemp,
   formatFan,
+  vramPercent,
   getAdminKey,
   listNodes,
   setTrust,
@@ -84,7 +85,7 @@ export function NodeManagement() {
                     <span className="ml-auto text-muted">{n.trust}</span>
                   </div>
                   <div className="mt-1 text-[11px] text-muted">
-                    {formatGb(n.vram_used_bytes)}/{formatGb(n.vram_total_bytes)}
+                    VRAM {vramPercent(n.vram_used_bytes, n.vram_total_bytes)} ({formatGb(n.vram_used_bytes)}/{formatGb(n.vram_total_bytes)})
                     {n.link_class ? ` · ${n.link_class}` : ""}
                   </div>
                   {n.pending_address && (

@@ -507,7 +507,7 @@ export async function chatCompletion(
 
 export function formatGb(bytes: number | null | undefined): string {
   if (bytes == null || Number.isNaN(bytes)) return "—";
-  const hundredths = Math.ceil((bytes * 100) / 1024 ** 3);
+  const hundredths = Math.round((bytes * 100) / 1024 ** 3);
   return `${(hundredths / 100).toFixed(2)}gb`;
 }
 
@@ -520,5 +520,10 @@ export function formatFan(rpm: number | null | undefined, percent: number | null
   if (rpm != null && !Number.isNaN(rpm)) return `${Math.round(rpm)} rpm`;
   if (percent != null && !Number.isNaN(percent)) return `${Math.round(percent)}%`;
   return "—";
+}
+
+export function vramPercent(used: number | null | undefined, total: number | null | undefined): string {
+  if (used == null || total == null || total === 0 || Number.isNaN(used) || Number.isNaN(total)) return "—";
+  return `${Math.round((used / total) * 100)}%`;
 }
 

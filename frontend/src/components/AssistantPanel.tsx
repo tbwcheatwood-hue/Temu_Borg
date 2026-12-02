@@ -66,10 +66,15 @@ function formatFan(rpm: number | null | undefined, percent: number | null | unde
 export { formatFan };
 function formatGb(bytes: number | null | undefined): string {
   if (bytes == null || Number.isNaN(bytes)) return "—";
-  const hundredths = Math.ceil((bytes * 100) / 1024 ** 3);
+  const hundredths = Math.round((bytes * 100) / 1024 ** 3);
   return `${(hundredths / 100).toFixed(2)}gb`;
 }
 export { formatGb };
+function vramPercent(used: number | null | undefined, total: number | null | undefined): string {
+  if (used == null || total == null || total === 0 || Number.isNaN(used) || Number.isNaN(total)) return "—";
+  return `${Math.round((used / total) * 100)}%`;
+}
+export { vramPercent };
 function thermalFromSample(frame: TelemetrySample): Thermal | null {
   const hw = frame.hardware;
   if (!hw) return null;

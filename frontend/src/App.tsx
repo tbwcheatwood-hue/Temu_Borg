@@ -25,7 +25,7 @@ import { FileExplorer } from "./components/FileExplorer";
 import { NodeManagement } from "./components/NodeManagement";
 import { EditorArea } from "./components/EditorArea";
 import { TerminalPanel } from "./components/TerminalPanel";
-import { AssistantPanel, formatGb, formatTemp, formatFan } from "./components/AssistantPanel";
+import { AssistantPanel, formatGb, formatTemp, formatFan, vramPercent } from "./components/AssistantPanel";
 
 const SIDEBAR_MIN = 15;
 const SIDEBAR_MAX = 50;
@@ -258,7 +258,7 @@ export default function App() {
                     label={`GPU${gpu.index}`}
                     temp={formatTemp(gpu.temperature_c)}
                     fan={formatFan(null, gpu.fan_speed_percent)}
-                    detail={`${gpu.utilization_percent == null ? "—" : `${Math.round(gpu.utilization_percent)}%`} · ${formatGb(gpu.vram_used_bytes)}/${formatGb(gpu.vram_total_bytes)}`}
+                    detail={`GPU ${gpu.utilization_percent == null ? "—" : `${Math.round(gpu.utilization_percent)}%`} · VRAM ${vramPercent(gpu.vram_used_bytes, gpu.vram_total_bytes)} (${formatGb(gpu.vram_used_bytes)}/${formatGb(gpu.vram_total_bytes)})`}
                   />
                 ))}
               </>
