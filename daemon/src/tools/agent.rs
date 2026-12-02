@@ -37,6 +37,9 @@ pub struct AgentRequest {
     pub temperature: Option<f64>,
     pub max_tokens: Option<u64>,
     pub timeout: Duration,
+    /// When true, the task requires a verified tool artifact (QR, file, etc.).
+    /// The loop will not accept a text-only answer when no tool has been called.
+    pub need_artifact: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -142,7 +145,9 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
         match protocol {
             Protocol::Native => match native_step(&model_turn, turn) {
                 NativeStep::Answer(text) => {
-                    if tool_calls_used == 0 && bad_format < limits.max_format_retries {
+                    let can_retry = tool_calls_used == 0
+                        && (!request.need_artifact || bad_format < limits.max_format_retries);
+                    if can_retry {
                         bad_format += 1;
                         messages.push(json!({"role":"assistant","content": text}));
                         if matches!(request.protocol, ProtocolChoice::Fixed(Protocol::Native)) {
@@ -156,6 +161,12 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
                             .send(AgentEvent::Error { message: "reply did not call a tool; asking the model to retry".into() })
                             .await;
                         continue;
+                    }
+                    if request.need_artifact && tool_calls_used == 0 {
+                        let message: String = "task requires a tool artifact but the model would not call a tool".into();
+                        let _ = events.send(AgentEvent::Error { message: message.clone() }).await;
+                        final_text = message;
+                        break;
                     }
                     if hold_finish(&mut messages, &mut finish_rejects, limits.max_format_retries, &text, &text, true, &request.workspace, &outcomes, &events).await {
                         continue;
@@ -284,6 +295,12 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
                     }
                     bad_format += 1;
                     if bad_format > limits.max_format_retries || model_turn.truncated {
+                    if request.need_artifact && tool_calls_used == 0 {
+                        let message: String = "task requires a tool artifact but the model would not call a tool".into();
+                        let _ = events.send(AgentEvent::Error { message: message.clone() }).await;
+                        final_text = message;
+                        break;
+                    }
                         final_text = if model_turn.content.trim().is_empty() {
                             "model stopped without a tool call".into()
                         } else {
@@ -802,6 +819,7 @@ mod tests {
             temperature: Some(0.0),
             max_tokens: Some(128),
             timeout: std::time::Duration::from_secs(10),
+            need_artifact: false,
         };
         run(&service, request, tx).await;
         let text = std::fs::read_to_string(root.path().join("job/hello.txt")).unwrap();
@@ -866,6 +884,7 @@ mod tests {
             temperature: Some(0.0),
             max_tokens: Some(128),
             timeout: std::time::Duration::from_secs(10),
+            need_artifact: false,
         };
         run(&service, request, tx).await;
         let text = std::fs::read_to_string(root.path().join("job/note.txt")).unwrap();
@@ -912,6 +931,7 @@ mod tests {
             temperature: Some(0.0),
             max_tokens: Some(32),
             timeout: std::time::Duration::from_secs(30),
+            need_artifact: false,
         };
         let task = tokio::spawn(async move { run(&service, request, tx).await });
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -999,6 +1019,7 @@ mod tests {
             temperature: Some(0.0),
             max_tokens: Some(128),
             timeout: std::time::Duration::from_secs(10),
+            need_artifact: false,
         };
         run(&service, request, tx).await;
         assert_eq!(std::fs::read_to_string(root.path().join("job/hello.txt")).unwrap(), "hello");
@@ -1061,6 +1082,7 @@ mod tests {
             temperature: Some(0.0),
             max_tokens: Some(64),
             timeout: std::time::Duration::from_secs(10),
+            need_artifact: false,
         };
         run(&service, request, tx).await;
         let mut saw = false;

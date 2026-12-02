@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tracing::warn;
 
 pub async fn handle(State(state): State<GatewayState>, Json(body): Json<Value>) -> Response {
     run(state, body).await
@@ -78,6 +79,7 @@ pub async fn run(state: GatewayState, mut body: Value) -> Response {
         temperature,
         max_tokens,
         timeout: state.request_timeout,
+        need_artifact: false,
     };
     let (tx, rx) = mpsc::channel(128);
     let tools = Arc::clone(&state.tools);
@@ -180,18 +182,25 @@ pub(crate) async fn resolve(state: &GatewayState, backend: &str, model: &str, re
 
 async fn resolve_swarm(state: &GatewayState, model: &str) -> Result<Resolved, Response> {
     if let Some(plan) = state.llama.plan_for(model, &state.swarm) {
-        let argv = plan.argv.as_ref().ok_or_else(|| openai(StatusCode::SERVICE_UNAVAILABLE, plan.reason.clone()))?;
-        state.llama.ensure_started(argv).map_err(|e| openai(StatusCode::SERVICE_UNAVAILABLE, e))?;
-        return Ok(Resolved {
-            kind: InferKind::OpenAi { base: format!("http://127.0.0.1:{}", state.llama.listen_port) },
-            name: "llama.cpp".into(),
-            guard: None,
-        });
+        if let Some(argv) = plan.argv.as_ref() {
+            match state.llama.ensure_started(argv) {
+                Ok(()) => {
+                    return Ok(Resolved {
+                        kind: InferKind::OpenAi { base: format!("http://127.0.0.1:{}", state.llama.listen_port) },
+                        name: "llama.cpp".into(),
+                        guard: None,
+                    });
+                }
+                Err(e) => warn!(error = %e, "llama.cpp start failed for {model}, falling through to router"),
+            }
+        } else {
+            warn!(reason = %plan.reason, "llama.cpp plan has no argv for {model}, falling through to router");
+        }
     }
     let target = state.router.route(model).await.map_err(|e| openai(StatusCode::INTERNAL_SERVER_ERROR, format!("routing error: {e}")))?.ok_or_else(|| {
         openai(StatusCode::NOT_FOUND, format!("no trusted node has model '{model}'"))
     })?;
-    ensure_loaded(state, &target, model).await?;
+    ensure_loaded(state, &target, model).await.map_err(|_| openai(StatusCode::SERVICE_UNAVAILABLE, format!("model could not be loaded: {model}")))?;
     state.swarm.vram_broker().record_active_request(target.node_id, model.to_string());
     Ok(Resolved {
         kind: InferKind::OpenAi { base: target.inference_addr.trim_end_matches('/').trim_end_matches("/v1").to_string() },

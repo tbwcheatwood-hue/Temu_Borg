@@ -165,6 +165,7 @@ impl GatewayCompleter {
             temperature: Some(0.2),
             max_tokens: Some(u64::from(request.max_tokens)),
             timeout: self.state.request_timeout,
+            need_artifact: request.need_artifact,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let tools = std::sync::Arc::clone(&self.state.tools);
@@ -258,6 +259,39 @@ impl GatewayCompleter {
                 );
             }
         }
+        if request.artifact == Some(crate::orchestrator::types::ArtifactKind::File)
+            && request.need_artifact
+            && !evidence.iter().any(|tool| tool.verified && tool.name == "write_file")
+        {
+            let file_name = file_name_from_prompt(&request.prompt);
+            let call = crate::tools::format::ToolCall::new(
+                "orch-file",
+                "write_file",
+                serde_json::json!({"path": file_name, "content": request.prompt}),
+            );
+            let policy = self.state.tools.policy_for(&workspace);
+            let result = self.state.tools.execute(&policy, &call).await;
+            let artifact_path = result.output.lines().find_map(|line| line.strip_prefix("wrote ").map(str::trim).map(str::to_string));
+            let verified = result.ok && artifact_path.is_some();
+            let preview = preview_png(&workspace, artifact_path.as_deref());
+            evidence.push(ToolEvidence {
+                agent: request.role.as_str().into(),
+                id: result.id,
+                name: result.name,
+                status: if result.ok { "succeeded" } else { "failed" }.into(),
+                ok: result.ok,
+                output: result.output,
+                artifact_path: artifact_path.clone(),
+                verified,
+                preview,
+            });
+            if verified {
+                text = format!(
+                    "{text}\nwrite_file wrote {}",
+                    artifact_path.unwrap_or_else(|| "a file".into())
+                );
+            }
+        }
         if text.trim().is_empty() && evidence.is_empty() {
             return Err("model returned an empty completion".into());
         }
@@ -279,6 +313,24 @@ fn qr_payload(prompt: &str) -> String {
         }
     }
     trimmed.chars().take(200).collect()
+}
+
+fn file_name_from_prompt(prompt: &str) -> String {
+    // Derive a safe file name from the prompt: take the first meaningful
+    // token, strip punctuation, and append .txt. Falls back to "task.txt".
+    let candidate = prompt
+        .split_whitespace()
+        .find(|w| w.len() > 2 && !w.starts_with("http"))
+        .unwrap_or("task");
+    let clean: String = candidate
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if clean.is_empty() {
+        "task.txt".to_string()
+    } else {
+        format!("{}.txt", clean.chars().take(40).collect::<String>())
+    }
 }
 
 fn preview_png(workspace: &std::path::Path, relative: Option<&str>) -> Option<String> {
