@@ -5,6 +5,7 @@
 
 use crate::hardware::traits::{GpuInfo, GpuVendor, HardwareAdapter, HardwareSnapshot};
 use sysinfo::System;
+use tracing::warn;
 
 pub struct CommonHardwareAdapter;
 
@@ -83,9 +84,11 @@ fn probe_nvidia_smi() -> Vec<GpuInfo> {
         ])
         .output()
     else {
+        warn!("nvidia-smi not found or not executable; GPU telemetry will be unavailable");
         return Vec::new();
     };
     if !output.status.success() {
+        warn!("nvidia-smi exited with status {:?}; GPU telemetry will be unavailable", output.status);
         return Vec::new();
     }
     String::from_utf8_lossy(&output.stdout)
@@ -301,6 +304,7 @@ fn parse_metric(text: &str) -> Option<f32> {
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 fn cpu_thermal_from_hwmon(root: &std::path::Path) -> (Option<f32>, Option<u32>) {
     let Ok(entries) = std::fs::read_dir(root) else {
+        warn!("hwmon directory {:?} not readable; CPU temperature/fan telemetry will be unavailable", root);
         return (None, None);
     };
     let mut temperature = None;
@@ -338,17 +342,20 @@ fn labeled_millic(dir: &std::path::Path, want: &str) -> Option<f32> {
 }
 
 fn labeled_cpu_fan(dir: &std::path::Path) -> Option<u32> {
+    let mut first_fan = None;
     for i in 1..=8 {
         let Ok(label) = std::fs::read_to_string(dir.join(format!("fan{i}_label"))) else {
             continue;
         };
-        if !label.to_lowercase().contains("cpu") {
-            continue;
-        }
         let raw = std::fs::read_to_string(dir.join(format!("fan{i}_input"))).ok()?;
-        return raw.trim().parse().ok();
+        if first_fan.is_none() {
+            first_fan = raw.trim().parse().ok();
+        }
+        if label.to_lowercase().contains("cpu") {
+            return raw.trim().parse().ok();
+        }
     }
-    None
+    first_fan
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -483,7 +490,8 @@ mod tests {
         std::fs::write(board.join("fan1_label"), "System Fan\n").unwrap();
         let (temp, fan) = cpu_thermal_from_hwmon(&root);
         assert_eq!(temp, Some(45.75));
-        assert_eq!(fan, None);
+        // Falls back to the first fan when no fan is labeled "cpu".
+        assert_eq!(fan, Some(980));
         let _ = std::fs::remove_dir_all(&root);
     }
 
