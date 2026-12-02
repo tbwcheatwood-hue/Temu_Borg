@@ -105,7 +105,7 @@ Admin key. Body `{ "trust": "trusted" }` or `"revoked"`.
 
 ## POST /api/roles
 
-Admin key. Body `{ "role": "coder", "model": "<model id>" }`. Unknown models return 404. Chat can then use `swarm/coder`.
+Admin key. Body `{ "role": "coder", "model": "<model id>" }`. Unknown models return 404. Chat can then use `swarm/coder`. The assignment is stored and applied again after a restart, once that model is listed. Deleting the role removes the stored assignment, so a later model refresh does not put it back.
 
 ## DELETE /api/roles/{role}
 

@@ -410,13 +410,23 @@ async fn set_role(
     let registry = state.swarm.registry();
     let mut reg = registry.write().unwrap();
     match reg.assign_role(role, model) {
-        Ok(()) => axum::Json(serde_json::json!({ "role": role, "model": model })).into_response(),
+        Ok(()) => {
+            // Persist after the in-memory change so a failed write is visible
+            // and does not leave the two sources disagreeing silently.
+            if let Err(e) = state.swarm.store().set_model_role(role, Some(model)) {
+                tracing::error!("role assignment was not saved: {e}");
+            }
+            axum::Json(serde_json::json!({ "role": role, "model": model })).into_response()
+        }
         Err(message) => api_error(StatusCode::NOT_FOUND, message),
     }
 }
 
 async fn delete_role(State(state): State<GatewayState>, Path(role): Path<String>) -> Response {
     state.swarm.registry().write().unwrap().clear_role(&role);
+    if let Err(e) = state.swarm.store().set_model_role(&role, None) {
+        tracing::error!("role removal was not saved: {e}");
+    }
     axum::Json(serde_json::json!({ "cleared": role })).into_response()
 }
 
@@ -984,10 +994,14 @@ async fn node_status_handler(State(state): State<GatewayState>, req: Request) ->
         .into_iter()
         .collect();
     let gpus = state.hardware.snapshot().await.gpus;
+    // Report the card with the most free bytes, not the biggest card. On a
+    // host with two equal cards the largest-by-total pick is arbitrary, and a
+    // peer reading the busy one would be told the node is full.
     let (vram_total_bytes, vram_used) = gpus
         .iter()
-        .max_by_key(|g| g.vram_total_bytes.unwrap_or(0))
-        .map(|g| (g.vram_total_bytes.unwrap_or(0), g.vram_used_bytes.unwrap_or(0)))
+        .filter(|gpu| gpu.vram_total_bytes.is_some())
+        .max_by_key(|gpu| gpu.vram_total_bytes.unwrap_or(0).saturating_sub(gpu.vram_used_bytes.unwrap_or(0)))
+        .map(|gpu| (gpu.vram_total_bytes.unwrap_or(0), gpu.vram_used_bytes.unwrap_or(0)))
         .unwrap_or((0, 0));
     let status = NodeStatus {
         node_id: me.to_hex(),

@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -61,13 +61,13 @@ pub struct McpLaunch {
 }
 
 pub struct McpHost {
-    pub registry: McpRegistry,
+    pub registry: Arc<McpRegistry>,
     sessions: Mutex<HashMap<String, Arc<dyn McpSession>>>,
 }
 
 impl McpHost {
     pub fn new() -> Self {
-        Self { registry: McpRegistry::new(), sessions: Mutex::new(HashMap::new()) }
+        Self { registry: Arc::new(McpRegistry::new()), sessions: Mutex::new(HashMap::new()) }
     }
 
     pub async fn connect(&self, launch: &McpLaunch) -> Result<Vec<Value>, String> {
@@ -76,7 +76,13 @@ impl McpHost {
             Arc::new(HttpSession::connect(&url).await?)
         } else {
             let command = launch.command.clone().ok_or_else(|| "stdio MCP server needs a command".to_string())?;
-            Arc::new(StdioSession::spawn(&command, &launch.args, &launch.env)?)
+            // The reader thread is the first to see the pipe close, so it is
+            // what marks the server unhealthy in the catalog.
+            let registry = Arc::clone(&self.registry);
+            let name = launch.name.clone();
+            Arc::new(StdioSession::spawn(&command, &launch.args, &launch.env, move || {
+                registry.set_health(&name, false);
+            })?)
         };
         let label = launch.url.clone().or_else(|| launch.command.clone()).unwrap_or_default();
         self.registry.register(McpServer { name: launch.name.clone(), url: label, healthy: false });
@@ -117,27 +123,41 @@ struct StdioSession {
     pending: Arc<Mutex<HashMap<i64, oneshot::Sender<Value>>>>,
     next: AtomicI64,
     child: Mutex<Option<Child>>,
+    /// Set once the server's stdout closes. A later call fails at once
+    /// instead of waiting out the request timeout.
+    closed: Arc<AtomicBool>,
 }
 
 impl StdioSession {
-    fn spawn(command: &str, args: &[String], env: &HashMap<String, String>) -> Result<Self, String> {
+    fn spawn(
+        command: &str,
+        args: &[String],
+        env: &HashMap<String, String>,
+        on_close: impl FnOnce() + Send + 'static,
+    ) -> Result<Self, String> {
         let mut cmd = Command::new(command);
         cmd.args(args).envs(env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let mut child = cmd.spawn().map_err(|e| format!("failed to start MCP server: {e}"))?;
         let stdin = child.stdin.take().ok_or_else(|| "MCP server stdin missing".to_string())?;
         let stdout = child.stdout.take().ok_or_else(|| "MCP server stdout missing".to_string())?;
         let pending = Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
         let pending_reader = Arc::clone(&pending);
-        std::thread::spawn(move || read_stdio(stdout, pending_reader));
+        let closed_reader = Arc::clone(&closed);
+        std::thread::spawn(move || read_stdio(stdout, pending_reader, closed_reader, on_close));
         Ok(Self {
             stdin: Mutex::new(stdin),
             pending,
             next: AtomicI64::new(1),
             child: Mutex::new(Some(child)),
+            closed,
         })
     }
 
     async fn rpc(&self, method: &str, params: Value, notify: bool) -> Result<Value, String> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err("MCP server closed its output".into());
+        }
         if notify {
             let body = json!({"jsonrpc":"2.0","method": method, "params": params});
             write_stdin(&self.stdin, &body)?;
@@ -346,7 +366,12 @@ fn write_stdin(stdin: &Mutex<ChildStdin>, value: &Value) -> Result<(), String> {
     stdin.flush().map_err(|e| e.to_string())
 }
 
-fn read_stdio(stdout: impl Read + Send, pending: Arc<Mutex<HashMap<i64, oneshot::Sender<Value>>>>) {
+fn read_stdio(
+    stdout: impl Read + Send,
+    pending: Arc<Mutex<HashMap<i64, oneshot::Sender<Value>>>>,
+    closed: Arc<AtomicBool>,
+    on_close: impl FnOnce(),
+) {
     let mut reader = BufReader::new(stdout);
     loop {
         let Some(value) = read_frame(&mut reader) else { break };
@@ -354,6 +379,16 @@ fn read_stdio(stdout: impl Read + Send, pending: Arc<Mutex<HashMap<i64, oneshot:
         if let Some(tx) = pending.lock().unwrap().remove(&id) {
             let _ = tx.send(value);
         }
+    }
+    // The server exited or its pipe broke. Every caller waiting on a reply
+    // is released now rather than after the request timeout, and the session
+    // is marked so later calls fail immediately.
+    closed.store(true, Ordering::SeqCst);
+    on_close();
+    let stuck: Vec<_> = pending.lock().unwrap().drain().collect();
+    for (_, tx) in stuck {
+        // An error object, so the caller sees a failure and not an empty result.
+        let _ = tx.send(json!({"error": {"code": -32000, "message": "MCP server closed its output before replying"}}));
     }
 }
 
@@ -413,5 +448,35 @@ mod tests {
         assert!(host.registry.list()[0].healthy);
         let text = host.call("echo", "echo", json!({"text": "pong"})).await.unwrap();
         assert_eq!(text, "echo:pong");
+    }
+
+    /// A server that answers one call and then exits. The next call must fail
+    /// quickly with a clear error, not wait out the request timeout.
+    #[tokio::test]
+    async fn a_dead_stdio_server_fails_fast_instead_of_hanging() {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp_die_after_first.py");
+        let host = McpHost::new();
+        host.connect(&McpLaunch {
+            name: "dying".into(),
+            transport: "stdio".into(),
+            command: Some("python3".into()),
+            args: vec![script.display().to_string()],
+            url: None,
+            env: HashMap::new(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(host.call("dying", "once", json!({})).await.unwrap(), "first and only");
+        let started = std::time::Instant::now();
+        let error = host.call("dying", "once", json!({})).await.unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "took {:?}", started.elapsed());
+        assert!(error.contains("closed") || error.contains("replying") || error.contains("response") || error.contains("Broken pipe"), "{error}");
+        // The reader thread marks the catalog. A write that fails in the same
+        // instant can return before that thread runs, so wait briefly for it.
+        let marked = std::time::Instant::now();
+        while host.registry.list().iter().any(|server| server.healthy) && marked.elapsed() < std::time::Duration::from_secs(2) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!host.registry.list().iter().any(|server| server.healthy));
     }
 }

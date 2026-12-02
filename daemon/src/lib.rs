@@ -430,6 +430,22 @@ pub async fn run(config: Config) -> Result<()> {
                     if let Err(e) = refresh_registry(lms_reg.as_ref(), &reg, &beacon_models_reg, swarm_reg.as_ref()).await {
                         warn!(error = %e, "could not refresh model registry from LM Studio");
                     }
+                    // Read the saved map on each tick. A role deleted through the
+                    // operator API is gone from the store, so a startup snapshot
+                    // must not put it back.
+                    let saved_roles = match swarm_reg.store().model_roles() {
+                        Ok(roles) => roles,
+                        Err(e) => {
+                            warn!(error = %e, "could not load saved role assignments");
+                            std::collections::HashMap::new()
+                        }
+                    };
+                    for (role, model) in saved_roles {
+                        let mut reg = reg.write().unwrap();
+                        if reg.get(&model).is_some() && reg.candidates_for_role(&role).first().map(|m| m.id.as_str()) != Some(model.as_str()) {
+                            let _ = reg.assign_role(&role, &model);
+                        }
+                    }
                 }
             }
         }
@@ -656,11 +672,6 @@ async fn refresh_registry(
         .iter()
         .map(|m| {
             let mut entry = ModelEntry::new(m.identifier.clone(), m.display_name.clone().unwrap_or_default());
-            entry.load_state = if loaded.iter().any(|l| l == &m.identifier) {
-                LoadState::Loaded
-            } else {
-                LoadState::Unloaded
-            };
             entry.host_node = Some(node_id);
             entry.quantization = m.quantization.as_deref().map(parse_quant).unwrap_or(Quantization::Unknown);
             entry.context_window = m.context_length;
@@ -673,7 +684,15 @@ async fn refresh_registry(
         })
         .collect();
     let beacon_list: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
-    registry.write().unwrap().replace_node_models(node_id, entries);
+    {
+        let mut reg = registry.write().unwrap();
+        reg.replace_node_models(node_id, entries);
+        // This node owns the instance, so its load state is the authority.
+        for m in &models {
+            let state = if loaded.iter().any(|l| l == &m.identifier) { LoadState::Loaded } else { LoadState::Unloaded };
+            reg.set_load_state(&m.identifier, node_id, state);
+        }
+    }
     *beacon_models.write().unwrap() = beacon_list;
     Ok(())
 }

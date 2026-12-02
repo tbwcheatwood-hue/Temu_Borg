@@ -612,18 +612,26 @@ impl Orchestrator {
                 Ok(Ok(response)) => {
                     self.inner.lock().expect("orchestrator").breakers.succeed(&model_key);
                     let tokens = u64::from(response.total_tokens);
-                    if let Err(reason) = self.inner.lock().expect("orchestrator").breakers.record_reply(&agent_id, &response.text, tokens) {
-                        self.fail_node(id, &node_id, &reason);
-                        self.publish(id, "CircuitBreakerOpened", reason);
-                        break;
-                    }
+                    // The reply is real work even when it trips a budget. Keep
+                    // its text and tool evidence on the node, then stop the agent.
+                    let tripped = self.inner.lock().expect("orchestrator").breakers.record_reply(&agent_id, &response.text, tokens).err();
                     for tool in &response.tools {
                         self.publish(id, "ToolResult", format!("{} {} {}: {}", spec.role.as_str(), tool.name, tool.status, tool.output.chars().take(180).collect::<String>()));
                     }
                     let verdict = spec.judge.map(|kind| consensus::parse_judge_output(&response.text, &node_id, kind));
-                    self.complete_node(id, &node_id, &response.text, verdict, &choice, response.tools);
-                    self.publish(id, "InferenceCompleted", node_id.clone());
-                    break;
+                    match tripped {
+                        None => {
+                            self.complete_node(id, &node_id, &response.text, verdict, &choice, response.tools);
+                            self.publish(id, "InferenceCompleted", node_id.clone());
+                            break;
+                        }
+                        Some(reason) => {
+                            self.complete_node(id, &node_id, &response.text, verdict, &choice, response.tools);
+                            self.fail_node(id, &node_id, &reason);
+                            self.publish(id, "CircuitBreakerOpened", reason);
+                            break;
+                        }
+                    }
                 }
                 Ok(Err(error)) => Some(error),
                 Err(_) => Some("inference timed out".into()),
@@ -655,6 +663,7 @@ impl Orchestrator {
                 }
             }
         }
+        self.inner.lock().expect("orchestrator").breakers.end_agent(&agent_id);
         self.release(&assignment);
         self.checkpoint(id);
     }
@@ -1332,6 +1341,86 @@ mod tests {
             .unwrap();
         assert_eq!(workflow.status, NodeState::Failed);
         assert!(workflow.error.unwrap_or_default().contains("verified"));
+    }
+
+    /// Records which roles were offered the shared tool runtime.
+    struct ToolAuditor {
+        offered: Mutex<Vec<(String, bool)>>,
+    }
+
+    #[async_trait]
+    impl Completer for ToolAuditor {
+        async fn complete(&self, request: CompleteRequest) -> Result<CompleteResponse, String> {
+            self.offered.lock().unwrap().push((request.role.as_str().to_string(), request.tools));
+            Ok(CompleteResponse { text: format!("result from {}", request.model), total_tokens: 2, model: request.model, tools: Vec::new() })
+        }
+    }
+
+    #[tokio::test]
+    async fn every_orchestrated_mode_offers_the_tool_loop_to_a_tool_capable_worker() {
+        for mode in [OrchestratorMode::Swarm, OrchestratorMode::Consensus, OrchestratorMode::ResourceSaver, OrchestratorMode::Automatic] {
+            let orch = engine();
+            let auditor = ToolAuditor { offered: Mutex::new(Vec::new()) };
+            orch.run(
+                TaskRequest {
+                    id: Some(format!("tools-{mode:?}")),
+                    prompt: "make a qr code for hello-from-swarm".into(),
+                    mode,
+                    preferred_model: Some("coder-q4".into()),
+                    max_tokens: 32,
+                    tools: true,
+                },
+                &catalog(),
+                &auditor,
+            )
+            .await
+            .unwrap();
+            let offered = auditor.offered.lock().unwrap().clone();
+            assert!(
+                offered.iter().any(|(role, tools)| *tools && role == "coder"),
+                "{mode:?}: no role was offered the tool loop: {offered:?}"
+            );
+            // Judges and the supervisor are never given tools; they read the evidence.
+            assert!(
+                offered.iter().filter(|(role, _)| role == "judge" || role == "supervisor").all(|(_, tools)| !*tools),
+                "{mode:?}: a judge was offered tools: {offered:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_trips_the_budget_keeps_its_text_and_evidence() {
+        struct Long;
+        #[async_trait]
+        impl Completer for Long {
+            async fn complete(&self, request: CompleteRequest) -> Result<CompleteResponse, String> {
+                Ok(CompleteResponse { text: "partial but real work".into(), total_tokens: 10_000, model: request.model, tools: Vec::new() })
+            }
+        }
+        let mut cfg = OrchestratorConfig::default();
+        cfg.agent_timeout_secs = 5;
+        cfg.max_tokens_per_agent = 100;
+        let orch = Orchestrator::new(cfg, None);
+        let workflow = orch
+            .run(
+                TaskRequest {
+                    id: Some("budget".into()),
+                    prompt: "security review this authentication change".into(),
+                    mode: OrchestratorMode::Consensus,
+                    preferred_model: None,
+                    max_tokens: 32,
+                    tools: false,
+                },
+                &catalog(),
+                &Long,
+            )
+            .await
+            .unwrap();
+        // The reply is kept for the operator instead of being discarded with the error.
+        assert!(workflow.nodes.iter().any(|node| node.error.as_deref().is_some_and(|e| e.contains("token budget"))));
+        assert!(workflow.nodes.iter().filter(|node| node.state == NodeState::Failed).all(|node| !node.output.is_empty()));
+        // Finished agents do not keep a meter alive.
+        assert_eq!(orch.inner.lock().unwrap().breakers.live_agents(), 0);
     }
 
     #[test]

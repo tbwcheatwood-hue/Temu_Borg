@@ -137,6 +137,11 @@ impl Breakers {
     }
 
     pub fn begin_agent(&mut self, agent_id: &str) {
+        // Meters for finished agents are dropped by `end_agent`; a workflow
+        // that was cancelled mid-flight never gets there, so bound the map.
+        if self.agents.len() >= 512 {
+            self.agents.clear();
+        }
         self.agents.insert(
             agent_id.to_string(),
             AgentMeter {
@@ -148,6 +153,16 @@ impl Breakers {
                 reason: String::new(),
             },
         );
+    }
+
+    /// Drop the meter of a finished agent so the map tracks only live work.
+    pub fn end_agent(&mut self, agent_id: &str) {
+        self.agents.remove(agent_id);
+    }
+
+    /// Number of agents that currently hold a meter.
+    pub fn live_agents(&self) -> usize {
+        self.agents.len()
     }
 
     pub fn agent_open(&self, agent_id: &str) -> Option<&str> {

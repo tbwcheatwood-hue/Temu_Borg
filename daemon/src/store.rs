@@ -8,6 +8,7 @@ use crate::identity::{NodeId, TrustState};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -220,6 +221,38 @@ impl Store {
     }
 
     // ---- Roles ----
+
+    /// `swarm/<role>` -> model id assignments made through the operator API.
+    /// Kept in `kv` so a restart does not silently drop them.
+    pub fn model_roles(&self) -> Result<HashMap<String, String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT v FROM kv WHERE k='model_roles'")?;
+        let row = stmt.query_row([], |r| r.get::<_, String>(0));
+        let raw = match row {
+            Ok(raw) => raw,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(HashMap::new()),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(serde_json::from_str(&raw).unwrap_or_default())
+    }
+
+    pub fn set_model_role(&self, role: &str, model: Option<&str>) -> Result<()> {
+        let mut roles = self.model_roles()?;
+        match model {
+            Some(model) => {
+                roles.insert(role.to_string(), model.to_string());
+            }
+            None => {
+                roles.remove(role);
+            }
+        }
+        let conn = self.conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO kv (k, v) VALUES ('model_roles', ?1)",
+            params![serde_json::to_string(&roles)?],
+        )?;
+        Ok(())
+    }
 
     pub fn upsert_role(&self, role: &str, description: Option<&str>) -> Result<()> {
         let conn = self.conn();

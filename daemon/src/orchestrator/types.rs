@@ -20,10 +20,12 @@ pub enum AgentRole {
 }
 
 impl AgentRole {
-    /// Roles that may call the shared tool runtime. Judges stay on verdict text;
-    /// the engine feeds them the tool evidence instead of a second tool loop.
+    /// Roles that may call the shared tool runtime. Judges and the supervisor
+    /// stay on verdict text; the engine feeds them the tool evidence instead of
+    /// a second tool loop. The synthesizer may run tools so a general request
+    /// that needs a file, image, or command is not reduced to prose.
     pub fn runs_tools(self) -> bool {
-        !matches!(self, Self::Judge | Self::Synthesizer | Self::Supervisor)
+        !matches!(self, Self::Judge | Self::Supervisor)
     }
 
     pub fn as_str(self) -> &'static str {

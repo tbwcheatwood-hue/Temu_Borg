@@ -73,7 +73,13 @@ pub struct ModelEntry {
     pub capabilities: ModelCapabilities,
     pub roles: Vec<String>,               // operational role tags, e.g. swarm/coder
     pub load_state: LoadState,
+    /// The node this entry's load state describes. For a model several nodes
+    /// hold, it is the first node that reported it.
     pub host_node: Option<NodeId>,
+    /// Every node whose inventory lists this model. Empty for entries written
+    /// before this field existed, which then rely on `host_node` alone.
+    #[serde(default)]
+    pub host_nodes: Vec<NodeId>,
     pub gpu_allocation: Option<String>,   // e.g. "max", "0", "1"
     pub memory_requirement_bytes: Option<u64>,
     pub concurrent_capability: Option<bool>,
@@ -97,6 +103,7 @@ impl ModelEntry {
             roles: Vec::new(),
             load_state: LoadState::Unloaded,
             host_node: None,
+            host_nodes: Vec::new(),
             gpu_allocation: None,
             memory_requirement_bytes: None,
             concurrent_capability: None,
@@ -138,9 +145,34 @@ impl ModelRegistry {
     pub fn upsert(&mut self, entry: ModelEntry) {
         let id = entry.id.clone();
         let node = entry.host_node;
-        let roles = entry.roles.clone();
+        // A second node reporting the same model id adds to the inventory. It
+        // must not take over the first node's load state, which describes where
+        // the model is resident right now. A refresh writes a fresh entry with
+        // no roles, so an operator assignment already on the model is kept.
+        let existing = self.models.get(&id);
+        let load_state = existing.map_or(entry.load_state, |old| old.load_state);
+        let host_node = existing.and_then(|old| old.host_node).or(node);
+        let mut host_nodes = existing.map(|old| old.host_nodes.clone()).unwrap_or_default();
+        if let Some(node) = node
+            && !host_nodes.contains(&node)
+        {
+            host_nodes.push(node);
+        }
+        let mut roles = existing.map(|old| old.roles.clone()).unwrap_or_default();
+        for role in &entry.roles {
+            if !roles.iter().any(|kept| kept == role) {
+                roles.push(role.clone());
+            }
+        }
+        let mut entry = entry;
+        entry.load_state = load_state;
+        entry.host_node = host_node;
+        entry.host_nodes = host_nodes;
+        entry.roles = roles;
         self.models.insert(id.clone(), entry);
-        if let Some(node) = node {
+        let roles = self.models[&id].roles.clone();
+        let nodes = self.models[&id].host_nodes.clone();
+        for node in nodes {
             // Called once per tick: append only when missing so lists cannot grow forever.
             let list = self.node_models.entry(node).or_default();
             if !list.contains(&id) {
@@ -157,14 +189,18 @@ impl ModelRegistry {
 
     /// Remove a model and its node index entry.
     pub fn remove(&mut self, id: &str) {
-        if let Some(old_node) = self.models.remove(id).and_then(|e| e.host_node)
-            && let Some(list) = self.node_models.get_mut(&old_node) {
-                list.retain(|m| m != id);
+        if let Some(old) = self.models.remove(id) {
+            for node in old.host_nodes.iter().copied().chain(old.host_node) {
+                if let Some(list) = self.node_models.get_mut(&node) {
+                    list.retain(|m| m != id);
+                }
             }
+        }
     }
 
     /// Set a node's inventory to exactly `entries`: models that node no longer
-    /// has are removed, so a refresh can never grow the registry.
+    /// has are removed, so a refresh can never grow the registry. A model
+    /// another node still holds stays.
     pub fn replace_node_models(&mut self, node: NodeId, entries: Vec<ModelEntry>) {
         let keep: std::collections::HashSet<&str> = entries.iter().map(|e| e.id.as_str()).collect();
         let stale: Vec<String> = self
@@ -174,7 +210,21 @@ impl ModelRegistry {
             .map(|e| e.id.clone())
             .collect();
         for id in stale {
-            self.remove(&id);
+            // Drop this node from the inventory. The model itself only goes
+            // when no node holds it any more.
+            if let Some(entry) = self.models.get_mut(&id) {
+                entry.host_nodes.retain(|n| *n != node);
+                if entry.host_node == Some(node) {
+                    entry.host_node = entry.host_nodes.first().copied();
+                }
+            }
+            if let Some(list) = self.node_models.get_mut(&node) {
+                list.retain(|m| m != &id);
+            }
+            let still_held = self.models.get(&id).is_some_and(|e| !e.host_nodes.is_empty());
+            if !still_held {
+                self.remove(&id);
+            }
         }
         for entry in entries {
             self.upsert(entry);
@@ -187,6 +237,18 @@ impl ModelRegistry {
 
     pub fn get_mut(&mut self, id: &str) -> Option<&mut ModelEntry> {
         self.models.get_mut(id)
+    }
+
+    /// Record where a model is resident. Only the node that owns the LM Studio
+    /// instance reports this, so a peer's inventory refresh never changes it.
+    pub fn set_load_state(&mut self, id: &str, node: NodeId, state: LoadState) {
+        if let Some(entry) = self.models.get_mut(id) {
+            entry.load_state = state;
+            entry.host_node = Some(node);
+            if !entry.host_nodes.contains(&node) {
+                entry.host_nodes.push(node);
+            }
+        }
     }
 
     pub fn models_on_node(&self, node_id: &NodeId) -> Vec<&ModelEntry> {
@@ -379,5 +441,54 @@ mod tests {
         assert_eq!(reg.candidates_for_role("coder")[0].id, "llama");
         reg.clear_role("coder");
         assert!(reg.candidates_for_role("coder").is_empty());
+    }
+
+    #[test]
+    fn two_nodes_can_hold_the_same_model_and_the_first_keeps_its_load_state() {
+        let mut reg = ModelRegistry::new();
+        let a = NodeId::from_bytes([1u8; 32]);
+        let b = NodeId::from_bytes([2u8; 32]);
+        let mut on_a = ModelEntry::new("llama".into(), "Llama".into());
+        on_a.host_node = Some(a);
+        on_a.load_state = LoadState::Loaded;
+        reg.upsert(on_a);
+        // A peer's beacon lists the same id while it is loaded here.
+        let mut on_b = ModelEntry::new("llama".into(), "Llama".into());
+        on_b.host_node = Some(b);
+        reg.upsert(on_b);
+        assert_eq!(reg.get("llama").unwrap().host_node, Some(a), "the resident node is still reported");
+        assert_eq!(reg.get("llama").unwrap().load_state, LoadState::Loaded);
+        assert!(reg.models_on_node(&a).iter().any(|m| m.id == "llama"), "node a still has it");
+        assert!(reg.models_on_node(&b).iter().any(|m| m.id == "llama"), "node b has it too");
+        // The local refresh replaces node a's inventory and must not drop b.
+        let mut again = ModelEntry::new("llama".into(), "Llama".into());
+        again.host_node = Some(a);
+        reg.replace_node_models(a, vec![again]);
+        assert!(reg.models_on_node(&b).iter().any(|m| m.id == "llama"));
+        reg.set_load_state("llama", a, LoadState::Unloaded);
+        assert_eq!(reg.get("llama").unwrap().load_state, LoadState::Unloaded);
+        // When b stops listing it, only b's index entry goes.
+        reg.replace_node_models(b, vec![]);
+        assert!(reg.models_on_node(&b).is_empty());
+        assert!(reg.get("llama").is_some());
+        assert!(reg.models_on_node(&a).iter().any(|m| m.id == "llama"));
+        // When the last node drops it, the model goes.
+        reg.replace_node_models(a, vec![]);
+        assert!(reg.get("llama").is_none());
+    }
+
+    #[test]
+    fn a_model_refresh_keeps_an_assigned_role() {
+        let mut reg = ModelRegistry::new();
+        let node = NodeId::from_bytes([3u8; 32]);
+        let mut entry = ModelEntry::new("llama".into(), "Llama".into());
+        entry.host_node = Some(node);
+        reg.upsert(entry);
+        reg.assign_role("coder", "llama").unwrap();
+        let mut again = ModelEntry::new("llama".into(), "Llama".into());
+        again.host_node = Some(node);
+        reg.replace_node_models(node, vec![again]);
+        assert_eq!(reg.candidates_for_role("coder")[0].id, "llama");
+        assert!(reg.get("llama").unwrap().roles.iter().any(|role| role == "coder"));
     }
 }

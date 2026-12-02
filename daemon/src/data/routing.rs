@@ -241,11 +241,13 @@ impl Router {
     }
 }
 
-/// (total, used) of the GPU with the most VRAM, or (0, 0) without one.
+/// (total, used) of the card with the most free bytes, or (0, 0) without one.
+/// The busiest equal-sized card is never chosen just for being listed first.
 fn largest_gpu(hw: &crate::hardware::traits::HardwareSnapshot) -> (u64, u64) {
     hw.gpus
         .iter()
-        .max_by_key(|g| g.vram_total_bytes.unwrap_or(0))
+        .filter(|gpu| gpu.vram_total_bytes.is_some())
+        .max_by_key(|g| g.vram_total_bytes.unwrap_or(0).saturating_sub(g.vram_used_bytes.unwrap_or(0)))
         .map(|g| (g.vram_total_bytes.unwrap_or(0), g.vram_used_bytes.unwrap_or(0)))
         .unwrap_or((0, 0))
 }
@@ -265,6 +267,21 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(largest_gpu(&hw), (8, 3));
+    }
+
+    #[test]
+    fn the_freest_card_is_reported_not_the_first_equal_one() {
+        // Two equal cards: the first is full, the second is nearly empty.
+        let mut hw = crate::hardware::traits::HardwareSnapshot::default();
+        for (index, used) in [(0u32, 8u64), (1, 1)] {
+            hw.gpus.push(crate::hardware::traits::GpuInfo {
+                index,
+                vram_total_bytes: Some(8),
+                vram_used_bytes: Some(used),
+                ..Default::default()
+            });
+        }
+        assert_eq!(largest_gpu(&hw), (8, 1));
     }
 
     fn swarm_with(inference_port: u16) -> (Arc<crate::control::SwarmControl>, Arc<crate::control::scheduler::SchedulingEngine>) {
