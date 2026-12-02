@@ -94,7 +94,7 @@ start_daemon || fail
 
 if ! curl -sf -o /dev/null --max-time 2 "$URL"; then
     cd "$REPO/frontend" || fail
-    nohup npm run dev -- --host 127.0.0.1 --port 5173 >>"$LOG" 2>&1 &
+    nohup npm run dev -- --host=:: --port 5173 >>"$LOG" 2>&1 &
     wait_for "$URL" 80 || fail
 fi
 
