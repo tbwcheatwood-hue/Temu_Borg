@@ -4,7 +4,7 @@ The orchestrator sits behind the existing gateway. It does not open a port, disc
 
 Automatic is the default. A short, low-risk prompt stays on the streaming path. A prompt that looks like code, architecture, research, security review, or a high-risk change becomes a workflow. Direct mode always uses the existing chat or agent-tool path. Swarm and Consensus always plan a workflow. Resource-saver plans a shorter graph and prefers a smaller model.
 
-The console mode control calls `POST /orchestrator/tasks` for every mode except Direct. Agent tools stay on Direct.
+The console mode control calls `POST /orchestrator/tasks` for every mode except Direct. With agent tools on, planner, coder, and the other tool-capable roles use the same interactive loop as Direct. Judges, the synthesizer, and the supervisor stay text-only and receive the tool evidence in the prompt.
 
 ## What a workflow does
 

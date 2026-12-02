@@ -25,6 +25,9 @@ pub struct Consensus {
     pub automatic: bool,
     pub disagreements: Vec<String>,
     pub summary: String,
+    /// True when every judge that returned a verdict used the same model.
+    #[serde(default)]
+    pub shared_model: bool,
 }
 
 /// Parse a judge reply. An explicit `VERDICT:` line wins. Keyword guessing runs only when that line is absent,
@@ -108,6 +111,7 @@ pub fn evaluate(verdicts: &[JudgeVerdict], min_passes: usize) -> Consensus {
             automatic: false,
             disagreements: vec!["no judge returned a verdict".into()],
             summary: "Consensus was not reached: no judge returned a verdict.".into(),
+            shared_model: false,
         };
     }
     let security_veto = verdicts.iter().any(|verdict| verdict.kind == JudgeKind::Security && verdict.verdict == Verdict::Fail);
@@ -131,6 +135,7 @@ pub fn evaluate(verdicts: &[JudgeVerdict], min_passes: usize) -> Consensus {
             automatic: false,
             disagreements,
             summary: "Security judge failed this result. Other approvals do not override that veto.".into(),
+            shared_model: false,
         };
     }
     if passes >= min_passes && primary.iter().all(|verdict| verdict.verdict != Verdict::Fail) {
@@ -144,6 +149,7 @@ pub fn evaluate(verdicts: &[JudgeVerdict], min_passes: usize) -> Consensus {
             automatic: !escalation,
             disagreements,
             summary: format!("{passes} primary judge(s) passed."),
+            shared_model: false,
         };
     }
     let verdict = if passes > 0 && majority == Verdict::Pass { Verdict::Conditional } else { majority };
@@ -156,6 +162,7 @@ pub fn evaluate(verdicts: &[JudgeVerdict], min_passes: usize) -> Consensus {
         automatic: false,
         disagreements,
         summary: format!("Consensus needs {min_passes} primary passes. Got {passes}."),
+        shared_model: false,
     }
 }
 

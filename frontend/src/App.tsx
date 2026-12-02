@@ -17,6 +17,7 @@ import {
   orchestratorStatus,
   submitTask,
   cancelTask,
+  workspacePng,
   type OrchestratorStatus,
   type RunMode,
   type WorkflowView,
@@ -118,6 +119,44 @@ function thermalFromSample(frame: TelemetrySample): Thermal | null {
       vram_used_bytes: gpu.vram_used_bytes ?? null,
     })),
   };
+}
+
+const QR_NAME = /qr-[0-9a-fA-F]+\.png/g;
+
+function qrNames(...chunks: Array<string | null | undefined>): string[] {
+  const found = new Set<string>();
+  for (const chunk of chunks) {
+    if (!chunk) continue;
+    for (const match of chunk.matchAll(QR_NAME)) found.add(match[0]);
+  }
+  return [...found];
+}
+
+function QrPicture({ name }: { name: string }) {
+  const [src, setSrc] = useState("");
+  useEffect(() => {
+    let drop = false;
+    let url = "";
+    workspacePng(name)
+      .then((next) => {
+        if (drop) URL.revokeObjectURL(next);
+        else {
+          url = next;
+          setSrc(next);
+        }
+      })
+      .catch(() => setSrc(""));
+    return () => {
+      drop = true;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [name]);
+  if (!src) return null;
+  return (
+    <a href={src} download={name} className="inline-block mt-2 bg-white p-2">
+      <img src={src} alt={name} width={192} height={192} className="h-48 w-48" style={{ imageRendering: "pixelated" }} />
+    </a>
+  );
 }
 
 function formatMiB(bytes: number | null | undefined): string {
@@ -403,6 +442,7 @@ export default function App() {
     chatAbort.current = controller;
     const streamed = { yes: false };
     const toolNotes: string[] = [];
+    const images: string[] = [];
     let assistant = "";
     try {
       if (!direct) {
@@ -414,11 +454,18 @@ export default function App() {
             prompt: user.content,
             mode: runMode,
             model: model === AUTO_MODEL ? undefined : model,
+            tools: useTools,
           },
           controller.signal,
         );
         assistant = workflow.final_text || "";
         setStages(workflow.nodes);
+        for (const node of workflow.nodes) {
+          for (const tool of node.tools ?? []) {
+            if (tool.preview) images.push(tool.preview);
+            if (tool.output) toolNotes.push(`${node.role} ${tool.name}: ${tool.ok ? "ok" : "error"} ${tool.output.slice(0, 400)}`);
+          }
+        }
         if (workflow.consensus) {
           const how = workflow.consensus.automatic ? "automatic" : "needs a person";
           setConsensusLine(`${workflow.consensus.verdict} · ${how}${workflow.consensus.security_veto ? " · security veto" : ""}`);
@@ -438,6 +485,7 @@ export default function App() {
             if (event.type === "tool_result") {
               const status = event.ok ? "ok" : "error";
               toolNotes.push(`${event.name || "tool"}: ${status} ${(event.output || "").slice(0, 400)}`);
+              if (event.preview) images.push(event.preview);
             }
             if (event.type === "text" && event.delta) assistant += event.delta;
             if (event.type === "done" && event.content) assistant = event.content;
@@ -456,7 +504,7 @@ export default function App() {
       }
       const notes = toolNotes.length ? `\n\nTool results:\n${toolNotes.join("\n")}` : "";
       const content = `${assistant.trim()}${notes}`.trim();
-      setMessages([...outbound, { role: "assistant", content: content || "(no reply)" }]);
+      setMessages([...outbound, { role: "assistant", content: content || "(no reply)", images }]);
       setOutput("");
     } catch (e) {
       if (e instanceof DOMException && e.name === "AbortError") {
@@ -514,6 +562,15 @@ export default function App() {
               title={`${gpu.name ?? `GPU${gpu.index}`} · ${formatMiB(gpu.vram_used_bytes)} used of ${formatMiB(gpu.vram_total_bytes)}`}
             />
           ))}
+          {swarm?.memory?.ram_total != null && (
+            <span
+              className={`pill shrink-0 text-xs px-2 py-0.5 whitespace-nowrap ${swarm.memory.pressure ? "pill-alert" : ""}`}
+              title={swarm.memory.note || "Measured system RAM. This is not extra VRAM."}
+            >
+              RAM {formatMiB(swarm.memory.ram_available)} free / {formatMiB(swarm.memory.ram_total)}
+              {swarm.memory.lm_studio_gpu_offload ? " · gpu ratio" : " · no gpu offload"}
+            </span>
+          )}
           {swarm && (
             <span className={`pill shrink-0 text-xs px-2 py-0.5 whitespace-nowrap ${swarm.circuit_breakers.length ? "pill-alert" : ""}`}>
               {swarm.active_workflows} active
@@ -717,8 +774,8 @@ export default function App() {
                 </option>
               ))}
             </select>
-            <label className="text-xs text-muted inline-flex items-center gap-1" title="Agent tools run only in Direct mode.">
-              <input type="checkbox" checked={useTools} disabled={runMode !== "direct"} onChange={(e) => setUseTools(e.target.checked)} />
+            <label className="text-xs text-muted inline-flex items-center gap-1" title="Interactive tools run in Direct mode and in orchestrated modes.">
+              <input type="checkbox" checked={useTools} onChange={(e) => setUseTools(e.target.checked)} />
               agent tools
             </label>
             {runMode === "direct" && useTools && (
@@ -741,11 +798,22 @@ export default function App() {
               {consensusLine ? <div>consensus {consensusLine}</div> : null}
               {stages.map((stage) => (
                 <div key={stage.id}>
-                  {stage.role} · {stage.state}
-                  {stage.model ? ` · ${stage.model}` : ""}
-                  {stage.gpu_index != null ? ` · GPU${stage.gpu_index}` : ""}
-                  {stage.verdict ? ` · ${stage.verdict}` : ""}
-                  {stage.error ? ` · ${stage.error}` : ""}
+                  <div>
+                    {stage.role} · {stage.state}
+                    {stage.model ? ` · ${stage.model}` : ""}
+                    {stage.gpu_index != null ? ` · GPU${stage.gpu_index}` : ""}
+                    {stage.verdict ? ` · ${stage.verdict}` : ""}
+                    {stage.error ? ` · ${stage.error}` : ""}
+                  </div>
+                  {(stage.tools ?? []).map((tool) => (
+                    <div key={`${stage.id}-${tool.id}`} className="mt-1 pl-2">
+                      {tool.agent} · {tool.name} · {tool.status}
+                      {tool.verified ? " · verified" : ""}
+                      {tool.artifact_path ? ` · ${tool.artifact_path}` : ""}
+                      {tool.output ? <pre className="whitespace-pre-wrap text-[11px]">{tool.output.slice(0, 400)}</pre> : null}
+                      {tool.preview ? <img src={tool.preview} alt={tool.artifact_path || tool.name} className="mt-1 max-h-40" /> : null}
+                    </div>
+                  ))}
                 </div>
               ))}
             </div>
@@ -768,6 +836,12 @@ export default function App() {
               <div key={`${message.role}-${index}`}>
                 <div className="text-xs uppercase tracking-wide text-muted">{message.role}</div>
                 <div>{message.content}</div>
+                {qrNames(message.content).map((name) => (
+                  <QrPicture key={name} name={name} />
+                ))}
+                {message.images?.map((src) => (
+                  <img key={src.slice(0, 64)} src={src} alt="generated" className="mt-2 h-48 w-48 bg-white p-2" />
+                ))}
               </div>
             ))}
             {output ? <div>{output}</div> : null}

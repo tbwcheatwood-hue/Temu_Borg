@@ -137,6 +137,11 @@ impl VramBroker {
         self.config.safety_margin_bytes
     }
 
+    /// RAM that must stay free. A zero config value means 2 GiB.
+    pub fn ram_reserve(&self) -> u64 {
+        if self.config.ram_reserve_bytes == 0 { 2 * 1024 * 1024 * 1024 } else { self.config.ram_reserve_bytes }
+    }
+
     /// Make sure `target` is loaded on this node's LM Studio instance.
     ///
     /// Idle resident models are evicted one at a time until the target fits
@@ -164,10 +169,20 @@ impl VramBroker {
             return Err(EnsureError::UnknownSize(target.to_string()));
         };
 
-        // Never evict for a lost cause: if the model cannot fit on an empty
-        // GPU, refuse before touching anything that is resident.
-        let (vram_total, _) = accelerator_vram(hardware).await;
+        // A model that cannot sit entirely on one empty GPU may still load
+        // through LM Studio's `--gpu` offload ratio when measured RAM can hold
+        // the overflow. Unknown RAM is not treated as free space, and the two
+        // cards are not added together.
+        let snapshot = hardware.snapshot().await;
+        let (vram_total, vram_used) = freest_gpu(&snapshot);
         if vram_total > 0 && !self.can_fit(vram_total, 0, model_mem) {
+            let free = vram_total.saturating_sub(vram_used);
+            let budget = free.saturating_sub(self.safety_margin());
+            let overflow = model_mem.saturating_sub(budget);
+            if host_room(&snapshot, self.ram_reserve()).is_some_and(|room| room >= overflow) {
+                let arg = crate::orchestrator::gpu::GpuScheduler::gpu_offload_arg(budget, model_mem);
+                return self.finish_load(target, &arg, lms, Vec::new()).await;
+            }
             return Err(EnsureError::TooLargeForNode {
                 required: model_mem.saturating_add(self.config.safety_margin_bytes),
                 total: vram_total,
@@ -202,6 +217,9 @@ impl VramBroker {
             }
             if idle_free < needed
                 && let Some(busy) = first_busy {
+                    if let Some(arg) = self.spill_arg(hardware, model_mem).await {
+                        return self.finish_load(target, &arg, lms, Vec::new()).await;
+                    }
                     return Err(EnsureError::Busy(busy));
                 }
         }
@@ -222,13 +240,35 @@ impl VramBroker {
 
         let (vram_total, vram_used) = accelerator_vram(hardware).await;
         if vram_total > 0 && !self.can_fit(vram_total, vram_used, model_mem) {
+            if let Some(arg) = self.spill_arg(hardware, model_mem).await {
+                return self.finish_load(target, &arg, lms, evicted).await;
+            }
             return Err(EnsureError::DoesNotFit {
                 required: model_mem.saturating_add(self.config.safety_margin_bytes),
                 available: vram_total.saturating_sub(vram_used),
             });
         }
 
-        let load_fut = lms.load_model(target, Some("max"));
+        self.finish_load(target, "max", lms, evicted).await
+    }
+
+    async fn spill_arg(&self, hardware: &dyn HardwareAdapter, model_mem: u64) -> Option<String> {
+        let snapshot = hardware.snapshot().await;
+        let (total, used) = freest_gpu(&snapshot);
+        if total == 0 {
+            return None;
+        }
+        let budget = total.saturating_sub(used).saturating_sub(self.safety_margin());
+        let overflow = model_mem.saturating_sub(budget);
+        if host_room(&snapshot, self.ram_reserve()).is_some_and(|room| room >= overflow) {
+            Some(crate::orchestrator::gpu::GpuScheduler::gpu_offload_arg(budget, model_mem))
+        } else {
+            None
+        }
+    }
+
+    async fn finish_load(&self, target: &str, gpu: &str, lms: &dyn LmsAdapter, evicted: Vec<String>) -> Result<EnsureOutcome, EnsureError> {
+        let load_fut = lms.load_model(target, Some(gpu));
         match tokio::time::timeout(Duration::from_secs(self.config.load_timeout_secs), load_fut).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(e.into()),
@@ -237,8 +277,7 @@ impl VramBroker {
         if !lms.is_loaded(target).await.unwrap_or(false) {
             return Err(LmsError::LoadFailed(format!("{target} not available after load")).into());
         }
-
-        info!(node = %node_id, model = %target, evicted = ?evicted, "model loaded");
+        info!(model = %target, gpu, evicted = ?evicted, "model loaded");
         Ok(EnsureOutcome::Loaded { evicted })
     }
 
@@ -272,13 +311,26 @@ impl VramBroker {
     }
 }
 
-/// (total, used) bytes of the GPU with the largest VRAM, or (0, 0) without a GPU.
+/// (total, used) of the coolest card with the most free bytes. Cards are not summed.
 async fn accelerator_vram(hardware: &dyn HardwareAdapter) -> (u64, u64) {
-    let gpus = hardware.snapshot().await.gpus;
-    let Some(gpu) = gpus.iter().max_by_key(|g| g.vram_total_bytes.unwrap_or(0)) else {
+    freest_gpu(&hardware.snapshot().await)
+}
+
+fn freest_gpu(snapshot: &crate::hardware::traits::HardwareSnapshot) -> (u64, u64) {
+    let Some(gpu) = snapshot.gpus.iter().max_by_key(|gpu| {
+        gpu.vram_total_bytes.unwrap_or(0).saturating_sub(gpu.vram_used_bytes.unwrap_or(0))
+    }) else {
         return (0, 0);
     };
     (gpu.vram_total_bytes.unwrap_or(0), gpu.vram_used_bytes.unwrap_or(0))
+}
+
+fn host_room(snapshot: &crate::hardware::traits::HardwareSnapshot, reserve: u64) -> Option<u64> {
+    let available = snapshot.ram_available_bytes.or_else(|| match (snapshot.ram_total_bytes, snapshot.ram_used_bytes) {
+        (Some(total), Some(used)) => Some(total.saturating_sub(used)),
+        _ => None,
+    })?;
+    Some(available.saturating_sub(reserve))
 }
 
 impl Default for VramBroker {
@@ -299,6 +351,7 @@ mod tests {
     struct FixedGpu {
         total: u64,
         used: Arc<AtomicU64>,
+        available: Option<u64>,
     }
 
     #[async_trait]
@@ -313,6 +366,7 @@ mod tests {
                     vram_used_bytes: Some(self.used.load(Ordering::SeqCst)),
                     ..Default::default()
                 }],
+                ram_available_bytes: self.available,
                 ..Default::default()
             }
         }
@@ -379,7 +433,7 @@ mod tests {
     async fn already_loaded_needs_no_work() {
         let b = VramBroker::new(Default::default());
         let lms = mock_with(&[("model-b", 4 * GB)], &["model-b"]);
-        let hw = FixedGpu { total: 8 * GB, used: Arc::new(AtomicU64::new(4 * GB)) };
+        let hw = FixedGpu { available: None, total: 8 * GB, used: Arc::new(AtomicU64::new(4 * GB)) };
         let id = NodeId::from_bytes([8u8; 32]);
         let out = b.ensure_model(id, "model-b", &lms, &hw).await;
         assert_eq!(out, Ok(EnsureOutcome::AlreadyLoaded));
@@ -389,7 +443,7 @@ mod tests {
     async fn loads_when_it_fits_without_eviction() {
         let b = VramBroker::new(VramConfig { safety_margin_bytes: GB, ..Default::default() });
         let lms = mock_with(&[("model-b", 3 * GB)], &["model-a"]);
-        let hw = FixedGpu { total: 8 * GB, used: Arc::new(AtomicU64::new(2 * GB)) };
+        let hw = FixedGpu { available: None, total: 8 * GB, used: Arc::new(AtomicU64::new(2 * GB)) };
         let id = NodeId::from_bytes([8u8; 32]);
         let out = b.ensure_model(id, "model-b", &lms, &hw).await;
         assert_eq!(out, Ok(EnsureOutcome::Loaded { evicted: vec![] }));
@@ -404,7 +458,7 @@ mod tests {
         // beside it, so the idle model-a has to go first.
         let inner = mock_with(&[("model-a", 4 * GB), ("model-b", 4 * GB)], &["model-a"]);
         let used = Arc::new(AtomicU64::new(4 * GB));
-        let hw = FixedGpu { total: 8 * GB, used: Arc::clone(&used) };
+        let hw = FixedGpu { available: None, total: 8 * GB, used: Arc::clone(&used) };
         let lms = EvictingMock { inner, used: Arc::clone(&used) };
         let id = NodeId::from_bytes([8u8; 32]);
         let out = b.ensure_model(id, "model-b", &lms, &hw).await;
@@ -440,7 +494,7 @@ mod tests {
     async fn refuses_to_evict_a_busy_resident() {
         let b = VramBroker::new(VramConfig { safety_margin_bytes: GB, ..Default::default() });
         let lms = mock_with(&[("model-a", 4 * GB), ("model-b", 4 * GB)], &["model-a"]);
-        let hw = FixedGpu { total: 8 * GB, used: Arc::new(AtomicU64::new(4 * GB)) };
+        let hw = FixedGpu { available: None, total: 8 * GB, used: Arc::new(AtomicU64::new(4 * GB)) };
         let id = NodeId::from_bytes([8u8; 32]);
         b.record_active_request(id, "model-a".into());
         let out = b.ensure_model(id, "model-b", &lms, &hw).await;
@@ -449,12 +503,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_busy_resident_stays_and_the_new_model_spills_when_ram_is_measured() {
+        let b = VramBroker::new(VramConfig { safety_margin_bytes: GB, ram_reserve_bytes: GB, ..Default::default() });
+        let lms = mock_with(&[("model-a", 4 * GB), ("model-b", 4 * GB)], &["model-a"]);
+        let hw = FixedGpu { available: Some(16 * GB), total: 8 * GB, used: Arc::new(AtomicU64::new(4 * GB)) };
+        let id = NodeId::from_bytes([8u8; 32]);
+        b.record_active_request(id, "model-a".into());
+        let out = b.ensure_model(id, "model-b", &lms, &hw).await;
+        assert_eq!(out, Ok(EnsureOutcome::Loaded { evicted: vec![] }));
+        let loaded = lms.loaded.read().unwrap().clone();
+        assert!(loaded.contains(&"model-a".to_string()));
+        assert!(loaded.contains(&"model-b".to_string()));
+        assert_ne!(lms.last_gpu.lock().unwrap().clone().unwrap_or_default(), "max");
+    }
+
+    #[tokio::test]
     async fn refuses_when_it_cannot_fit() {
         let b = VramBroker::new(VramConfig { safety_margin_bytes: GB, ..Default::default() });
         // Fits on an empty GPU, but something else holds half of it and there
         // is no resident model to evict.
         let lms = mock_with(&[("model-b", 4 * GB)], &[]);
-        let hw = FixedGpu { total: 8 * GB, used: Arc::new(AtomicU64::new(4 * GB)) };
+        let hw = FixedGpu { available: None, total: 8 * GB, used: Arc::new(AtomicU64::new(4 * GB)) };
         let id = NodeId::from_bytes([8u8; 32]);
         let out = b.ensure_model(id, "model-b", &lms, &hw).await;
         assert_eq!(out, Err(EnsureError::DoesNotFit { required: 5 * GB, available: 4 * GB }));
@@ -467,7 +536,7 @@ mod tests {
         // 8G GPU, 1.5G free. model-c (4G + 1G margin) needs 5G: evicting the
         // idle 2G model-a is not enough, and model-b is busy anyway.
         let lms = mock_with(&[("model-a", 2 * GB), ("model-b", 4 * GB), ("model-c", 4 * GB)], &["model-a", "model-b"]);
-        let hw = FixedGpu { total: 8 * GB, used: Arc::new(AtomicU64::new(6500 * 1024 * 1024)) };
+        let hw = FixedGpu { available: None, total: 8 * GB, used: Arc::new(AtomicU64::new(6500 * 1024 * 1024)) };
         let id = NodeId::from_bytes([8u8; 32]);
         b.record_active_request(id, "model-b".into());
         let out = b.ensure_model(id, "model-c", &lms, &hw).await;
@@ -481,7 +550,7 @@ mod tests {
         let b = VramBroker::new(VramConfig { safety_margin_bytes: GB, ..Default::default() });
         // 12G model, 8G GPU, with an idle resident that a naive loop would evict.
         let lms = mock_with(&[("model-a", 4 * GB), ("model-b", 12 * GB)], &["model-a"]);
-        let hw = FixedGpu { total: 8 * GB, used: Arc::new(AtomicU64::new(4 * GB)) };
+        let hw = FixedGpu { available: None, total: 8 * GB, used: Arc::new(AtomicU64::new(4 * GB)) };
         let id = NodeId::from_bytes([8u8; 32]);
         let out = b.ensure_model(id, "model-b", &lms, &hw).await;
         assert_eq!(out, Err(EnsureError::TooLargeForNode { required: 13 * GB, total: 8 * GB }));
@@ -489,10 +558,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_model_spills_to_measured_ram_without_evicting() {
+        let b = VramBroker::new(VramConfig { safety_margin_bytes: GB, ram_reserve_bytes: GB, ..Default::default() });
+        let lms = mock_with(&[("model-a", 4 * GB), ("model-b", 12 * GB)], &["model-a"]);
+        let hw = FixedGpu { available: Some(24 * GB), total: 8 * GB, used: Arc::new(AtomicU64::new(4 * GB)) };
+        let id = NodeId::from_bytes([8u8; 32]);
+        let out = b.ensure_model(id, "model-b", &lms, &hw).await;
+        assert_eq!(out, Ok(EnsureOutcome::Loaded { evicted: vec![] }));
+        let loaded = lms.loaded.read().unwrap().clone();
+        assert!(loaded.contains(&"model-a".to_string()));
+        assert!(loaded.contains(&"model-b".to_string()));
+        let gpu = lms.last_gpu.lock().unwrap().clone().unwrap_or_default();
+        assert_ne!(gpu, "max");
+        assert_ne!(gpu, "");
+    }
+
+    #[tokio::test]
     async fn refuses_to_load_without_a_size_estimate() {
         let b = VramBroker::new(Default::default());
         let lms = mock_with(&[], &[]);
-        let hw = FixedGpu { total: 8 * GB, used: Arc::new(AtomicU64::new(0)) };
+        let hw = FixedGpu { available: None, total: 8 * GB, used: Arc::new(AtomicU64::new(0)) };
         let id = NodeId::from_bytes([8u8; 32]);
         let out = b.ensure_model(id, "model-b", &lms, &hw).await;
         assert_eq!(out, Err(EnsureError::UnknownSize("model-b".into())));
@@ -502,7 +587,7 @@ mod tests {
     async fn loads_without_gpu_ignoring_vram() {
         let b = VramBroker::new(VramConfig { safety_margin_bytes: GB, ..Default::default() });
         let lms = mock_with(&[("model-b", 500 * GB)], &[]);
-        let no_gpu = FixedGpu { total: 0, used: Arc::new(AtomicU64::new(0)) };
+        let no_gpu = FixedGpu { available: None, total: 0, used: Arc::new(AtomicU64::new(0)) };
         let id = NodeId::from_bytes([8u8; 32]);
         let out = b.ensure_model(id, "model-b", &lms, &no_gpu).await;
         assert_eq!(out, Ok(EnsureOutcome::Loaded { evicted: vec![] }));

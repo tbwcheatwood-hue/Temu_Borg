@@ -2,13 +2,17 @@
 
 **Temu Borg** is a LAN AI swarm orchestrator. Each machine running LM Studio also runs the `lm-swarm` daemon. Clients talk to one OpenAI-compatible gateway, and the daemon routes chat completions to a trusted node that has the model.
 
-The console below is the running UI at `http://127.0.0.1:5173/`, captured with no keys saved. The top bar shows this machine's CPU temperature and each GPU's temperature and fan speed. Settings holds the gateway key and the admin key. Chat uses the gateway key. Nodes, roles, and scheduling use the admin key. Until those are entered, the model list, the node list, and the profile weights stay empty.
+The console below is the running UI at `http://127.0.0.1:5173/` on this machine. The top bar shows gateway status, CPU temperature, and each GPU on its own: temperature, fan percent, utilization, and used VRAM against that card's total. The RAM pill is measured system memory (`sysinfo`), with the LM Studio offload mode beside it (`gpu ratio` when `lms load --gpu` accepts an offload ratio). That RAM figure is not extra VRAM, and the two cards are not added together. A filled mark in the model list is a model LM Studio already has loaded. Settings holds the gateway key and the admin key. Chat uses the gateway key. Nodes, roles, and scheduling use the admin key.
 
-![Temu Borg console on a desktop window](docs/images/ui-desktop.png)
+![Temu Borg console on a wide window, with per-GPU VRAM, measured RAM, run mode, and agent tools](docs/images/ui-desktop.png)
 
-The same screen stacks when the window is narrow.
+The same screen stacks when the window is narrow. Each GPU and the RAM line wrap onto their own row.
 
 ![Temu Borg console on a narrow window](docs/images/ui-narrow.png)
+
+Run mode is `automatic`, `direct`, `swarm`, `consensus`, or `resource-saver`. Agent tools can be on in every mode. Direct calls `POST /v1/agent/completions`. The other modes call `POST /orchestrator/tasks`, and tool-capable roles use that same loop. A reply that names a workspace QR file is drawn in the chat, on a white square, from `GET /v1/workspace/qr-<hex>.png`.
+
+![A QR request in the chat. The reply names the PNG, and the picture is shown under it.](docs/images/chat-qr.png)
 
 ```bash
 curl http://localhost:8080/health
@@ -34,7 +38,8 @@ Every machine runs `lm-swarm`. Each daemon:
 4. **Schedules** `/v1/chat/completions` onto a trusted node that actually has the requested model. Scoring uses VRAM, load state, health, GPU and CPU samples, and manual priority.
 5. **Brokers VRAM** on the node that will serve the request. Idle models can be unloaded. A model with in-flight requests is not unloaded.
 6. **Serves** `http://<swarm-ip>:8080/v1` and proxies the completion, including SSE streams, to that node's LM Studio.
-7. **Plans** a workflow when a task needs one. Automatic mode leaves a short chat on the streaming path. Swarm, consensus, and resource-saver modes use the orchestrator. Each GPU is scheduled on its own VRAM, temperature, and load. See `docs/ORCHESTRATOR.md`.
+7. **Plans** a workflow when a task needs one. Automatic mode leaves a short chat on the streaming path. Swarm, consensus, and resource-saver modes use the orchestrator. Each GPU is scheduled on its own VRAM, temperature, and load. A model that is already loaded is admitted without reserving its weights a second time. See `docs/ORCHESTRATOR.md`.
+8. **Runs tools** on this machine when agent tools are on. Direct mode and orchestrated roles that are allowed to call tools share `daemon/src/tools/agent.rs`. Judges read the tool results and do not call tools. A task that requires a file or a QR code is not complete on a prose claim. See `docs/TOOLS.md`.
 
 Beacons are signed with the node's Ed25519 key. The node id is SHA-256 of the public key. Node-to-node load and unload calls are signed too. Discovery does not grant trust.
 
@@ -81,13 +86,15 @@ flowchart TB
     NodeB -.->|beacon| Swarm
 ```
 
-The control plane (discovery, trust, scheduling, VRAM decisions, SQLite) does not run inference. The data plane forwards a normal chat body to LM Studio and relays the response, including fields the gateway does not interpret (`tools`, images, `response_format`). A request with `"agent": true`, or `POST /v1/agent/completions`, runs the local tool loop instead. See `docs/TOOLS.md`.
+The control plane (discovery, trust, scheduling, VRAM decisions, SQLite) does not run inference. The data plane forwards a normal chat body to LM Studio and relays the response, including fields the gateway does not interpret (`tools`, images, `response_format`). A request with `"agent": true`, or `POST /v1/agent/completions`, runs the local tool loop instead. Orchestrated roles that run tools call that same loop. See `docs/TOOLS.md`.
 
 ---
 
 ## Frontend
 
-The Vite + React UI (`frontend/`, dev server on `:5173`) proxies `/v1`, `/api`, `/health`, and `/telemetry` to `127.0.0.1:8080`. The top bar is one row: gateway status, this machine's CPU temperature and fan, each GPU's temperature and fan, and a Settings tab. CPU temperature is `k10temp` Tctl or `coretemp` Package id 0. CPU fan speed is RPM only when a hwmon label names the CPU fan. GPU fan speed is the percent `nvidia-smi` reports, not RPM. A missing sensor is left blank. Settings holds the endpoint, the node id, the gateway key, and the admin key. The page also shows the model list, a streaming chat box, and a tools switch. With tools on, the chat calls `POST /v1/agent/completions` and shows each tool request, its status, and its result. The backend select is swarm, Ollama, or a configured OpenAI-compatible server. The protocol select is auto, native, or assisted. Node trust and revoke, a pending address move, VRAM and link class, role assignment, and the six scheduling profiles stay on the side. VRAM conservation stays on screen next to the hardware weights of the profile the next chat uses. Choosing a profile saves it, and the next start keeps that choice ahead of `scheduling.profile`. `launch.sh` starts the user service if it is down, starts the dev server if port 5173 is closed, and opens the console.
+The Vite + React UI (`frontend/`, dev server on `:5173`) proxies `/v1`, `/api`, `/health`, `/orchestrator`, and `/telemetry` to `127.0.0.1:8080`. The top bar shows gateway status, this machine's CPU temperature and fan, each GPU's temperature, fan, utilization, and VRAM, measured free RAM against total RAM, and a Settings button. CPU temperature is `k10temp` Tctl or `coretemp` Package id 0. CPU fan speed is RPM only when a hwmon label names the CPU fan. GPU fan speed is the percent `nvidia-smi` reports, not RPM. A missing sensor is left blank. RAM comes from `sysinfo` available memory. The label next to it is `gpu ratio` when LM Studio's `lms load --gpu` is an offload ratio, and it is omitted when that flag was not found. Settings holds the endpoint, the node id, the gateway key, and the admin key.
+
+The page shows the model list, a run-mode select, an agent-tools switch, and the chat. Direct mode with tools calls `POST /v1/agent/completions` and shows each tool request, its status, and its result. Automatic, swarm, consensus, and resource-saver call `POST /orchestrator/tasks` and list each role's state. With tools on, those roles that are allowed to call tools use the same loop, and the stage list shows each call. A chat message that contains `qr-<hex>.png` loads that file from `GET /v1/workspace/<name>` and draws it on white. The backend select (swarm, Ollama, or a configured OpenAI-compatible server) and the protocol select (auto, native, or assisted) are on the Direct path. Node trust and revoke, a pending address move, VRAM and link class, role assignment, and the six scheduling profiles stay on the side. VRAM conservation stays on screen next to the hardware weights of the profile the next chat uses. Choosing a profile saves it, and the next start keeps that choice ahead of `scheduling.profile`. `launch.sh` starts the user service if it is down, starts the dev server if port 5173 is closed, and opens the console.
 
 ---
 
@@ -184,6 +191,7 @@ manual_priorities = []             # [{ node_id = "<64 hex>", priority = 5 }]
 safety_margin_bytes = 2147483648   # 2 GiB
 load_timeout_secs = 300
 unload_timeout_secs = 120
+ram_reserve_bytes = 0              # 0 means 2 GiB left for the OS
 
 [auth]
 enabled = true
@@ -202,7 +210,7 @@ draft_model = null
 model_dir = null                   # required existing directory when llama.enabled is true
 ```
 
-`--init-config` generates the two API keys, turns auth on, binds the gateway to loopback, and writes the file mode `0600`. `inference_port` is the local LM Studio port advertised to peers.
+`--init-config` generates the two API keys, turns auth on, binds the gateway to loopback, and writes the file mode `0600`. `inference_port` is the local LM Studio port advertised to peers. A missing `[tools]` or `[orchestrator]` table keeps the defaults in `docs/CONFIG.md`. `vram.ram_reserve_bytes` of 0 means 2 GiB of system RAM is left for the OS.
 
 Startup validation rejects an empty node name, a zero safety margin, a zero peer timeout, a zero broadcast interval while discovery is on, a zero telemetry interval, a zero request timeout, a zero probe timeout, a manual peer that is not `ip:port`, TLS config with only one path or a missing file, a non-loopback bind without TLS unless `gateway.allow_plaintext_lan` is true, `auth.enabled` with an empty gateway or admin key, and `llama.enabled` without an existing `llama.model_dir`. The gateway key and the admin key are separate: `/v1` and `/telemetry` take the gateway key, and `/api/nodes`, `/api/roles`, and `/api/scheduling` take the admin key.
 
@@ -214,8 +222,13 @@ Startup validation rejects an empty node name, a zero safety margin, a zero peer
 |---|---|---|---|
 | `/health` | GET | none | `{ status, service, endpoint, node_id, thermal }`. `thermal` is this node's CPU temperature, CPU fan RPM, and each GPU's temperature and fan percent. Missing sensors are null |
 | `/v1/models` | GET | gateway key when auth is on | Models in the registry. Each entry has `id`, `loaded`, `node`, `local` |
-| `/v1/chat/completions` | POST | gateway key when auth is on | Routed chat completion. `stream: true` returns SSE |
+| `/v1/chat/completions` | POST | gateway key when auth is on | Routed chat completion. `stream: true` returns SSE. `"agent": true` runs the local tool loop |
+| `/v1/agent/completions` | POST | gateway key when auth is on | The interactive tool loop. SSE events include tool requests, results, and text |
+| `/v1/workspace/{name}` | GET | gateway key when auth is on | A workspace QR image. The name must be `qr-<hex>.png`. Anything else is 404 |
 | `/v1/embeddings` | POST | gateway key when auth is on | Proxied embeddings. The daemon does not invent vectors |
+| `/orchestrator/status` | GET | gateway key when auth is on | Workflow counts and measured RAM. `memory.source` is `sysinfo` or `unmeasured` |
+| `/orchestrator/tasks` | POST | gateway key when auth is on | Start a workflow. `tools: true` lets tool-capable roles call the agent loop |
+| `/orchestrator/tasks/{id}` | GET | gateway key when auth is on | Workflow state, node tool evidence, and `final_text` |
 | `/api/nodes` | GET | admin key when auth is on | Known nodes, including VRAM and link class when measured |
 | `/api/nodes/{node_id}/trust` | POST | admin key when auth is on | Body `{ "trust": "trusted" }` or `"revoked"` |
 | `/api/roles` | POST | admin key when auth is on | Body `{ "role": "coder", "model": "<model id>" }` |
@@ -234,7 +247,7 @@ With auth enabled, `/v1` and `/telemetry` accept the gateway key. `/api/nodes`, 
 
 `model` may be a model id, or `swarm/<role>` after `POST /api/roles` tags a model with that role. A `.gguf` path is served by llama.cpp only when `llama.enabled` is true, the file is inside `llama.model_dir`, and `llama-server` is installed. Otherwise the request stays on LM Studio. A second model restarts `llama-server` instead of reusing the first process.
 
-There is no patch-bay UI. Tool calling and vision are forwarded to LM Studio when the client sends them, and the daemon does not report them as supported.
+There is no patch-bay UI. A normal chat completion forwards a client `tools` array to LM Studio and does not run those calls. The daemon runs tools only on the agent path (`"agent": true`, `POST /v1/agent/completions`, or an orchestrated role with tools enabled). It does not advertise a tool-calling or vision capability flag.
 
 ---
 
@@ -253,7 +266,7 @@ The scheduler scores: model already loaded, free VRAM, whether the model fits, q
 
 Queue depth is the number of in-flight requests the VRAM broker is tracking on that node. Peer latency and bandwidth come from the link probe after the first successful measurement. Local hardware samples and health are filled in by the sampler. A trusted or paired peer keeps the address stored when it was approved. A beacon from a new address waits until the operator accepts it.
 
-Before a request is proxied, the target node's broker estimates model size, keeps `vram.safety_margin_bytes` free, and may `lms unload` an idle model before `lms load`. A model with active requests is left loaded. If the model cannot fit, the request is refused.
+Before a request is proxied, the target node's broker estimates model size, keeps `vram.safety_margin_bytes` free, and may `lms unload` an idle model before `lms load`. A model with active requests is left loaded. A model LM Studio already has loaded is admitted on that card without reserving its weights again. If an unloaded model cannot fit on the freest single card, and system RAM was measured, and the overflow fits above `vram.ram_reserve_bytes`, the broker loads it with `lms load --gpu` set to an offload ratio. That ratio is not a device index. The daemon does not choose which layers stay on the GPU, and it does not add the two cards into one pool. Unknown RAM does not authorize a spill. If the model cannot fit and RAM cannot hold the overflow, the request is refused.
 
 ---
 
@@ -283,16 +296,18 @@ Before a request is proxied, the target node's broker estimates model size, keep
 
 ## Not in this build
 
-- Splitting one LM Studio request across nodes. llama.cpp RPC can offload a `.gguf` only when that backend is enabled, the binaries exist, and the peer is trusted. LM Studio's own API does not do this.
+- Splitting one LM Studio request across nodes or across the two GPUs. llama.cpp RPC can offload a `.gguf` only when that backend is enabled, the binaries exist, and the peer is trusted. LM Studio's own API does not do this. Parallel requests are separate completions, not one completion made faster.
+- Treating system RAM as VRAM. A spill uses LM Studio's offload ratio only when RAM was measured and the overflow fits above the reserve.
 - Speculative decoding until a draft file exists and a measured tokens/sec benefit is positive. No measurement is invented.
-- Tool-calling and vision capability flags. Those fields are forwarded, not advertised.
+- Tool-calling and vision capability flags. Those fields are forwarded on a normal chat completion, not advertised. The agent loop is a separate path.
 - A patch-bay or command-drawer UI.
 
 ---
 
 ## Known limitations
 
-- `lms load` flags are probed against the installed LM Studio. Unsupported flags fall back, and the error from `lms` is returned as-is.
+- `lms load` flags are probed against the installed LM Studio. Unsupported flags fall back, and the error from `lms` is returned as-is. `--gpu` is an offload ratio (`off`, `max`, or `0` to `1`) when the installed help text says so. It is not a device index.
+- The orchestrator admits each job on one GPU. A loaded model is not charged for its weights again. Two cards are never summed. A spill into system RAM happens only when RAM was measured and the overflow fits above `vram.ram_reserve_bytes`.
 - CPU fan RPM is reported only when a hwmon label names the CPU fan. NVIDIA fan speed is a percent of the card's intended speed, not RPM. AMD and Intel temperature and utilization depend on vendor tools. Missing readings stay unset.
 - Apple Silicon memory is one pool. The scheduler treats unified and discrete VRAM differently when the probe reports which it is.
 - A Windows build needs the Windows SDK `.lib` files, or `lld-link` from the Rust toolchain plus those libraries. See `.cargo/config.toml`.
@@ -326,6 +341,9 @@ Temu_Borg/
 │       ├── llama.rs            # optional llama.cpp planner
 │       ├── telemetry.rs        # WebSocket fan-out
 │       ├── control/            # swarm, scheduler, VRAM broker
+│       ├── tools/              # agent loop, sandbox, QR, MCP calls
+│       ├── mcp/
+│       ├── orchestrator/       # plan, per-GPU admission, judges
 │       └── data/               # gateway, router, streaming proxy, rate limit
 ├── frontend/
 ├── services/
@@ -339,8 +357,11 @@ Temu_Borg/
     ├── API.md
     ├── CONFIG.md
     ├── LIMITATIONS.md
+    ├── ORCHESTRATOR.md
+    ├── TOOLS.md
     ├── PAIRING.md
-    └── SECURITY.md
+    ├── SECURITY.md
+    └── images/
 ```
 
 `docs/` matches this daemon. `lm-swarm.toml` on a running machine is gitignored because it can hold API keys.
@@ -355,7 +376,8 @@ Temu_Borg/
 | 2 | OpenAI chat and embeddings gateway, routing, streaming, role assignment | In this build |
 | 3 | VRAM broker, safe unload/load, signed remote lifecycle, link probe | In this build |
 | 4 | llama.cpp speculative decoding and RPC offload | Optional, and only with real binaries and a real measurement. Not LM Studio native |
-| 5 | Operator UI | Chat, models, trust, VRAM, link class, roles, scheduling profiles, CPU and GPU temperature and fan speed |
+| 5 | Operator UI | Chat, models, trust, per-GPU VRAM, measured RAM, link class, roles, scheduling profiles, CPU and GPU temperature and fan speed, run modes, agent tools, QR images in the chat |
+| 6 | Orchestrator and tools | Workflows behind the existing gateway. Direct and tool-capable roles share one tool loop. A required QR or file is complete only after a verified tool result |
 
 ---
 

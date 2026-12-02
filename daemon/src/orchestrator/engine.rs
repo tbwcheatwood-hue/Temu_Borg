@@ -6,7 +6,7 @@ use crate::orchestrator::consensus::{self, Consensus, JudgeVerdict};
 use crate::orchestrator::gpu::{Assignment, GpuDevice, GpuPolicy, GpuScheduler, Job};
 use crate::orchestrator::plan::{self, assemble_context, render_template, role_prompt};
 use crate::orchestrator::select::{self, ModelCand, ModelChoice};
-use crate::orchestrator::types::{AgentRole, Class, NodeSpec, NodeState, TaskRequest};
+use crate::orchestrator::types::{AgentRole, ArtifactKind, Class, NodeSpec, NodeState, TaskRequest};
 use crate::store::Store;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,33 @@ pub struct CompleteRequest {
     pub prompt: String,
     pub max_tokens: u32,
     pub cancel: Arc<AtomicBool>,
+    pub role: AgentRole,
+    pub node_id: String,
+    pub workflow_id: String,
+    /// Use the shared interactive tool runtime for this role.
+    pub tools: bool,
+    pub artifact: Option<ArtifactKind>,
+    /// True when this task needs an artifact and no earlier node has verified one.
+    pub need_artifact: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolEvidence {
+    pub agent: String,
+    pub id: String,
+    pub name: String,
+    /// `proposed`, `executing`, `succeeded`, or `failed`.
+    pub status: String,
+    pub ok: bool,
+    pub output: String,
+    #[serde(default)]
+    pub artifact_path: Option<String>,
+    /// True only after the tool result was checked, not because the model said so.
+    #[serde(default)]
+    pub verified: bool,
+    /// Small data URL for an image the tool actually wrote. Empty for other tools.
+    #[serde(default)]
+    pub preview: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -37,6 +64,7 @@ pub struct CompleteResponse {
     pub text: String,
     pub total_tokens: u32,
     pub model: String,
+    pub tools: Vec<ToolEvidence>,
 }
 
 #[async_trait]
@@ -58,6 +86,8 @@ pub struct WorkflowNode {
     pub output: String,
     pub error: Option<String>,
     pub verdict: Option<JudgeVerdict>,
+    #[serde(default)]
+    pub tools: Vec<ToolEvidence>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -74,6 +104,9 @@ pub struct Workflow {
     pub trace: Vec<String>,
     pub rounds: u32,
     pub repeats: HashMap<String, u32>,
+    /// When true, tool-capable roles run the shared interactive tool loop.
+    #[serde(default)]
+    pub tools_enabled: bool,
 }
 
 struct Inner {
@@ -126,8 +159,30 @@ impl Orchestrator {
         self.cfg.enabled
     }
 
+    pub fn observe_host(&self, total: Option<u64>, available: Option<u64>, reserve: u64, offload: bool) {
+        let mut inner = self.inner.lock().expect("orchestrator");
+        inner.gpus.observe_host(total, available, reserve, offload);
+        let pressure = inner.gpus.ram_pressure();
+        if pressure {
+            inner.breakers.trip("memory:ram", "available system RAM is inside the reserve");
+        } else if inner.breakers.state_of("memory:ram") != BreakerState::Closed {
+            inner.breakers.succeed("memory:ram");
+        }
+    }
+
     pub fn observe_gpus(&self, devices: Vec<GpuDevice>) {
-        self.inner.lock().expect("orchestrator").gpus.observe(devices);
+        let mut inner = self.inner.lock().expect("orchestrator");
+        inner.gpus.observe(devices);
+        let hot = inner.gpus.hot();
+        let indexes: Vec<u32> = inner.gpus.devices().iter().map(|device| device.index).collect();
+        for index in indexes {
+            let key = format!("gpu:{index}");
+            if hot.contains(&index) {
+                inner.breakers.trip(&key, "gpu is above the thermal or power limit");
+            } else if inner.breakers.state_of(&key) != BreakerState::Closed {
+                inner.breakers.succeed(&key);
+            }
+        }
     }
 
     pub fn cancel(&self, id: &str) -> bool {
@@ -145,9 +200,27 @@ impl Orchestrator {
     }
 
     pub fn workflows(&self) -> Vec<Workflow> {
-        let mut list: Vec<Workflow> = self.inner.lock().expect("orchestrator").workflows.values().cloned().collect();
+        let inner = self.inner.lock().expect("orchestrator");
+        let mut by_id = HashMap::new();
+        if let Some(store) = &inner.store
+            && let Ok(rows) = store.list_workflows(50)
+        {
+            for (_status, body) in rows {
+                if let Ok(workflow) = serde_json::from_str::<Workflow>(&body) {
+                    by_id.insert(workflow.id.clone(), workflow);
+                }
+            }
+        }
+        for (id, workflow) in &inner.workflows {
+            by_id.insert(id.clone(), workflow.clone());
+        }
+        let mut list: Vec<Workflow> = by_id.into_values().collect();
         list.sort_by(|a, b| a.id.cmp(&b.id));
         list
+    }
+
+    pub fn cached_workflow_count(&self) -> usize {
+        self.inner.lock().expect("orchestrator").workflows.len()
     }
 
     pub fn status_json(&self) -> serde_json::Value {
@@ -180,6 +253,8 @@ impl Orchestrator {
                 })
             })
             .collect();
+        let (ram_total, ram_available, ram_reserve, offload, ram_reserved) = inner.gpus.host_snapshot();
+        let pressure = inner.gpus.ram_pressure();
         serde_json::json!({
             "enabled": self.cfg.enabled,
             "mode": self.cfg.mode.to_string(),
@@ -191,6 +266,16 @@ impl Orchestrator {
             "gpus": gpus,
             "circuit_breakers": breakers,
             "multi_gpu_backend": self.cfg.multi_gpu_backend,
+            "memory": {
+                "ram_total": ram_total,
+                "ram_available": ram_available,
+                "ram_reserve": ram_reserve,
+                "ram_reserved": ram_reserved,
+                "pressure": pressure,
+                "source": if ram_total.is_some() { "sysinfo" } else { "unmeasured" },
+                "lm_studio_gpu_offload": offload,
+                "note": "lm_studio_gpu_offload is the installed lms load --gpu ratio (off, max, or 0..1). It is not a second VRAM pool and it does not add the two GPUs together. Layer placement is reported only as the ratio passed to LM Studio.",
+            },
         })
     }
 
@@ -227,6 +312,7 @@ impl Orchestrator {
                 output: String::new(),
                 error: None,
                 verdict: None,
+                tools: Vec::new(),
             })
             .collect();
         let workflow = Workflow {
@@ -242,6 +328,7 @@ impl Orchestrator {
             trace: vec!["task planned".into()],
             rounds: 0,
             repeats: HashMap::new(),
+            tools_enabled: task.tools,
         };
         {
             let mut inner = self.inner.lock().expect("orchestrator");
@@ -342,6 +429,7 @@ impl Orchestrator {
             self.run_chunk(id, &judges, specs, catalog, completer, preferred, max_tokens).await;
             consensus = consensus::evaluate(&self.verdicts(id), self.cfg.min_judge_passes as usize);
         }
+        consensus.shared_model = self.panel_shared_one_model(id);
         self.publish(id, "ConsensusReached", consensus.summary.clone());
         let mut inner = self.inner.lock().expect("orchestrator");
         if let Some(workflow) = inner.workflows.get_mut(id) {
@@ -352,6 +440,7 @@ impl Orchestrator {
     async fn run_chunk(&self, id: &str, node_ids: &[String], specs: &[NodeSpec], catalog: &[ModelCand], completer: &dyn Completer, preferred: Option<&str>, max_tokens: u32) {
         let mut jobs = Vec::new();
         let mut chosen = Vec::new();
+        let mut used_in_wave = HashSet::new();
         for node_id in node_ids {
             let Some(spec) = specs.iter().find(|spec| &spec.id == node_id) else { continue };
             if !self.depth_ok(spec.depth) {
@@ -361,20 +450,22 @@ impl Orchestrator {
             let role = spec.judge.map(|kind| kind.as_str()).unwrap_or(spec.role.as_str());
             let prefer = if spec.role == AgentRole::Synthesizer { preferred } else { None };
             let choice = {
-                let visited = HashSet::new();
                 let saver = self.mode_of(id) == OrchestratorMode::ResourceSaver;
-                select::select(role, prefer, catalog, &visited, saver)
+                let fresh = select::select(role, prefer, catalog, &used_in_wave, saver);
+                fresh.or_else(|| select::select(role, prefer, catalog, &HashSet::new(), saver))
             };
             let Some(choice) = choice else {
                 self.fail_node(id, &spec.id, "no healthy model is available");
                 continue;
             };
+            used_in_wave.insert(choice.id.clone());
             jobs.push(Job {
                 model: choice.id.clone(),
                 model_bytes: choice.memory,
                 context_tokens: max_tokens.min(1024),
                 prefer: choice.gpu,
                 allow_multi: self.cfg.multi_gpu_backend,
+                resident: choice.loaded,
             });
             chosen.push((spec.id.clone(), choice));
         }
@@ -396,6 +487,7 @@ impl Orchestrator {
                 context_tokens: max_tokens.min(1024),
                 prefer: choice.gpu,
                 allow_multi: false,
+                resident: choice.loaded,
             };
             let assignment = {
                 let mut inner = self.inner.lock().expect("orchestrator");
@@ -406,13 +498,46 @@ impl Orchestrator {
                     let assignment = list.pop().unwrap();
                     self.run_node(id, node_id, choice, assignment, specs, catalog, completer, max_tokens).await;
                 }
-                None => self.fail_node(id, &node_id, "no GPU can hold this model inside the safety margin"),
+                None => match self.fit_failover(id, &choice, catalog, max_tokens) {
+                    Some((choice, assignment)) => {
+                        self.run_node(id, node_id, choice, assignment, specs, catalog, completer, max_tokens).await;
+                    }
+                    None => self.fail_node(id, &node_id, "no GPU can hold this model inside the safety margin"),
+                },
             }
         }
     }
 
+    fn fit_failover(&self, id: &str, choice: &ModelChoice, catalog: &[ModelCand], max_tokens: u32) -> Option<(ModelChoice, Assignment)> {
+        let saver = self.mode_of(id) == OrchestratorMode::ResourceSaver;
+        let mut visited = HashSet::new();
+        visited.insert(choice.id.clone());
+        let mut failed = choice.id.clone();
+        while let Some(next) = select::failover(&failed, catalog, &visited, saver) {
+            visited.insert(next.id.clone());
+            let job = Job {
+                model: next.id.clone(),
+                model_bytes: next.memory,
+                context_tokens: max_tokens.min(1024),
+                prefer: next.gpu,
+                allow_multi: false,
+                resident: next.loaded,
+            };
+            let assignment = {
+                let mut inner = self.inner.lock().expect("orchestrator");
+                inner.gpus.allocate(std::slice::from_ref(&job))
+            };
+            if let Some(mut list) = assignment {
+                self.note(id, "ModelSelected", format!("failover {failed} -> {} because the first model does not fit", next.id));
+                return Some((next, list.pop()?));
+            }
+            failed = next.id.clone();
+        }
+        None
+    }
+
     async fn fanout(&self, id: &str, chosen: Vec<(String, ModelChoice)>, assignments: Vec<Assignment>, specs: &[NodeSpec], catalog: &[ModelCand], completer: &dyn Completer, max_tokens: u32) {
-        let limit = self.cfg.max_parallel.max(1);
+        let limit = if self.ram_pressure() { 1 } else { self.cfg.max_parallel.max(1) };
         for chunk in chosen.into_iter().zip(assignments).collect::<Vec<_>>().chunks(limit) {
             let mut futs = Vec::new();
             for ((node_id, choice), assignment) in chunk.iter().cloned() {
@@ -461,12 +586,26 @@ impl Orchestrator {
                 break;
             }
             self.publish(id, "InferenceStarted", choice.id.clone());
+            let (tools_enabled, artifact, need_artifact) = {
+                let inner = self.inner.lock().expect("orchestrator");
+                let workflow = inner.workflows.get(id);
+                let artifact = workflow.and_then(|workflow| workflow.class.artifact);
+                let tools_enabled = workflow.is_some_and(|workflow| workflow.tools_enabled) && spec.role.runs_tools();
+                let verified = workflow.is_some_and(|workflow| workflow.nodes.iter().any(|node| node.tools.iter().any(|tool| tool.verified)));
+                (tools_enabled, artifact, artifact.is_some() && !verified)
+            };
             let request = CompleteRequest {
                 model: choice.id.clone(),
                 system: system.clone(),
                 prompt: prompt.clone(),
                 max_tokens,
                 cancel: Arc::clone(&cancel),
+                role: spec.role,
+                node_id: node_id.clone(),
+                workflow_id: id.to_string(),
+                tools: tools_enabled,
+                artifact,
+                need_artifact,
             };
             let result = tokio::time::timeout(Duration::from_secs(self.cfg.agent_timeout_secs), completer.complete(request)).await;
             let failure = match result {
@@ -478,8 +617,11 @@ impl Orchestrator {
                         self.publish(id, "CircuitBreakerOpened", reason);
                         break;
                     }
+                    for tool in &response.tools {
+                        self.publish(id, "ToolResult", format!("{} {} {}: {}", spec.role.as_str(), tool.name, tool.status, tool.output.chars().take(180).collect::<String>()));
+                    }
                     let verdict = spec.judge.map(|kind| consensus::parse_judge_output(&response.text, &node_id, kind));
-                    self.complete_node(id, &node_id, &response.text, verdict, &choice);
+                    self.complete_node(id, &node_id, &response.text, verdict, &choice, response.tools);
                     self.publish(id, "InferenceCompleted", node_id.clone());
                     break;
                 }
@@ -487,8 +629,14 @@ impl Orchestrator {
                 Err(_) => Some("inference timed out".into()),
             };
             let Some(reason) = failure else { break };
-            self.inner.lock().expect("orchestrator").breakers.fail(&model_key, reason.clone());
-            self.publish(id, "CircuitBreakerOpened", format!("{}: {reason}", choice.id));
+            {
+                let mut inner = self.inner.lock().expect("orchestrator");
+                inner.breakers.fail(&model_key, reason.clone());
+                if inner.breakers.state_of(&model_key) == BreakerState::Open {
+                    drop(inner);
+                    self.publish(id, "CircuitBreakerOpened", format!("{}: {reason}", choice.id));
+                }
+            }
             if !self.inner.lock().expect("orchestrator").breakers.retries_left(attempts) {
                 self.fail_node(id, &node_id, &reason);
                 break;
@@ -527,6 +675,9 @@ impl Orchestrator {
         if let Some(consensus) = &workflow.consensus {
             artifacts.push(("consensus".into(), consensus.summary.clone()));
         }
+        if let Some(kind) = workflow.class.artifact {
+            artifacts.push(("tool-evidence".into(), tool_evidence_text(&workflow.nodes, kind)));
+        }
         let context = assemble_context(&workflow.prompt, &artifacts, self.cfg.context_chars);
         let mut vars = std::collections::BTreeMap::new();
         vars.insert("context".into(), context);
@@ -537,6 +688,7 @@ impl Orchestrator {
     fn conclude(&self, id: &str) {
         let mut inner = self.inner.lock().expect("orchestrator");
         let store = inner.store.clone();
+        let saved = {
         let Some(workflow) = inner.workflows.get_mut(id) else { return };
         if workflow.status == NodeState::Failed {
             return;
@@ -555,9 +707,19 @@ impl Orchestrator {
         } else {
             text
         };
-        if failed && workflow.final_text.is_empty() {
+        let artifact_missing = workflow.class.artifact.is_some() && !workflow.nodes.iter().any(|node| node.tools.iter().any(|tool| tool.verified));
+        if artifact_missing {
             workflow.status = NodeState::Failed;
-            workflow.error = Some("a required step failed".into());
+            workflow.error = Some("task required a verified tool artifact; a text claim is not completion".into());
+        } else if failed && workflow.final_text.is_empty() {
+            workflow.status = NodeState::Failed;
+            let detail = workflow
+                .nodes
+                .iter()
+                .find(|node| node.state == NodeState::Failed)
+                .and_then(|node| node.error.clone())
+                .unwrap_or_else(|| "a required step failed".into());
+            workflow.error = Some(detail);
         } else if failed {
             workflow.status = NodeState::Completed;
             workflow.error = Some("completed with a failed branch".into());
@@ -567,8 +729,11 @@ impl Orchestrator {
         workflow.trace.push("workflow completed".into());
         let body = serde_json::to_string(&*workflow).unwrap_or_default();
         let status = format!("{:?}", workflow.status);
-        if let Some(store) = store {
-            let _ = store.save_workflow(id, &status, &body);
+        store.as_ref().is_some_and(|store| store.save_workflow(id, &status, &body).is_ok())
+        };
+        if saved {
+            inner.workflows.remove(id);
+            inner.cancel.remove(id);
         }
         drop(inner);
         self.publish(id, "WorkflowCompleted", "done");
@@ -586,6 +751,16 @@ impl Orchestrator {
         drop(inner);
         self.publish(id, "WorkflowFailed", error.unwrap_or_default());
         self.checkpoint(id);
+        self.release_cached(id);
+    }
+
+    fn release_cached(&self, id: &str) {
+        let mut inner = self.inner.lock().expect("orchestrator");
+        let finished = inner.workflows.get(id).is_some_and(|workflow| workflow.status != NodeState::Running);
+        if finished && inner.store.is_some() {
+            inner.workflows.remove(id);
+            inner.cancel.remove(id);
+        }
     }
 
     fn checkpoint(&self, id: &str) {
@@ -598,10 +773,15 @@ impl Orchestrator {
         self.publish(id, "WorkflowCheckpointed", id.to_string());
     }
 
+    fn ram_pressure(&self) -> bool {
+        self.inner.lock().expect("orchestrator").gpus.ram_pressure()
+    }
+
     fn release(&self, assignment: &Assignment) {
         if let Some(index) = assignment.gpu_index {
             let mut inner = self.inner.lock().expect("orchestrator");
             inner.gpus.release(index, assignment.reserved_bytes);
+            inner.gpus.release_ram(assignment.ram_bytes);
             for extra in &assignment.multi_gpu {
                 if *extra != index {
                     inner.gpus.release(*extra, assignment.reserved_bytes);
@@ -621,7 +801,7 @@ impl Orchestrator {
         }
     }
 
-    fn complete_node(&self, id: &str, node_id: &str, text: &str, verdict: Option<JudgeVerdict>, choice: &ModelChoice) {
+    fn complete_node(&self, id: &str, node_id: &str, text: &str, verdict: Option<JudgeVerdict>, choice: &ModelChoice, tools: Vec<ToolEvidence>) {
         let mut inner = self.inner.lock().expect("orchestrator");
         if let Some(node) = inner.workflows.get_mut(id).and_then(|workflow| workflow.nodes.iter_mut().find(|node| node.id == node_id)) {
             node.state = NodeState::Completed;
@@ -630,6 +810,7 @@ impl Orchestrator {
             node.model = Some(choice.id.clone());
             node.substituted_from = choice.substituted_from.clone();
             node.error = None;
+            node.tools = tools;
         }
     }
 
@@ -678,6 +859,15 @@ impl Orchestrator {
         self.inner.lock().expect("orchestrator").workflows.get(id).and_then(|workflow| workflow.nodes.iter().find(|node| node.id == node_id)).is_some_and(|node| node.id.starts_with("judge-"))
     }
 
+    fn panel_shared_one_model(&self, id: &str) -> bool {
+        let inner = self.inner.lock().expect("orchestrator");
+        let Some(workflow) = inner.workflows.get(id) else { return false };
+        let mut models: Vec<&str> = workflow.nodes.iter().filter(|node| node.verdict.is_some()).filter_map(|node| node.model.as_deref()).collect();
+        models.sort_unstable();
+        models.dedup();
+        models.len() <= 1
+    }
+
     fn verdicts(&self, id: &str) -> Vec<JudgeVerdict> {
         self.inner
             .lock()
@@ -713,7 +903,7 @@ impl Orchestrator {
     }
 
     fn open_breaker(&self, key: &str, reason: &str) {
-        self.inner.lock().expect("orchestrator").breakers.fail(key, reason);
+        self.inner.lock().expect("orchestrator").breakers.trip(key, reason);
     }
 
     fn note(&self, id: &str, name: &str, detail: impl Into<String>) {
@@ -755,6 +945,28 @@ fn repair_judge_specs(mut specs: Vec<NodeSpec>) -> Vec<NodeSpec> {
     specs
 }
 
+fn tool_evidence_text(nodes: &[WorkflowNode], kind: ArtifactKind) -> String {
+    let mut lines = vec![format!("Required artifact: {kind:?}. A prose claim is not evidence. Do not PASS unless a tool result below is verified.")];
+    let mut any = false;
+    for node in nodes {
+        for tool in &node.tools {
+            any = true;
+            lines.push(format!(
+                "{} called {} status {} verified {} path {}",
+                node.role.as_str(),
+                tool.name,
+                tool.status,
+                tool.verified,
+                tool.artifact_path.as_deref().unwrap_or("-")
+            ));
+        }
+    }
+    if !any {
+        lines.push("Tool evidence: none.".into());
+    }
+    lines.join("\n")
+}
+
 pub fn devices_from_hardware(node_id: &str, gpus: &[crate::hardware::traits::GpuInfo]) -> Vec<GpuDevice> {
     gpus.iter().map(|gpu| GpuDevice::from_info(node_id, gpu)).collect()
 }
@@ -785,7 +997,7 @@ mod tests {
             } else {
                 format!("result from {}", request.model)
             };
-            Ok(CompleteResponse { text, total_tokens: 12, model: request.model })
+            Ok(CompleteResponse { text, total_tokens: 12, model: request.model, tools: Vec::new() })
         }
     }
 
@@ -835,6 +1047,7 @@ mod tests {
                     mode: OrchestratorMode::Automatic,
                     preferred_model: Some("coder-q8".into()),
                     max_tokens: 128,
+                    tools: false,
                 },
                 &catalog(),
                 &Scripted { fail_first: AtomicBool::new(false), security_fail: false },
@@ -853,6 +1066,7 @@ mod tests {
                     mode: OrchestratorMode::Automatic,
                     preferred_model: None,
                     max_tokens: 128,
+                    tools: false,
                 },
                 &catalog(),
                 &Scripted { fail_first: AtomicBool::new(true), security_fail: false },
@@ -873,6 +1087,7 @@ mod tests {
                     mode: OrchestratorMode::Consensus,
                     preferred_model: None,
                     max_tokens: 64,
+                    tools: false,
                 },
                 &catalog(),
                 &Scripted { fail_first: AtomicBool::new(false), security_fail: true },
@@ -882,6 +1097,7 @@ mod tests {
         let consensus = workflow.consensus.expect("judges ran");
         assert!(consensus.security_veto);
         assert!(!consensus.approved);
+        assert!(!consensus.shared_model, "two catalog models should not collapse onto one judge model");
         assert!(workflow.final_text.contains("veto") || workflow.final_text.contains("Security"));
     }
 
@@ -896,6 +1112,7 @@ mod tests {
                     mode: OrchestratorMode::Automatic,
                     preferred_model: Some("broken".into()),
                     max_tokens: 32,
+                    tools: false,
                 },
                 &catalog(),
                 &Scripted { fail_first: AtomicBool::new(true), security_fail: false },
@@ -925,7 +1142,7 @@ mod tests {
                 if !self.seen.swap(true, Ordering::SeqCst) {
                     self.orch.cancel("cancel-me");
                 }
-                Ok(CompleteResponse { text: "step".into(), total_tokens: 1, model: request.model })
+                Ok(CompleteResponse { text: "step".into(), total_tokens: 1, model: request.model, tools: Vec::new() })
             }
         }
         let workflow = orch
@@ -936,6 +1153,7 @@ mod tests {
                     mode: OrchestratorMode::Swarm,
                     preferred_model: None,
                     max_tokens: 16,
+                    tools: false,
                 },
                 &catalog(),
                 &CancelAfter { orch: Arc::clone(&orch), seen: AtomicBool::new(false) },
@@ -964,6 +1182,7 @@ mod tests {
                     mode: OrchestratorMode::Direct,
                     preferred_model: Some("coder-q4".into()),
                     max_tokens: 16,
+                    tools: false,
                 },
                 &catalog(),
                 &Scripted { fail_first: AtomicBool::new(false), security_fail: false },
@@ -978,6 +1197,153 @@ mod tests {
         let again = restored.resume("keep", &catalog(), &Scripted { fail_first: AtomicBool::new(false), security_fail: false }).await.unwrap();
         assert!(again.final_text.contains("result from"));
         assert!(again.nodes.iter().all(|node| node.state == NodeState::Completed));
+    }
+
+    #[test]
+    fn a_hot_gpu_opens_only_its_own_breaker() {
+        let orch = engine();
+        orch.observe_gpus(vec![GpuDevice {
+            index: 0,
+            uuid: None,
+            name: "RTX 3050 0".into(),
+            vram_total: Some(8_000),
+            vram_used: Some(1_000),
+            utilization: Some(10.0),
+            temperature_c: Some(90.0),
+            power_watts: Some(40.0),
+            power_limit_watts: Some(70.0),
+            node_id: "local".into(),
+        }]);
+        let body = orch.status_json();
+        let keys: Vec<String> = body["circuit_breakers"].as_array().unwrap().iter().filter_map(|item| item["key"].as_str().map(str::to_string)).collect();
+        assert_eq!(keys, vec!["gpu:0".to_string()]);
+        orch.observe_gpus(vec![GpuDevice {
+            index: 0,
+            uuid: None,
+            name: "RTX 3050 0".into(),
+            vram_total: Some(8_000),
+            vram_used: Some(1_000),
+            utilization: Some(10.0),
+            temperature_c: Some(60.0),
+            power_watts: Some(40.0),
+            power_limit_watts: Some(70.0),
+            node_id: "local".into(),
+        }]);
+        assert!(orch.status_json()["circuit_breakers"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn finished_workflows_leave_memory_when_a_checkpoint_exists() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/orch-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Store::open(&dir.join("evict.db")).unwrap());
+        let mut cfg = OrchestratorConfig::default();
+        cfg.max_retries = 0;
+        let orch = Orchestrator::new(cfg, Some(store));
+        for id in ["one", "two"] {
+            orch.run(
+                TaskRequest {
+                    id: Some(id.into()),
+                    prompt: "hello there".into(),
+                    mode: OrchestratorMode::Direct,
+                    preferred_model: Some("coder-q4".into()),
+                    max_tokens: 16,
+                    tools: false,
+                },
+                &catalog(),
+                &Scripted { fail_first: AtomicBool::new(false), security_fail: false },
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(orch.cached_workflow_count(), 0);
+        assert!(orch.workflow("one").unwrap().final_text.contains("result from"));
+        assert!(orch.workflow("two").unwrap().final_text.contains("result from"));
+    }
+
+    struct QrTool;
+
+    #[async_trait]
+    impl Completer for QrTool {
+        async fn complete(&self, request: CompleteRequest) -> Result<CompleteResponse, String> {
+            if request.role == AgentRole::Coder && request.need_artifact {
+                let png = crate::tools::qr::generate_png("hello-from-swarm", 64, qrcode::EcLevel::M)?;
+                crate::tools::qr::verify_png(&png)?;
+                return Ok(CompleteResponse {
+                    text: "qr_generate wrote the image".into(),
+                    total_tokens: 4,
+                    model: request.model,
+                    tools: vec![ToolEvidence {
+                        agent: "coder".into(),
+                        id: "qr-1".into(),
+                        name: "qr_generate".into(),
+                        status: "succeeded".into(),
+                        ok: true,
+                        output: "verified png".into(),
+                        artifact_path: Some("qr-hello.png".into()),
+                        verified: true,
+                        preview: None,
+                    }],
+                });
+            }
+            Ok(CompleteResponse { text: format!("result from {}", request.model), total_tokens: 2, model: request.model, tools: Vec::new() })
+        }
+    }
+
+    #[tokio::test]
+    async fn swarm_qr_completes_only_after_a_verified_tool() {
+        let orch = engine();
+        let workflow = orch
+            .run(
+                TaskRequest {
+                    id: Some("qr-1".into()),
+                    prompt: "can you make a qr code for hello-from-swarm".into(),
+                    mode: OrchestratorMode::ResourceSaver,
+                    preferred_model: Some("coder-q4".into()),
+                    max_tokens: 32,
+                    tools: true,
+                },
+                &catalog(),
+                &QrTool,
+            )
+            .await
+            .unwrap();
+        assert_eq!(workflow.status, NodeState::Completed, "{:?}", workflow.error);
+        assert!(workflow.nodes.iter().any(|node| node.tools.iter().any(|tool| tool.verified && tool.name == "qr_generate")));
+    }
+
+    #[tokio::test]
+    async fn a_text_claim_does_not_complete_a_qr_task() {
+        let orch = engine();
+        let workflow = orch
+            .run(
+                TaskRequest {
+                    id: Some("qr-claim".into()),
+                    prompt: "can you make a qr code".into(),
+                    mode: OrchestratorMode::ResourceSaver,
+                    preferred_model: Some("coder-q4".into()),
+                    max_tokens: 32,
+                    tools: true,
+                },
+                &catalog(),
+                &Scripted { fail_first: AtomicBool::new(false), security_fail: false },
+            )
+            .await
+            .unwrap();
+        assert_eq!(workflow.status, NodeState::Failed);
+        assert!(workflow.error.unwrap_or_default().contains("verified"));
+    }
+
+    #[test]
+    fn ram_pressure_opens_the_memory_breaker() {
+        let orch = engine();
+        orch.observe_host(Some(8_000), Some(500), 2_000, true);
+        let status = orch.status_json();
+        assert_eq!(status["memory"]["pressure"], true);
+        assert!(status["circuit_breakers"].as_array().unwrap().iter().any(|item| item["key"] == "memory:ram"));
+        orch.observe_host(Some(8_000), Some(7_000), 2_000, true);
+        let status = orch.status_json();
+        assert_eq!(status["memory"]["pressure"], false);
     }
 
     #[test]

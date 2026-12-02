@@ -149,6 +149,19 @@ fn is_safe_model_key(key: &str) -> bool {
             .all(|c| c.is_ascii_graphic() || c == ' ')
 }
 
+/// True when `lms load --help` describes `--gpu` as an offload ratio.
+/// A missing CLI or an unrecognized help text reports false.
+pub fn gpu_offload_supported() -> bool {
+    let Some(cli) = which_lms() else {
+        return false;
+    };
+    let Ok(output) = std::process::Command::new(cli).args(["load", "--help"]).output() else {
+        return false;
+    };
+    let text = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    text.contains("offload ratio") || text.contains("offload-ratio")
+}
+
 /// Locate the `lms` executable.
 fn which_lms() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("PATH") {

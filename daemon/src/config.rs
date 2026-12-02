@@ -58,6 +58,10 @@ pub struct ToolsConfig {
     /// Use bubblewrap for commands when the binary exists.
     #[serde(default = "default_tools_enabled")]
     pub bubblewrap: bool,
+    /// Run commands on the host when bubblewrap is not available.
+    /// Missing from older configs, which keep the host shell off.
+    #[serde(default)]
+    pub allow_host_shell: bool,
     /// Permission names to refuse: `fs.read`, `fs.write`, `process.exec`, `mcp`.
     #[serde(default)]
     pub denied_permissions: Vec<String>,
@@ -140,6 +144,7 @@ impl Default for ToolsConfig {
             max_output_bytes: default_output_bytes(),
             max_write_bytes: default_write_bytes(),
             bubblewrap: true,
+            allow_host_shell: false,
             denied_permissions: Vec::new(),
             enabled_capabilities: Vec::new(),
             capability_overrides: HashMap::new(),
@@ -547,6 +552,9 @@ pub struct VramConfig {
     pub safety_margin_bytes: u64,
     pub load_timeout_secs: u64,
     pub unload_timeout_secs: u64,
+    /// System RAM left for the OS and desktop. `0` uses 2 GiB.
+    #[serde(default)]
+    pub ram_reserve_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -600,6 +608,7 @@ impl Default for Config {
                 safety_margin_bytes: 2 * 1024 * 1024 * 1024, // 2 GiB
                 load_timeout_secs: 300,
                 unload_timeout_secs: 120,
+                ram_reserve_bytes: 0,
             },
             auth: AuthConfig {
                 enabled: true,

@@ -67,9 +67,9 @@ The agent is offered:
 - `run_command` with the workspace as the working directory
 - tools discovered from configured MCP servers, named `mcp_<server>_<tool>`
 
-`qr_generate` stays on `POST /api/tools/qr/execute` and is not offered to the agent, so a coding task cannot substitute that helper for a program.
+`qr_generate` is offered to the interactive agent, in Direct mode and in orchestrated roles that run tools. It writes `qr-<hex>.png` in the workspace and returns `verified png` only after the file decodes as a PNG. The operator route `POST /api/tools/qr/execute` is the same tool. A task whose class requires a QR is not complete until that verification exists.
 
-File paths are resolved lexically and then through real paths. A symlink that leaves the workspace is rejected. Commands are refused when they contain `..` or a denylisted fragment such as `sudo` or `shutdown`. When `bwrap` exists and `tools.bubblewrap` is true, the command sees the workspace read-write and the system directories read-only. The network stays available so a local install can fetch a package. Commands run in a non-login shell. If the host resolver configuration is a symlink into `/run`, that directory is mounted read-only so name lookup works. Output and runtime are capped.
+File paths are resolved lexically and then through real paths. A symlink that leaves the workspace is rejected. Commands are refused when they contain `..` or a denylisted fragment such as `sudo` or `shutdown`. When `bwrap` exists and `tools.bubblewrap` is true, the command sees the workspace read-write and the system directories read-only. `/dev` is not mounted. If `bwrap` is missing, the command is refused unless `tools.allow_host_shell` is true. The operator API refuses moderate, high-risk, and destructive tools. The network stays available so a local install can fetch a package. Commands run in a non-login shell. If the host resolver configuration is a symlink into `/run`, that directory is mounted read-only so name lookup works. Output and runtime are capped.
 
 `tools.enabled_capabilities` empty means every category. Otherwise use `file`, `code`, `qr`, or `mcp`. `tools.denied_permissions` refuses `fs.read`, `fs.write`, `process.exec`, or `mcp`.
 

@@ -16,8 +16,8 @@ pub enum ToolSafety {
 }
 
 impl ToolSafety {
-    /// Unattended orchestration may run read-only and low-risk tools.
-    /// The interactive agent loop does not consult this.
+    /// Operator and unattended calls may run read-only and low-risk tools.
+    /// The interactive agent loop may run the rest, subject to the sandbox.
     pub fn admits_unattended(self) -> bool {
         matches!(self, Self::ReadOnly | Self::LowRisk)
     }

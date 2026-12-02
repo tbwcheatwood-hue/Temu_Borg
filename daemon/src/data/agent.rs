@@ -9,7 +9,7 @@ use crate::tools::agent::{self, AgentEvent, AgentRequest, ProtocolChoice};
 use crate::tools::capability::Protocol;
 use crate::tools::infer::{self, InferKind};
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -107,7 +107,7 @@ pub async fn run(state: GatewayState, mut body: Value) -> Response {
             AgentEvent::ToolRequest { id, name, arguments, status } => {
                 trace.push(json!({"id": id, "name": name, "arguments": arguments, "status": status}));
             }
-            AgentEvent::ToolResult { id, name, ok, output } => {
+            AgentEvent::ToolResult { id, name, ok, output, .. } => {
                 trace.push(json!({"id": id, "name": name, "ok": ok, "output": output, "status": if ok { "ok" } else { "error" }}));
             }
             AgentEvent::Error { message } => error = Some(message),
@@ -242,6 +242,48 @@ impl Stream for Sse {
     }
 }
 
+/// A QR PNG the tool loop already wrote. The name has to be `qr-` plus hex.
+/// Nothing else in the workspace is readable here.
+pub async fn workspace_png(State(state): State<GatewayState>, Path(name): Path<String>) -> Response {
+    if !qr_file_name(&name) {
+        return api_error(StatusCode::NOT_FOUND, "workspace file not found");
+    }
+    let Some(path) = find_qr(state.tools.workspace_root(), &name) else {
+        return api_error(StatusCode::NOT_FOUND, "workspace file not found");
+    };
+    match std::fs::read(&path) {
+        Ok(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "image/png")
+            .header(header::CACHE_CONTROL, "private, max-age=3600")
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Err(_) => api_error(StatusCode::NOT_FOUND, "workspace file not found"),
+    }
+}
+
+fn qr_file_name(name: &str) -> bool {
+    let Some(hex) = name.strip_prefix("qr-").and_then(|rest| rest.strip_suffix(".png")) else {
+        return false;
+    };
+    !hex.is_empty() && hex.chars().all(|ch| ch.is_ascii_hexdigit())
+}
+
+fn find_qr(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    let root = std::fs::canonicalize(root).ok()?;
+    let mut candidates = vec![root.join(name)];
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                candidates.push(entry.path().join(name));
+            }
+        }
+    }
+    candidates.into_iter().find(|path| {
+        path.is_file() && std::fs::canonicalize(path).ok().is_some_and(|real| real.starts_with(&root))
+    })
+}
+
 pub async fn ollama_models(State(state): State<GatewayState>) -> Response {
     let url = format!("{}/api/tags", state.tools.ollama_base().trim_end_matches('/'));
     match state.tools.http().get(url).timeout(Duration::from_secs(5)).send().await {
@@ -274,4 +316,18 @@ pub async fn set_capability(State(state): State<GatewayState>, Json(body): Json<
         state.tools.note_registry_capability(model, protocol == Protocol::Native);
     }
     Json(json!({"model": model, "protocol": protocol.map(|p| p.as_str()).unwrap_or("auto")})).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_hex_qr_name_is_readable() {
+        assert!(qr_file_name("qr-5ad752e79d45c383.png"));
+        assert!(!qr_file_name("../qr-abc.png"));
+        assert!(!qr_file_name("qr-abc.txt"));
+        assert!(!qr_file_name("notes.png"));
+        assert!(!qr_file_name("qr-.png"));
+    }
 }

@@ -236,7 +236,12 @@ pub async fn run(config: Config) -> Result<()> {
             draft,
             config.llama.model_dir.as_ref().map(std::path::PathBuf::from),
         )),
-        orchestrator: crate::orchestrator::Orchestrator::new(config.orchestrator.clone(), Some(Arc::clone(&store))),
+        orchestrator: {
+            let mut orch = config.orchestrator.clone();
+            // One margin for admission and for load/unload. Per-card free bytes still come from the hardware snapshot.
+            orch.vram_safety_margin_bytes = config.vram.safety_margin_bytes;
+            crate::orchestrator::Orchestrator::new(orch, Some(Arc::clone(&store)))
+        },
     };
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -375,6 +380,8 @@ pub async fn run(config: Config) -> Result<()> {
     let swarm_tel = Arc::clone(&swarm);
     let orchestrator_hw = Arc::clone(&state.orchestrator);
     let interval_ms = config.hardware.telemetry_interval_ms;
+    let ram_reserve = config.vram.ram_reserve_bytes;
+    let lm_offload = std::sync::OnceLock::new();
     let mut hardware_shutdown = shutdown_rx.clone();
     background.push(tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(interval_ms));
@@ -389,6 +396,14 @@ pub async fn run(config: Config) -> Result<()> {
                 _ = interval.tick() => {
                     let snapshot = hw.snapshot().await;
                     orchestrator_hw.observe_gpus(crate::orchestrator::devices_from_hardware(&node_id.to_hex(), &snapshot.gpus));
+                    let offload = if let Some(known) = lm_offload.get().copied() {
+                        known
+                    } else {
+                        let probed = tokio::task::spawn_blocking(crate::lms::cli::gpu_offload_supported).await.unwrap_or(false);
+                        let _ = lm_offload.set(probed);
+                        probed
+                    };
+                    orchestrator_hw.observe_host(snapshot.ram_total_bytes, snapshot.ram_available_bytes, ram_reserve, offload);
                     swarm_tel.update_hardware(node_id, snapshot);
                 }
             }

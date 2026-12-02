@@ -40,6 +40,7 @@ impl HardwareAdapter for CommonHardwareAdapter {
                 cpu_fan_rpm,
                 ram_used_bytes: Some(sys.used_memory()),
                 ram_total_bytes: Some(sys.total_memory()),
+                ram_available_bytes: Some(sys.available_memory()),
                 gpus,
                 uptime_seconds: None,
             }

@@ -37,6 +37,7 @@ manual_priorities = []                  # [{ node_id = "<64 hex>", priority = 5 
 safety_margin_bytes = 2147483648
 load_timeout_secs = 300
 unload_timeout_secs = 120
+ram_reserve_bytes = 0                   # 0 means 2 GiB left for the OS. Spill uses lms --gpu ratio only when RAM is measured.
 
 [auth]
 enabled = true
@@ -68,6 +69,7 @@ command_timeout_secs = 180
 max_output_bytes = 65536
 max_write_bytes = 1000000
 bubblewrap = true
+allow_host_shell = false               # host commands only when bubblewrap is missing and this is true
 denied_permissions = []                 # fs.read, fs.write, process.exec, mcp
 enabled_capabilities = []               # empty allows file, code, qr, mcp
 ollama_base = "http://127.0.0.1:11434"
@@ -90,7 +92,7 @@ repetition_threshold = 0.6
 temp_limit_celsius = 85
 temp_resume_celsius = 75
 power_limit_watts = 0                   # 0 disables the power trip
-vram_safety_margin_bytes = 536870912    # per GPU, not a combined pool
+vram_safety_margin_bytes = 536870912    # replaced at startup by [vram] safety_margin_bytes
 min_judge_passes = 2
 max_reassessment_rounds = 1
 kv_bytes_per_token = 2048               # admission estimate, not a measurement

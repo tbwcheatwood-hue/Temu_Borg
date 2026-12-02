@@ -56,6 +56,10 @@ pub struct Assignment {
     pub multi_gpu: Vec<u32>,
     pub reason: String,
     pub admitted: bool,
+    /// Bytes this placement expects system RAM to hold. Zero when the card holds the estimate.
+    pub ram_bytes: u64,
+    /// LM Studio `--gpu` value when this placement spills to RAM. `None` for a normal VRAM fit.
+    pub gpu_offload: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -65,6 +69,8 @@ pub struct Job {
     pub context_tokens: u32,
     pub prefer: Option<u32>,
     pub allow_multi: bool,
+    /// Weights are already resident, so the fit check must not charge them again.
+    pub resident: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -74,17 +80,55 @@ struct Slot {
     hot: bool,
 }
 
+#[derive(Clone, Debug)]
+struct HostBudget {
+    total: Option<u64>,
+    available: Option<u64>,
+    reserve: u64,
+    /// True only when the installed LM Studio accepts `--gpu` as an offload ratio.
+    offload: bool,
+    ram_reserved: u64,
+}
+
 /// Tracks each GPU separately. Reservations are additive on one card, never across cards.
 #[derive(Clone, Debug)]
 pub struct GpuScheduler {
     policy: GpuPolicy,
     slots: Vec<Slot>,
     affinity: HashMap<String, u32>,
+    host: HostBudget,
 }
 
 impl GpuScheduler {
     pub fn new(policy: GpuPolicy) -> Self {
-        Self { policy, slots: Vec::new(), affinity: HashMap::new() }
+        Self {
+            policy,
+            slots: Vec::new(),
+            affinity: HashMap::new(),
+            host: HostBudget { total: None, available: None, reserve: 2 * 1024 * 1024 * 1024, offload: false, ram_reserved: 0 },
+        }
+    }
+
+    /// Record measured system RAM. `offload` is true only after the LM Studio CLI
+    /// has shown that `--gpu` is an offload ratio. Unknown RAM does not enable spill.
+    pub fn observe_host(&mut self, total: Option<u64>, available: Option<u64>, reserve: u64, offload: bool) {
+        self.host.total = total;
+        self.host.available = available;
+        if reserve > 0 {
+            self.host.reserve = reserve;
+        }
+        self.host.offload = offload;
+    }
+
+    pub fn host_snapshot(&self) -> (Option<u64>, Option<u64>, u64, bool, u64) {
+        (self.host.total, self.host.available, self.host.reserve, self.host.offload, self.host.ram_reserved)
+    }
+
+    pub fn ram_pressure(&self) -> bool {
+        match self.host.available {
+            Some(available) => available < self.host.reserve,
+            None => false,
+        }
     }
 
     pub fn policy(&self) -> &GpuPolicy {
@@ -130,6 +174,10 @@ impl GpuScheduler {
         }
     }
 
+    pub fn release_ram(&mut self, bytes: u64) {
+        self.host.ram_reserved = self.host.ram_reserved.saturating_sub(bytes);
+    }
+
     /// Assign every job, or none of them. Callers run the wave one job at a time when this returns `None`.
     pub fn allocate(&mut self, jobs: &[Job]) -> Option<Vec<Assignment>> {
         if self.slots.is_empty() {
@@ -144,16 +192,20 @@ impl GpuScheduler {
                         multi_gpu: Vec::new(),
                         reason: format!("{} has no GPU telemetry; the existing router places it", job.model),
                         admitted: true,
+                        ram_bytes: 0,
+                        gpu_offload: None,
                     })
                     .collect(),
             );
         }
         let mut tentative: Vec<(usize, u64)> = Vec::new();
+        let mut tentative_ram = 0u64;
         let mut out = Vec::new();
         for job in jobs {
-            let Some(assignment) = self.pick(job, &tentative) else {
+            let Some(assignment) = self.pick(job, &tentative, tentative_ram) else {
                 return None;
             };
+            tentative_ram = tentative_ram.saturating_add(assignment.ram_bytes);
             if let Some(index) = assignment.gpu_index {
                 let slot_index = self.slots.iter().position(|slot| slot.device.index == index)?;
                 tentative.push((slot_index, assignment.reserved_bytes));
@@ -172,6 +224,7 @@ impl GpuScheduler {
         for (slot_index, bytes) in &tentative {
             self.slots[*slot_index].reserved = self.slots[*slot_index].reserved.saturating_add(*bytes);
         }
+        self.host.ram_reserved = self.host.ram_reserved.saturating_add(tentative_ram);
         for (job, assignment) in jobs.iter().zip(out.iter()) {
             if let Some(index) = assignment.gpu_index {
                 self.affinity.insert(job.model.clone(), index);
@@ -180,7 +233,10 @@ impl GpuScheduler {
         Some(out)
     }
 
-    fn pick(&self, job: &Job, tentative: &[(usize, u64)]) -> Option<Assignment> {
+    fn pick(&self, job: &Job, tentative: &[(usize, u64)], tentative_ram: u64) -> Option<Assignment> {
+        if job.resident {
+            return Some(self.resident_assignment(job));
+        }
         let need = self.need_bytes(job);
         let prefer = job.prefer.or_else(|| self.affinity.get(&job.model).copied());
         let affinity = self.affinity.get(&job.model).copied() == prefer && prefer.is_some();
@@ -203,6 +259,12 @@ impl GpuScheduler {
             // Size is unknown and every measured GPU is hot or has no free-byte reading.
             // Leave placement to the existing router instead of inventing a fit.
             return Some(self.unplaced(job, "no GPU accepted an unknown-size placement"));
+        }
+        if ranked.is_empty()
+            && let Some(need) = need
+            && let Some(assignment) = self.offload_assignment(job, need, tentative, tentative_ram)
+        {
+            return Some(assignment);
         }
         ranked.sort_by(|a, b| {
             let free_a = self.free_after(*a, tentative).unwrap_or(0);
@@ -253,7 +315,68 @@ impl GpuScheduler {
             multi_gpu: multi,
             reason,
             admitted: true,
+            ram_bytes: 0,
+            gpu_offload: None,
         })
+    }
+
+    /// Spill the part that does not fit on one card into measured system RAM.
+    /// The ratio is the LM Studio `--gpu` offload ratio. The two cards are not added together.
+    fn offload_assignment(&self, _job: &Job, need: u64, tentative: &[(usize, u64)], tentative_ram: u64) -> Option<Assignment> {
+        if !self.host.offload {
+            return None;
+        }
+        let mut ranked: Vec<usize> = self.slots.iter().enumerate().filter(|(_, slot)| !slot.hot).map(|(index, _)| index).collect();
+        ranked.sort_by(|a, b| {
+            let free_a = self.free_after(*a, tentative).unwrap_or(0);
+            let free_b = self.free_after(*b, tentative).unwrap_or(0);
+            free_b.cmp(&free_a).then_with(|| self.slots[*a].device.index.cmp(&self.slots[*b].device.index))
+        });
+        let slot_index = *ranked.first()?;
+        let free = self.free_after(slot_index, tentative).unwrap_or(0);
+        let gpu_budget = free.min(need);
+        let overflow = need.saturating_sub(gpu_budget);
+        let available = self.host.available?;
+        let room = available.saturating_sub(self.host.reserve).saturating_sub(self.host.ram_reserved).saturating_sub(tentative_ram);
+        if room < overflow {
+            return None;
+        }
+        let arg = Self::gpu_offload_arg(gpu_budget, need);
+        let device = &self.slots[slot_index].device;
+        Some(Assignment {
+            gpu_index: Some(device.index),
+            node_id: device.node_id.clone(),
+            reserved_bytes: gpu_budget,
+            affinity: false,
+            fallback: true,
+            multi_gpu: Vec::new(),
+            reason: format!(
+                "GPU {} keeps {gpu_budget} bytes; LM Studio --gpu {arg} leaves {overflow} bytes in system RAM. The cards are not summed, and layer placement stays with LM Studio",
+                device.index
+            ),
+            admitted: true,
+            ram_bytes: overflow,
+            gpu_offload: Some(arg),
+        })
+    }
+
+    fn resident_assignment(&self, job: &Job) -> Assignment {
+        let slot = job.prefer.and_then(|index| self.slots.iter().find(|slot| slot.device.index == index && !slot.hot));
+        let Some(slot) = slot else {
+            return self.unplaced(job, "model is already loaded; the existing router keeps its placement");
+        };
+        Assignment {
+            gpu_index: Some(slot.device.index),
+            node_id: slot.device.node_id.clone(),
+            reserved_bytes: 0,
+            affinity: true,
+            fallback: false,
+            multi_gpu: Vec::new(),
+            reason: format!("{} is already loaded on GPU {}; its weights are not reserved again", job.model, slot.device.index),
+            admitted: true,
+            ram_bytes: 0,
+            gpu_offload: None,
+        }
     }
 
     fn unplaced(&self, job: &Job, reason: &str) -> Assignment {
@@ -266,8 +389,22 @@ impl GpuScheduler {
             multi_gpu: Vec::new(),
             reason: format!("{}: {reason}", job.model),
             admitted: true,
+            ram_bytes: 0,
+            gpu_offload: None,
         }
     }
+
+pub fn gpu_offload_arg(gpu_budget: u64, model_memory: u64) -> String {
+    if model_memory == 0 || gpu_budget >= model_memory {
+        return "max".into();
+    }
+    let ratio = gpu_budget as f64 / model_memory as f64;
+    if ratio <= 0.01 {
+        "off".into()
+    } else {
+        format!("{ratio:.2}")
+    }
+}
 
     fn need_bytes(&self, job: &Job) -> Option<u64> {
         let kv = u64::from(job.context_tokens).saturating_mul(self.policy.kv_bytes_per_token);
@@ -325,7 +462,34 @@ mod tests {
     }
 
     fn job(model: &str, bytes: u64) -> Job {
-        Job { model: model.into(), model_bytes: Some(bytes), context_tokens: 10, prefer: None, allow_multi: false }
+        Job { model: model.into(), model_bytes: Some(bytes), context_tokens: 10, prefer: None, allow_multi: false, resident: false }
+    }
+
+    #[test]
+    fn a_loaded_model_is_admitted_when_free_vram_is_inside_the_margin() {
+        let mut gpu = GpuScheduler::new(GpuPolicy { safety_margin: 2_000, ..policy() });
+        gpu.observe(vec![card(0, 6_000, 5_500, 30.0), card(1, 6_000, 5_500, 30.0)]);
+        let mut resident = job("coder", 4_000);
+        resident.resident = true;
+        resident.prefer = Some(0);
+        let placed = gpu.allocate(&[resident]).unwrap();
+        assert_eq!(placed[0].gpu_index, Some(0));
+        assert_eq!(placed[0].reserved_bytes, 0);
+        assert!(gpu.allocate(&[job("other", 4_000)]).is_none());
+    }
+
+    #[test]
+    fn ram_offload_uses_one_card_and_stops_when_ram_is_reserved() {
+        let mut gpu = GpuScheduler::new(GpuPolicy { safety_margin: 1_000, ..policy() });
+        gpu.observe(vec![card(0, 6_000, 5_500, 30.0), card(1, 6_000, 1_000, 30.0)]);
+        gpu.observe_host(Some(32_000), Some(20_000), 2_000, true);
+        let placed = gpu.allocate(&[job("big", 8_000)]).unwrap();
+        assert_eq!(placed[0].gpu_index, Some(1));
+        assert!(placed[0].ram_bytes > 0);
+        assert!(placed[0].gpu_offload.is_some());
+        assert!(placed[0].reason.contains("not summed"));
+        gpu.observe_host(Some(32_000), Some(2_500), 2_000, true);
+        assert!(gpu.allocate(&[job("bigger", 8_000)]).is_none());
     }
 
     #[test]

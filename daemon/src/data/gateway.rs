@@ -187,6 +187,7 @@ pub fn app(state: GatewayState) -> AxumRouter {
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/agent/completions", post(crate::data::agent::handle))
+        .route("/v1/workspace/{name}", get(crate::data::agent::workspace_png))
         .route("/v1/ollama/models", get(crate::data::agent::ollama_models))
         .route("/v1/embeddings", post(embeddings))
         .route("/orchestrator/status", get(orch_http::status))

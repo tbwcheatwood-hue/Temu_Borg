@@ -327,6 +327,13 @@ impl Store {
         Ok(())
     }
 
+    pub fn list_workflows(&self, limit: u32) -> Result<Vec<(String, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT status, body FROM workflows ORDER BY updated_at DESC LIMIT ?1")?;
+        let rows = stmt.query_map(params![limit], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     pub fn load_workflow(&self, id: &str) -> Result<Option<(String, String)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare("SELECT status, body FROM workflows WHERE id = ?1")?;

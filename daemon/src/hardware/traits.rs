@@ -12,6 +12,9 @@ pub struct HardwareSnapshot {
     pub cpu_fan_rpm: Option<u32>,
     pub ram_used_bytes: Option<u64>,
     pub ram_total_bytes: Option<u64>,
+    /// Bytes the OS reports as available to new allocations. Missing when the probe did not measure it.
+    #[serde(default)]
+    pub ram_available_bytes: Option<u64>,
     pub gpus: Vec<GpuInfo>,
     pub uptime_seconds: Option<u64>,
 }

@@ -20,6 +20,12 @@ pub enum AgentRole {
 }
 
 impl AgentRole {
+    /// Roles that may call the shared tool runtime. Judges stay on verdict text;
+    /// the engine feeds them the tool evidence instead of a second tool loop.
+    pub fn runs_tools(self) -> bool {
+        !matches!(self, Self::Judge | Self::Synthesizer | Self::Supervisor)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Planner => "planner",
@@ -115,11 +121,22 @@ pub enum NodeState {
     Skipped,
 }
 
+/// A task that is not finished until a tool produces a checked artifact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactKind {
+    Qr,
+    File,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Class {
     pub kind: TaskKind,
     pub risk: Risk,
     pub complex: bool,
+    /// Missing on checkpoints written before artifact checks existed.
+    #[serde(default)]
+    pub artifact: Option<ArtifactKind>,
 }
 
 /// One step in a generated workflow. The graph is a DAG: dependencies name earlier ids.
@@ -139,4 +156,6 @@ pub struct TaskRequest {
     pub mode: crate::config::OrchestratorMode,
     pub preferred_model: Option<String>,
     pub max_tokens: u32,
+    /// When true, tool-capable roles use the existing interactive tool loop.
+    pub tools: bool,
 }

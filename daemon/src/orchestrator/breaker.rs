@@ -109,7 +109,21 @@ impl Breakers {
         resource.opened = None;
     }
 
+    /// Open after two consecutive failures. One upstream error stays closed.
     pub fn fail(&mut self, key: &str, reason: impl Into<String>) {
+        let reason = reason.into();
+        let resource = self.resources.entry(key.to_string()).or_insert_with(Resource::closed);
+        resource.failures = resource.failures.saturating_add(1);
+        resource.reason = reason;
+        if resource.failures >= 2 {
+            resource.state = BreakerState::Open;
+            resource.opened = Some(Instant::now());
+            resource.trial = false;
+        }
+    }
+
+    /// Open immediately. Used for a hot GPU and a workflow that is repeating itself.
+    pub fn trip(&mut self, key: &str, reason: impl Into<String>) {
         let resource = self.resources.entry(key.to_string()).or_insert_with(Resource::closed);
         resource.failures = resource.failures.saturating_add(1);
         resource.state = BreakerState::Open;
@@ -270,6 +284,8 @@ mod tests {
     fn half_open_allows_one_trial_then_closes_or_reopens() {
         let mut breakers = Breakers::new(cfg());
         breakers.fail("model:a", "upstream");
+        assert_eq!(breakers.state_of("model:a"), BreakerState::Closed);
+        breakers.fail("model:a", "upstream");
         assert!(!breakers.allow("model:a"));
         std::thread::sleep(Duration::from_millis(25));
         assert!(breakers.allow("model:a"));
@@ -277,7 +293,7 @@ mod tests {
         assert!(!breakers.allow("model:a"));
         breakers.succeed("model:a");
         assert_eq!(breakers.state_of("model:a"), BreakerState::Closed);
-        breakers.fail("gpu:0", "hot");
+        breakers.trip("gpu:0", "hot");
         std::thread::sleep(Duration::from_millis(25));
         assert!(breakers.allow("gpu:0"));
         breakers.fail("gpu:0", "still hot");

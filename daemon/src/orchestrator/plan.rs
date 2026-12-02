@@ -46,7 +46,14 @@ pub fn classify(prompt: &str) -> Class {
     let complex = prompt.chars().count() > 280
         || matches!(kind, TaskKind::Code | TaskKind::Architecture | TaskKind::Research | TaskKind::Security | TaskKind::Testing)
         || risk >= Risk::High;
-    Class { kind, risk, complex }
+    let artifact = if has(&["qr code", "qr-code", "qrcode", " make a qr", "generate a qr", "qr "]) || lower.contains("qr") {
+        Some(crate::orchestrator::types::ArtifactKind::Qr)
+    } else if has(&["write a file", "create a file", "save a file", "write the file"]) {
+        Some(crate::orchestrator::types::ArtifactKind::File)
+    } else {
+        None
+    };
+    Class { kind, risk, complex, artifact }
 }
 
 /// Least expensive path. Simple automatic requests stay on the existing gateway, including streaming.
@@ -222,12 +229,12 @@ pub fn role_prompt(role: AgentRole, judge: Option<JudgeKind>) -> String {
     match role {
         AgentRole::Planner => "Break the task into the smallest useful steps. Do not write the final implementation.".into(),
         AgentRole::Architect => "Describe the design that fits the existing system. Keep it concrete.".into(),
-        AgentRole::Coder => "Produce the implementation for the task. Stay within the supplied context.".into(),
+        AgentRole::Coder => "Produce the implementation for the task. When the task needs a file, image, command, or QR code, call a tool and wait for its result. Do not claim the action succeeded unless that result says it did.".into(),
         AgentRole::Research => "Collect the relevant facts for the task. Cite uncertainty.".into(),
         AgentRole::Analyst => "Compare the options and state the tradeoffs.".into(),
         AgentRole::Security => "Review the material for unsafe operations and security impact.".into(),
         AgentRole::Debugging => "Find the failure and the smallest fix.".into(),
-        AgentRole::Testing => "State how to test the result and what would falsify it.".into(),
+        AgentRole::Testing => "Check the result with tools when a file, image, or command is required. A prose claim is not a passing test.".into(),
         AgentRole::Documentation => "Write the operator-facing notes for the result.".into(),
         AgentRole::Judge => "Evaluate the material. Use VERDICT, CONFIDENCE, FINDING, EVIDENCE, RISK, and CORRECTION.".into(),
         AgentRole::Synthesizer => "Combine the completed work into one result. Preserve disagreements instead of hiding them.".into(),

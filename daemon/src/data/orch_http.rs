@@ -2,7 +2,7 @@
 
 use super::{ensure_loaded, openai_error, GatewayState};
 use crate::config::OrchestratorMode;
-use crate::orchestrator::{Completer, CompleteRequest, CompleteResponse, ModelCand, TaskRequest};
+use crate::orchestrator::{Completer, CompleteRequest, CompleteResponse, ModelCand, TaskRequest, ToolEvidence};
 use crate::registry::LoadState;
 use async_trait::async_trait;
 use axum::extract::{Path, State};
@@ -53,7 +53,7 @@ pub async fn maybe_chat(state: &GatewayState, body: &mut serde_json::Value) -> R
     let workflow = state
         .orchestrator
         .run(
-            TaskRequest { id: request_id, prompt, mode, preferred_model: preferred, max_tokens },
+            TaskRequest { id: request_id, prompt, mode, preferred_model: preferred, max_tokens, tools: tools_requested(body) },
             &catalog(state),
             &GatewayCompleter { state: state.clone() },
         )
@@ -99,12 +99,25 @@ struct GatewayCompleter {
     state: GatewayState,
 }
 
+fn tools_requested(body: &serde_json::Value) -> bool {
+    body.get("tools").and_then(|value| value.as_bool()).unwrap_or(true)
+}
+
 #[async_trait]
 impl Completer for GatewayCompleter {
     async fn complete(&self, request: CompleteRequest) -> Result<CompleteResponse, String> {
         if request.cancel.load(Ordering::SeqCst) {
             return Err("cancelled".into());
         }
+        if request.tools && self.state.tools.enabled() {
+            return self.complete_with_tools(&request).await;
+        }
+        self.complete_text(&request).await
+    }
+}
+
+impl GatewayCompleter {
+    async fn complete_text(&self, request: &CompleteRequest) -> Result<CompleteResponse, String> {
         let target = self
             .state
             .router
@@ -129,8 +142,157 @@ impl Completer for GatewayCompleter {
             return Err("model returned an empty completion".into());
         }
         let total_tokens = value.pointer("/usage/total_tokens").and_then(|value| value.as_u64()).unwrap_or(0) as u32;
-        Ok(CompleteResponse { text, total_tokens, model: request.model })
+        Ok(CompleteResponse { text, total_tokens, model: request.model.clone(), tools: Vec::new() })
     }
+
+    async fn complete_with_tools(&self, request: &CompleteRequest) -> Result<CompleteResponse, String> {
+        let resolved = crate::data::agent::resolve(&self.state, "swarm", &request.model, None)
+            .await
+            .map_err(|response| format!("tool runtime could not route the model: HTTP {}", response.status()))?;
+        let child = format!("wf-{}", request.workflow_id.chars().filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-').take(40).collect::<String>());
+        let workspace = self.state.tools.prepare_workspace(Some(&child))?;
+        let messages = vec![
+            serde_json::json!({"role": "system", "content": request.system}),
+            serde_json::json!({"role": "user", "content": request.prompt}),
+        ];
+        let agent_request = crate::tools::agent::AgentRequest {
+            model: request.model.clone(),
+            kind: resolved.kind.clone(),
+            backend_name: resolved.name.clone(),
+            protocol: crate::tools::agent::ProtocolChoice::Auto,
+            messages,
+            workspace: workspace.clone(),
+            temperature: Some(0.2),
+            max_tokens: Some(u64::from(request.max_tokens)),
+            timeout: self.state.request_timeout,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let tools = std::sync::Arc::clone(&self.state.tools);
+        let runner = tokio::spawn(async move {
+            crate::tools::agent::run(tools.as_ref(), agent_request, tx).await;
+        });
+        let mut text = String::new();
+        let mut evidence: Vec<ToolEvidence> = Vec::new();
+        let mut turns = 0u32;
+        while let Some(event) = rx.recv().await {
+            if request.cancel.load(Ordering::SeqCst) {
+                drop(rx);
+                let _ = runner.await;
+                return Err("cancelled".into());
+            }
+            match event {
+                crate::tools::agent::AgentEvent::ToolRequest { id, name, status, .. } => {
+                    evidence.push(ToolEvidence {
+                        agent: request.role.as_str().into(),
+                        id,
+                        name,
+                        status,
+                        ok: false,
+                        output: String::new(),
+                        artifact_path: None,
+                        verified: false,
+                        preview: None,
+                    });
+                }
+                crate::tools::agent::AgentEvent::ToolResult { id, name, ok, output, .. } => {
+                    let artifact_path = output.lines().find_map(|line| line.strip_prefix("wrote ").map(str::trim).map(str::to_string));
+                    let verified = ok && (output.contains("verified png") || (name == "write_file" && artifact_path.is_some()));
+                    let preview = preview_png(&workspace, artifact_path.as_deref());
+                    if let Some(existing) = evidence.iter_mut().rev().find(|tool| tool.id == id && tool.name == name) {
+                        existing.status = if ok { "succeeded" } else { "failed" }.into();
+                        existing.ok = ok;
+                        existing.output = output;
+                        existing.artifact_path = artifact_path;
+                        existing.verified = verified;
+                        existing.preview = preview;
+                    } else {
+                        evidence.push(ToolEvidence {
+                            agent: request.role.as_str().into(),
+                            id,
+                            name,
+                            status: if ok { "succeeded" } else { "failed" }.into(),
+                            ok,
+                            output,
+                            artifact_path,
+                            verified,
+                            preview,
+                        });
+                    }
+                }
+                crate::tools::agent::AgentEvent::Done { content, turns: n, .. } => {
+                    text = content;
+                    turns = n as u32;
+                }
+                crate::tools::agent::AgentEvent::Error { message } if text.is_empty() => text = message,
+                _ => {}
+            }
+        }
+        let _ = runner.await;
+        drop(resolved);
+        if request.artifact == Some(crate::orchestrator::types::ArtifactKind::Qr)
+            && request.need_artifact
+            && !evidence.iter().any(|tool| tool.verified && tool.name == "qr_generate")
+        {
+            let payload = qr_payload(&request.prompt);
+            let call = crate::tools::format::ToolCall::new("orch-qr", "qr_generate", serde_json::json!({"text": payload, "size": 256}));
+            let policy = self.state.tools.policy_for(&workspace);
+            let result = self.state.tools.execute(&policy, &call).await;
+            let artifact_path = result.output.lines().find_map(|line| line.strip_prefix("wrote ").map(str::trim).map(str::to_string));
+            let verified = result.ok && result.output.contains("verified png");
+            let preview = preview_png(&workspace, artifact_path.as_deref());
+            evidence.push(ToolEvidence {
+                agent: request.role.as_str().into(),
+                id: result.id,
+                name: result.name,
+                status: if result.ok { "succeeded" } else { "failed" }.into(),
+                ok: result.ok,
+                output: result.output,
+                artifact_path: artifact_path.clone(),
+                verified,
+                preview,
+            });
+            if verified {
+                text = format!(
+                    "{text}\nqr_generate wrote {}",
+                    artifact_path.unwrap_or_else(|| "a png".into())
+                );
+            }
+        }
+        if text.trim().is_empty() && evidence.is_empty() {
+            return Err("model returned an empty completion".into());
+        }
+        Ok(CompleteResponse { text, total_tokens: turns, model: request.model.clone(), tools: evidence })
+    }
+}
+
+fn qr_payload(prompt: &str) -> String {
+    if let Some(start) = prompt.find("http://").or_else(|| prompt.find("https://")) {
+        let rest = &prompt[start..];
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        return rest[..end].to_string();
+    }
+    let trimmed = prompt.trim();
+    if let Some(rest) = trimmed.rsplit_once(" for ") {
+        let payload = rest.1.trim().trim_matches(|ch: char| matches!(ch, '"' | '\'' | '.'));
+        if !payload.is_empty() {
+            return payload.chars().take(200).collect();
+        }
+    }
+    trimmed.chars().take(200).collect()
+}
+
+fn preview_png(workspace: &std::path::Path, relative: Option<&str>) -> Option<String> {
+    let relative = relative?;
+    if !relative.ends_with(".png") {
+        return None;
+    }
+    let path = crate::tools::sandbox::resolve(workspace, relative).ok()?;
+    let bytes = std::fs::read(&path).ok()?;
+    if bytes.len() > 200_000 || crate::tools::qr::verify_png(&bytes).is_err() {
+        return None;
+    }
+    use base64::Engine;
+    Some(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
 }
 
 pub async fn status(State(state): State<GatewayState>) -> Json<serde_json::Value> {
@@ -173,6 +335,7 @@ pub async fn submit_task(State(state): State<GatewayState>, Json(body): Json<ser
             mode,
             preferred_model: body.get("model").and_then(|value| value.as_str()).map(str::to_string),
             max_tokens: body.get("max_tokens").and_then(|value| value.as_u64()).unwrap_or(512).min(4096) as u32,
+            tools: tools_requested(&body),
         },
         &catalog(&state),
         &GatewayCompleter { state: state.clone() },
@@ -236,6 +399,7 @@ fn workflow_body(workflow: &crate::orchestrator::Workflow) -> serde_json::Value 
             "placement": node.placement,
             "error": node.error,
             "verdict": node.verdict.as_ref().map(|verdict| &verdict.verdict),
+            "tools": node.tools,
         })).collect::<Vec<_>>(),
     })
 }

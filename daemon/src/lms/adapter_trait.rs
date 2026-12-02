@@ -185,6 +185,7 @@ pub struct MockLmsAdapter {
     pub sizes: std::sync::RwLock<HashMap<String, u64>>,
     pub fail_load: std::sync::atomic::AtomicBool,
     pub fail_unload: std::sync::atomic::AtomicBool,
+    pub last_gpu: std::sync::Mutex<Option<String>>,
 }
 
 impl Default for MockLmsAdapter {
@@ -196,6 +197,7 @@ impl Default for MockLmsAdapter {
             sizes: std::sync::RwLock::new(HashMap::new()),
             fail_load: std::sync::atomic::AtomicBool::new(false),
             fail_unload: std::sync::atomic::AtomicBool::new(false),
+            last_gpu: std::sync::Mutex::new(None),
         }
     }
 }
@@ -224,8 +226,9 @@ impl LmsAdapter for MockLmsAdapter {
     async fn load_model(
         &self,
         identifier: &str,
-        _gpu_allocation: Option<&str>,
+        gpu_allocation: Option<&str>,
     ) -> LmsResult<()> {
+        *self.last_gpu.lock().unwrap() = gpu_allocation.map(str::to_string);
         if self.fail_load.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(LmsError::LoadFailed(format!("mock failure: {identifier}")));
         }

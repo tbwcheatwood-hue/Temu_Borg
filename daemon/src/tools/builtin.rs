@@ -59,7 +59,7 @@ impl Builtin {
                 crate::tools::registry::ToolSafety::ModerateRisk,
             ),
             Self::RunCommand => (
-                "Run a shell command with the workspace as the working directory. Network is available. The filesystem outside the workspace is not writable.",
+                "Run a shell command inside bubblewrap when it is installed. The host shell stays off unless tools.allow_host_shell is set.",
                 json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}),
                 vec!["process.exec".into()],
                 180,
@@ -88,7 +88,7 @@ impl Builtin {
 
     /// Tools offered to an agent that is supposed to build and test software.
     pub fn agent_tools() -> &'static [Builtin] {
-        &[Self::ListDir, Self::ReadFile, Self::WriteFile, Self::EditFile, Self::RunCommand]
+        &[Self::ListDir, Self::ReadFile, Self::WriteFile, Self::EditFile, Self::RunCommand, Self::Qr]
     }
 }
 
@@ -112,7 +112,7 @@ pub async fn run(kind: Builtin, id: &str, args: &Value, policy: &SandboxPolicy) 
             Ok(command) => sandbox::run_command(policy, command).await,
             Err(e) => Err(e),
         },
-        Builtin::Qr => qr_png(args),
+        Builtin::Qr => qr_png(args, policy),
     };
     match result {
         Ok(output) => ToolResult { id: id.into(), name: name.into(), ok: true, output },
@@ -120,16 +120,36 @@ pub async fn run(kind: Builtin, id: &str, args: &Value, policy: &SandboxPolicy) 
     }
 }
 
-fn qr_png(args: &Value) -> Result<String, String> {
+fn qr_png(args: &Value, policy: &SandboxPolicy) -> Result<String, String> {
     let text = arg(args, "text")?;
     if text.is_empty() {
         return Err("text is empty".into());
     }
     let size = args.get("size").and_then(|v| v.as_u64()).unwrap_or(256) as u32;
-    let size = size.clamp(64, 1024);
+    let size = size.clamp(256, 1024);
     let png = qr::generate_png(text, size, qrcode::EcLevel::M)?;
-    use base64::Engine;
-    Ok(base64::engine::general_purpose::STANDARD.encode(png))
+    if png.len() > policy.max_write {
+        return Err(format!("qr png exceeds {} bytes", policy.max_write));
+    }
+    let (width, height) = qr::verify_png(&png)?;
+    let rel = format!("qr-{}.png", short_name(text));
+    let path = sandbox::resolve(&policy.root, &rel)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    std::fs::write(&path, &png).map_err(|error| error.to_string())?;
+    let written = std::fs::read(&path).map_err(|error| error.to_string())?;
+    qr::verify_png(&written)?;
+    Ok(format!("wrote {rel}\nverified png {width}x{height}"))
+}
+
+fn short_name(text: &str) -> String {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in text.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:x}")
 }
 
 fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {

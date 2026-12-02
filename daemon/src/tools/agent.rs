@@ -46,7 +46,7 @@ pub enum AgentEvent {
     Text { delta: String },
     ToolCallDelta { index: usize, id: String, name: String, arguments_delta: String },
     ToolRequest { id: String, name: String, arguments: Value, status: String },
-    ToolResult { id: String, name: String, ok: bool, output: String },
+    ToolResult { id: String, name: String, ok: bool, output: String, #[serde(default, skip_serializing_if = "Option::is_none")] preview: Option<String> },
     Error { message: String },
     Done { content: String, turns: usize, protocol: String },
 }
@@ -177,8 +177,13 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
                         break;
                     }
                     if let Some(message) = failures.block(&calls, limits.max_identical) {
-                        let _ = events.send(AgentEvent::Error { message: message.clone() }).await;
-                        final_text = message;
+                        if let Some(done) = verified_qr(&outcomes) {
+                            final_text = done.clone();
+                            let _ = events.send(AgentEvent::Text { delta: done }).await;
+                        } else {
+                            let _ = events.send(AgentEvent::Error { message: message.clone() }).await;
+                            final_text = message;
+                        }
                         break;
                     }
                     tool_calls_used += calls.len();
@@ -190,6 +195,9 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
                     let mut finished = false;
                     let mut rejected_finish = false;
                     for call in &calls {
+                        if verified_qr(&outcomes).is_some() && qr_is_the_task(&request.messages) {
+                            break;
+                        }
                         if call.name == "finish" {
                             let summary = call.arguments.get("summary").and_then(|v| v.as_str()).unwrap_or("finished").to_string();
                             if hold_finish(&mut messages, &mut finish_rejects, limits.max_format_retries, &summary, &summary, false, &request.workspace, &outcomes, &events).await {
@@ -212,7 +220,7 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
                         else {
                             return;
                         };
-                        outcomes.push(Outcome { name: result.name.clone(), ok: result.ok });
+                        outcomes.push(Outcome { name: result.name.clone(), ok: result.ok, output: result.output.clone() });
                         if structured {
                             messages.push(json!({
                                 "role": "tool",
@@ -225,6 +233,11 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
                     }
                     if rejected_finish {
                         continue;
+                    }
+                    if let Some(done) = finish_if_qr_ready(&outcomes, &request.messages) {
+                        final_text = done.clone();
+                        let _ = events.send(AgentEvent::Text { delta: done }).await;
+                        break;
                     }
                     if finished {
                         break;
@@ -295,13 +308,21 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
                         break;
                     }
                     if let Some(message) = failures.block(&calls, limits.max_identical) {
-                        let _ = events.send(AgentEvent::Error { message: message.clone() }).await;
-                        final_text = message;
+                        if let Some(done) = verified_qr(&outcomes) {
+                            final_text = done.clone();
+                            let _ = events.send(AgentEvent::Text { delta: done }).await;
+                        } else {
+                            let _ = events.send(AgentEvent::Error { message: message.clone() }).await;
+                            final_text = message;
+                        }
                         break;
                     }
                     tool_calls_used += calls.len();
                     messages.push(json!({"role":"assistant","content": model_turn.content}));
                     for call in &calls {
+                        if verified_qr(&outcomes).is_some() && qr_is_the_task(&request.messages) {
+                            break;
+                        }
                         let Some(result) = until_disconnect(
                             &events,
                             execute_one(service, &policy, call, &events, &mut failures, &offered, &request.workspace),
@@ -310,8 +331,13 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
                         else {
                             return;
                         };
-                        outcomes.push(Outcome { name: result.name.clone(), ok: result.ok });
+                        outcomes.push(Outcome { name: result.name.clone(), ok: result.ok, output: result.output.clone() });
                         messages.push(prompt::tool_result_message(&result.name, &result.output, result.ok));
+                    }
+                    if let Some(done) = finish_if_qr_ready(&outcomes, &request.messages) {
+                        final_text = done.clone();
+                        let _ = events.send(AgentEvent::Text { delta: done }).await;
+                        break;
                     }
                 }
             }
@@ -398,12 +424,14 @@ async fn execute_one(
             result.output.push_str(&hint);
         }
     }
+    let preview = png_preview(workspace, &result.output);
     let _ = events
         .send(AgentEvent::ToolResult {
             id: result.id.clone(),
             name: result.name.clone(),
             ok: result.ok,
             output: clip(&result.output, 4000),
+            preview,
         })
         .await;
     result
@@ -441,6 +469,45 @@ async fn hold_finish(
 struct Outcome {
     name: String,
     ok: bool,
+    output: String,
+}
+
+fn verified_qr(outcomes: &[Outcome]) -> Option<String> {
+    outcomes.iter().rev().find(|item| item.ok && item.name == "qr_generate" && item.output.contains("verified png")).map(|item| item.output.clone())
+}
+
+fn qr_is_the_task(messages: &[Value]) -> bool {
+    let Some(text) = messages.iter().rev().find_map(|message| {
+        (message.get("role").and_then(|role| role.as_str()) == Some("user")).then(|| message.get("content").and_then(|content| content.as_str()).unwrap_or(""))
+    }) else {
+        return false;
+    };
+    let lower = text.to_ascii_lowercase();
+    lower.contains("qr") && !["implement", "refactor", "function", "readme", "edit the", "add a test"].iter().any(|word| lower.contains(word))
+}
+
+fn finish_if_qr_ready(outcomes: &[Outcome], messages: &[Value]) -> Option<String> {
+    if !qr_is_the_task(messages) {
+        return None;
+    }
+    verified_qr(outcomes)
+}
+
+fn png_preview(workspace: &Path, output: &str) -> Option<String> {
+    if !output.contains("verified png") {
+        return None;
+    }
+    let relative = output.lines().find_map(|line| line.strip_prefix("wrote ").map(str::trim))?;
+    if !relative.ends_with(".png") {
+        return None;
+    }
+    let path = super::sandbox::resolve(workspace, relative).ok()?;
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() > 200_000 || super::qr::verify_png(&bytes).is_err() {
+        return None;
+    }
+    use base64::Engine;
+    Some(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
 }
 
 #[derive(Default)]
@@ -859,9 +926,23 @@ mod tests {
         assert!(finish_problem("wrote hello.txt", dir.path(), &[]).is_none());
         assert!(finish_problem("verified qrgen/out.png exists", dir.path(), &[]).is_some());
         assert!(finish_problem("ran the tests successfully", dir.path(), &[]).is_some());
-        let outcomes = vec![Outcome { name: "run_command".into(), ok: true }];
+        let outcomes = vec![Outcome { name: "run_command".into(), ok: true, output: String::new() }];
         assert!(finish_problem("ran the tests successfully", dir.path(), &outcomes).is_none());
         assert!(finish_problem("qrgen/out.png was not created", dir.path(), &[]).is_none());
+    }
+
+    #[test]
+    fn a_verified_qr_ends_a_qr_request_instead_of_a_later_edit() {
+        let messages = vec![json!({"role":"user","content":"can you make a qr code"})];
+        let outcomes = vec![Outcome {
+            name: "qr_generate".into(),
+            ok: true,
+            output: "wrote qr-abc.png\nverified png 256x256".into(),
+        }];
+        let done = finish_if_qr_ready(&outcomes, &messages).unwrap();
+        assert!(done.contains("qr-abc.png"));
+        assert!(finish_if_qr_ready(&outcomes, &[json!({"role":"user","content":"implement a qr function"})]).is_none());
+        assert!(qr_is_the_task(&messages));
     }
 
     #[test]

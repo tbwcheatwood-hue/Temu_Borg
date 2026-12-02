@@ -219,6 +219,7 @@ export function telemetryUrl(): string {
 export interface ChatMessage {
   role: string;
   content: string;
+  images?: string[];
 }
 
 export interface ChatRequest {
@@ -249,6 +250,7 @@ export interface AgentEvent {
   status?: string;
   ok?: boolean;
   output?: string;
+  preview?: string;
   message?: string;
   content?: string;
   protocol?: string;
@@ -312,6 +314,27 @@ export interface OrchestratorStatus {
     temperature_c?: number | null;
     hot?: boolean;
   }[];
+  memory?: {
+    ram_total?: number | null;
+    ram_available?: number | null;
+    ram_reserve?: number | null;
+    pressure?: boolean;
+    source?: string;
+    lm_studio_gpu_offload?: boolean;
+    note?: string;
+  };
+}
+
+export interface ToolEvidenceView {
+  agent: string;
+  id: string;
+  name: string;
+  status: string;
+  ok: boolean;
+  output: string;
+  artifact_path?: string | null;
+  verified: boolean;
+  preview?: string | null;
 }
 
 export interface WorkflowView {
@@ -329,6 +352,7 @@ export interface WorkflowView {
     placement: string;
     verdict: string | null;
     error: string | null;
+    tools?: ToolEvidenceView[];
   }[];
 }
 
@@ -337,7 +361,7 @@ export async function orchestratorStatus(): Promise<OrchestratorStatus> {
 }
 
 export async function submitTask(
-  body: { id: string; prompt: string; mode: RunMode; model?: string },
+  body: { id: string; prompt: string; mode: RunMode; model?: string; tools?: boolean },
   signal?: AbortSignal,
 ): Promise<WorkflowView> {
   return (
@@ -348,6 +372,11 @@ export async function submitTask(
       signal,
     })
   ).json();
+}
+
+export async function workspacePng(name: string): Promise<string> {
+  const res = await request(`/v1/workspace/${encodeURIComponent(name)}`);
+  return URL.createObjectURL(await res.blob());
 }
 
 export async function cancelTask(id: string): Promise<void> {

@@ -22,6 +22,8 @@ pub struct ModelChoice {
     pub node_id: String,
     pub gpu: Option<u32>,
     pub memory: Option<u64>,
+    /// The weights are already in GPU memory, so admission must not reserve them again.
+    pub loaded: bool,
     /// Set when the chosen model is not the one originally requested.
     pub substituted_from: Option<String>,
 }
@@ -76,6 +78,7 @@ fn choice(model: &ModelCand, substituted_from: Option<String>) -> ModelChoice {
         node_id: model.node_id.clone(),
         gpu: model.gpu,
         memory: model.memory,
+        loaded: model.loaded,
         substituted_from,
     }
 }
@@ -90,7 +93,8 @@ fn score(model: &ModelCand, role: &str, resource_saver: bool) -> i64 {
         score += 200;
     }
     if model.loaded {
-        score += 50;
+        // A resident model beats a name hint. An explicit role assignment still wins.
+        score += 400;
     }
     if resource_saver {
         score -= (model.memory.unwrap_or(u64::MAX / 8) / 1024) as i64;
@@ -174,6 +178,31 @@ mod tests {
         visited.insert("demo-q8".into());
         visited.insert(first.id);
         assert!(failover("demo-q4", &catalog, &visited, false).is_none());
+    }
+
+    #[test]
+    fn a_second_judge_prefers_a_model_that_has_not_been_used() {
+        let catalog = vec![cand("alpha", 4, &["judge"]), cand("beta", 4, &["judge"])];
+        let first = select("judge", None, &catalog, &HashSet::new(), false).unwrap();
+        let mut used = HashSet::new();
+        used.insert(first.id.clone());
+        let second = select("judge", None, &catalog, &used, false).unwrap();
+        assert_ne!(first.id, second.id);
+        assert!(select("judge", None, &catalog, &{
+            let mut both = used.clone();
+            both.insert(second.id.clone());
+            both
+        }, false).is_none());
+    }
+
+    #[test]
+    fn a_loaded_model_beats_an_unloaded_name_hint() {
+        let mut unloaded = cand("qwen-coder", 9_000, &[]);
+        unloaded.loaded = false;
+        let loaded = cand("deepseek-instruct", 4_000, &[]);
+        let choice = select("coder", None, &[unloaded, loaded], &HashSet::new(), false).unwrap();
+        assert_eq!(choice.id, "deepseek-instruct");
+        assert!(choice.loaded);
     }
 
     #[test]

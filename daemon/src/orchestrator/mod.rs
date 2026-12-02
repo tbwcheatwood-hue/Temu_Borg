@@ -12,7 +12,7 @@ pub mod plan;
 pub mod select;
 pub mod types;
 
-pub use engine::{devices_from_hardware, Completer, CompleteRequest, CompleteResponse, Event, Orchestrator, Workflow};
+pub use engine::{devices_from_hardware, Completer, CompleteRequest, CompleteResponse, Event, Orchestrator, ToolEvidence, Workflow};
 pub use gpu::GpuDevice;
 pub use select::ModelCand;
 pub use types::TaskRequest;

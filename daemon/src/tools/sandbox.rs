@@ -17,6 +17,8 @@ pub struct SandboxPolicy {
     pub max_output: usize,
     pub max_write: usize,
     pub bwrap: bool,
+    /// When bubblewrap is missing, a command runs on the host only if this is set.
+    pub allow_host_shell: bool,
 }
 
 pub fn resolve(root: &Path, user_path: &str) -> Result<PathBuf, String> {
@@ -214,7 +216,11 @@ pub async fn run_command(policy: &SandboxPolicy, command: &str) -> Result<String
     let root = std::fs::canonicalize(&policy.root).map_err(|e| format!("workspace unavailable: {e}"))?;
     let tmp = root.join(".tmp");
     std::fs::create_dir_all(&tmp).map_err(|e| format!("workspace temp dir: {e}"))?;
-    let mut cmd = if policy.bwrap && which_bwrap() {
+    let sandboxed = policy.bwrap && which_bwrap();
+    if !sandboxed && !policy.allow_host_shell {
+        return Err("host shell is disabled; install bubblewrap or set tools.allow_host_shell".into());
+    }
+    let mut cmd = if sandboxed {
         bubblewrap(&root, command)?
     } else {
         let mut cmd = tokio::process::Command::new(bash());
@@ -280,6 +286,8 @@ fn bash() -> &'static str {
     }
 }
 
+const BWRAP_LEAD: &[&str] = &["--die-with-parent", "--unshare-pid", "--proc", "/proc"];
+
 fn bubblewrap(root: &Path, command: &str) -> Result<tokio::process::Command, String> {
     let bwrap = if Path::new("/usr/bin/bwrap").exists() {
         "/usr/bin/bwrap"
@@ -287,7 +295,9 @@ fn bubblewrap(root: &Path, command: &str) -> Result<tokio::process::Command, Str
         "/bin/bwrap"
     };
     let mut cmd = tokio::process::Command::new(bwrap);
-    cmd.arg("--die-with-parent").arg("--unshare-pid").arg("--proc").arg("/proc").arg("--dev").arg("/dev");
+    for flag in BWRAP_LEAD {
+        cmd.arg(flag);
+    }
     for path in ["/usr", "/lib", "/lib64", "/bin", "/etc", "/opt", "/nix"] {
         if Path::new(path).exists() {
             cmd.arg("--ro-bind").arg(path).arg(path);
@@ -366,12 +376,17 @@ mod tests {
             max_output: 4096,
             max_write: 4096,
             bwrap: true,
+            allow_host_shell: false,
         };
+        let bare = SandboxPolicy { bwrap: false, allow_host_shell: false, ..policy.clone() };
+        let refused = run_command(&bare, "echo hi").await.unwrap_err();
+        assert!(refused.contains("host shell is disabled"), "{refused}");
         let out = run_command(&policy, "python3 -c 'print(40+2)'").await.unwrap();
         assert!(out.contains("42"), "{out}");
         let tmp = run_command(&policy, "printf %s \"$TMPDIR\"").await.unwrap();
         assert!(tmp.contains(".tmp"), "{tmp}");
         assert!(!out.contains("Failed to create stream fd"), "{out}");
         assert!(command_allowed("sudo reboot").is_err());
+        assert!(!BWRAP_LEAD.windows(2).any(|pair| pair == ["--dev", "/dev"]));
     }
 }

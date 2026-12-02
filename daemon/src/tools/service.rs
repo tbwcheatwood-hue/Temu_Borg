@@ -2,7 +2,7 @@
 //!
 //! Built-in file and command tools share one sandbox policy. MCP tools
 //! discovered at startup are called through the MCP client. `qr_generate`
-//! stays available on the operator API.
+//! is on the operator API and in the interactive tool list.
 
 use super::builtin::Builtin;
 use super::capability::{CapabilityBook, Protocol};
@@ -68,6 +68,7 @@ impl ToolService {
                 max_output: config.max_output_bytes.max(1024),
                 max_write: config.max_write_bytes.max(1024),
                 bwrap: config.bubblewrap,
+                allow_host_shell: config.allow_host_shell,
             },
             book: CapabilityBook::load(&data_dir.join("tool-capabilities.json"), overrides),
             mcp: McpHost::new(),
@@ -176,7 +177,7 @@ impl ToolService {
         self.registry
             .list()
             .into_iter()
-            .filter(|tool| tool.available && tool.name != Builtin::Qr.name())
+            .filter(|tool| tool.available)
             .filter(|tool| capabilities::tool_allowed(&self.config.enabled_capabilities, &tool.name))
             .collect()
     }
@@ -225,6 +226,15 @@ impl ToolService {
         if self.executors.read().unwrap().get(name).is_none() {
             return Err(format!("unknown tool `{name}`"));
         }
+        let safety = self.registry.by_name(name).map(|tool| tool.safety).unwrap_or(crate::tools::registry::ToolSafety::ModerateRisk);
+        if !safety.admits_unattended() {
+            return Ok(ToolResult {
+                id: call.id,
+                name: call.name,
+                ok: false,
+                output: format!("`{name}` is {safety:?} and is not available on the operator API"),
+            });
+        }
         Ok(self.execute(&self.policy, &call).await)
     }
 
@@ -257,5 +267,25 @@ impl ToolService {
             });
             self.executors.write().unwrap().insert(name, Exec::Mcp { server: server.into(), tool: raw_name.into() });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn operator_api_refuses_run_command() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tool-api");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = ToolsConfig::default();
+        config.workspace = Some(dir.join("ws").display().to_string());
+        config.mcp.clear();
+        let service = ToolService::bootstrap(&config, &dir).await;
+        let result = service.execute_named("run_command", serde_json::json!({"command": "echo hi"})).await.unwrap();
+        assert!(!result.ok);
+        assert!(result.output.contains("operator API"), "{}", result.output);
+        let listed = service.execute_named("list_dir", serde_json::json!({"path": "."})).await.unwrap();
+        assert!(listed.ok, "{}", listed.output);
     }
 }
