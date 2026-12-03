@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -392,12 +392,14 @@ fn read_stdio(
     }
 }
 
+const MAX_MCP_HEADER_LINE: usize = 8 * 1024;
+const MAX_MCP_FRAME: usize = 8 * 1024 * 1024;
+
 fn read_frame(reader: &mut BufReader<impl Read>) -> Option<Value> {
     let mut content_length = None;
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).ok()?;
-        if n == 0 {
+        let line = read_header_line(reader)?;
+        if line.is_empty() {
             return None;
         }
         let trimmed = line.trim();
@@ -411,9 +413,36 @@ fn read_frame(reader: &mut BufReader<impl Read>) -> Option<Value> {
         }
     }
     let length = content_length?;
+    if length > MAX_MCP_FRAME {
+        return None;
+    }
     let mut buf = vec![0u8; length];
     reader.read_exact(&mut buf).ok()?;
     serde_json::from_slice(&buf).ok()
+}
+
+/// Reads one header line, including its trailing newline, and refuses a line
+/// that grows past the cap before the newline arrives.
+fn read_header_line(reader: &mut BufReader<impl Read>) -> Option<String> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let n = reader.read(&mut byte).ok()?;
+        if n == 0 {
+            return if line.is_empty() {
+                None
+            } else {
+                Some(String::from_utf8_lossy(&line).into_owned())
+            };
+        }
+        line.push(byte[0]);
+        if line.len() > MAX_MCP_HEADER_LINE {
+            return None;
+        }
+        if byte[0] == b'\n' {
+            return Some(String::from_utf8_lossy(&line).into_owned());
+        }
+    }
 }
 
 fn clip(text: &str) -> String {
@@ -428,6 +457,48 @@ fn clip(text: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_oversized_content_length_is_rejected_before_allocation() {
+        let header = format!("Content-Length: {}\r\n\r\n", u64::MAX);
+        let mut reader = BufReader::new(std::io::Cursor::new(header.into_bytes()));
+        assert!(read_frame(&mut reader).is_none());
+    }
+
+    #[test]
+    fn a_header_line_past_the_cap_is_not_buffered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("header.bin");
+        std::fs::write(&path, vec![b'a'; 2 * 1024 * 1024]).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let before = process_rchar();
+        let mut reader = BufReader::new(file);
+        assert!(read_frame(&mut reader).is_none());
+        let after = process_rchar();
+        assert!(
+            after.saturating_sub(before) < 1_048_576,
+            "buffered {} header bytes",
+            after.saturating_sub(before)
+        );
+    }
+
+    #[test]
+    fn a_small_frame_still_parses() {
+        let body = br#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
+        let mut bytes = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+        bytes.extend_from_slice(body);
+        let mut reader = BufReader::new(std::io::Cursor::new(bytes));
+        let value = read_frame(&mut reader).unwrap();
+        assert_eq!(value["id"], 1);
+    }
+
+    fn process_rchar() -> u64 {
+        let text = std::fs::read_to_string("/proc/self/io").unwrap_or_default();
+        text.lines()
+            .find_map(|line| line.strip_prefix("rchar:"))
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(0)
+    }
 
     #[tokio::test]
     async fn stdio_server_is_listed_and_called() {
