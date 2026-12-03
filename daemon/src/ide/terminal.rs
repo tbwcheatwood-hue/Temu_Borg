@@ -17,6 +17,7 @@ use std::io::{Read, Write};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::process::{Command, Stdio};
 use std::os::unix::process::CommandExt;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -70,9 +71,12 @@ async fn terminal_ws(
     ws.on_upgrade(move |socket| async move {
         let mut socket = socket;
         if auth.enabled {
-            let key = match socket.recv().await {
+            let key = match recv_within(ADMIN_KEY_WAIT, socket.recv()).await {
                 Some(Ok(Message::Text(text))) => parse_admin_key(&text),
-                _ => return,
+                _ => {
+                    let _ = socket.close().await;
+                    return;
+                }
             };
             match key {
                 Some(key) if auth.check_admin_key(Some(key.as_str())) => {}
@@ -260,6 +264,17 @@ fn end_session(pid: u32) {
     }
 }
 
+const ADMIN_KEY_WAIT: Duration = Duration::from_secs(5);
+
+/// Waits for the first websocket frame and gives up at `wait`. A client that
+/// never sends the admin key must not hold the upgrade task open.
+async fn recv_within<T>(wait: Duration, recv: impl Future<Output = Option<T>>) -> Option<T> {
+    match tokio::time::timeout(wait, recv).await {
+        Ok(value) => value,
+        Err(_) => None,
+    }
+}
+
 fn parse_admin_key(text: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
     let key = value.get("api_key")?.as_str()?.trim();
@@ -347,6 +362,17 @@ mod tests {
             let _ = tx.send(());
         });
         rx.recv_timeout(timeout).is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_missing_admin_key_stops_waiting_at_the_deadline() {
+        assert_eq!(ADMIN_KEY_WAIT, Duration::from_secs(5));
+        let started = std::time::Instant::now();
+        let pending = std::future::pending::<Option<()>>();
+        let got = recv_within(Duration::from_millis(50), pending).await;
+        assert!(got.is_none());
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(2), "waited {elapsed:?}");
     }
 
     #[test]
