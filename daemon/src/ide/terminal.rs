@@ -91,10 +91,12 @@ async fn terminal_ws(
                 return;
             }
         };
+        // The shell called setsid, so this pid is the process group to signal.
+        let session_pid = child.id();
 
         let exit_code: Arc<Mutex<Option<i32>>> = Arc::new(Mutex::new(None));
         let exit_watcher = exit_code.clone();
-        std::thread::spawn(move || {
+        let waiter = std::thread::spawn(move || {
             if let Ok(status) = child.wait() {
                 *exit_watcher.lock().unwrap() = status.code();
             }
@@ -109,6 +111,10 @@ async fn terminal_ws(
                 )
             },
             _ => {
+                // The reader never starts, so nothing else will close the slave.
+                end_session(session_pid);
+                let _ = waiter.join();
+                drop(master);
                 let _ = sink
                     .send(Message::Text(utf8(json_error("failed to allocate terminal descriptors"))))
                     .await;
@@ -160,7 +166,10 @@ async fn terminal_ws(
                         }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => return,
+                    Err(_) => {
+                        let _ = tx.blocking_send(Vec::new());
+                        return;
+                    }
                 }
             }
         });
@@ -216,11 +225,36 @@ async fn terminal_ws(
             }
         };
 
-        let _ = tokio::join!(send_task, recv_task);
+        // Drain PTY output while the client is connected. After the client
+        // leaves, kill the session before joining the reader: the reader
+        // blocks on its own copy of the master, and the shell holds the
+        // slave open until the process group dies.
+        let send_handle = tokio::spawn(send_task);
+        recv_task.await;
+        end_session(session_pid);
+        drop(master);
         drop(input_tx);
         let _ = writer.join();
         let _ = reader.join();
+        let _ = send_handle.await;
+        let _ = waiter.join();
     })
+}
+
+/// Stop the shell spawned by `spawn_session`.
+///
+/// Closing the original master does not unblock a reader that duplicated it,
+/// and dropping `std::process::Child` does not kill or reap the process.
+fn end_session(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let raw = pid as libc::pid_t;
+    unsafe {
+        if libc::kill(-raw, libc::SIGKILL) != 0 {
+            let _ = libc::kill(raw, libc::SIGKILL);
+        }
+    }
 }
 
 fn parse_admin_key(text: &str) -> Option<String> {
@@ -298,5 +332,55 @@ fn set_winsize(fd: RawFd, cols: u16, rows: u16) -> std::io::Result<()> {
         } else {
             Err(std::io::Error::last_os_error())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::time::Duration;
+
+    fn process_alive(pid: u32) -> bool {
+        pid != 0 && unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+
+    fn join_within<T: Send + 'static>(handle: std::thread::JoinHandle<T>, timeout: Duration) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = handle.join();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(timeout).is_ok()
+    }
+
+    #[test]
+    fn disconnect_kills_the_shell_while_a_reader_still_holds_the_master() {
+        let dir = tempfile::tempdir().unwrap();
+        let (master, mut child) = spawn_session(&dir.path().to_path_buf()).unwrap();
+        let pid = child.id();
+        let reader_fd = dup_fd(master.as_raw_fd()).unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut file = unsafe { std::fs::File::from_raw_fd(reader_fd) };
+            let mut buf = [0u8; 64];
+            loop {
+                match file.read(&mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+        });
+        let waiter = std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(process_alive(pid), "shell exited before disconnect");
+        // Keep `master` open. The reader has the other copy, so dropping the
+        // original descriptor would not be what unblocks it.
+        end_session(pid);
+        assert!(join_within(reader, Duration::from_secs(2)), "reader still blocked after disconnect");
+        assert!(join_within(waiter, Duration::from_secs(2)), "shell was not reaped");
+        assert!(!process_alive(pid), "shell still running");
+        drop(master);
     }
 }
