@@ -9,6 +9,7 @@
   The daemon binds the gateway on gateway.bind_addr (default :8080) and UDP
   discovery on discovery.broadcast_port (default :9101). There is no :9100 listener.
   Ensure Windows Firewall allows inbound on those ports for the subnet.
+  The service runs as the virtual account NT SERVICE\<ServiceName>, not LocalSystem.
 #>
 
 param(
@@ -54,17 +55,37 @@ if (-not (Test-Path $ConfigPath)) {
   & "$InstallDir\lm-swarm.exe" --init-config $ConfigPath
 }
 
+function ConvertTo-XmlText([string]$Value) {
+  if ($null -eq $Value) { return "" }
+  return ($Value -replace '&', '&amp;' -replace '<', '&lt;' -replace '>', '&gt;' -replace '"', '&quot;')
+}
+
+# A per-service virtual account. Windows creates NT SERVICE\<name> when the
+# service is installed; it is not a shared LocalSystem identity.
+$serviceAccount = "NT SERVICE\$ServiceName"
+$id = ConvertTo-XmlText $ServiceName
+$name = ConvertTo-XmlText $DisplayName
+$executable = ConvertTo-XmlText (Join-Path $InstallDir "lm-swarm.exe")
+$arguments = ConvertTo-XmlText "--config `"$ConfigPath`" --data-dir `"$DataDir`""
+$workingDirectory = ConvertTo-XmlText $InstallDir
+$logPath = ConvertTo-XmlText $DataDir
+$account = ConvertTo-XmlText $serviceAccount
+
 # WinSW XML configuration
 $xml = @"
 <service>
-  <id>$ServiceName</id>
-  <name>$DisplayName</name>
+  <id>$id</id>
+  <name>$name</name>
   <description>LM Studio native LAN AI swarm node daemon and OpenAI-compatible gateway.</description>
-  <executable>$InstallDir\lm-swarm.exe</executable>
-  <arguments>--config "$ConfigPath" --data-dir "$DataDir"</arguments>
-  <workingdirectory>$InstallDir</workingdirectory>
+  <serviceaccount>
+    <username>$account</username>
+    <allowservicelogon>true</allowservicelogon>
+  </serviceaccount>
+  <executable>$executable</executable>
+  <arguments>$arguments</arguments>
+  <workingdirectory>$workingDirectory</workingdirectory>
   <logmode>rotate</logmode>
-  <logpath>$DataDir</logpath>
+  <logpath>$logPath</logpath>
   <logfilesize>10</logfilesize>
   <lognums>5</lognums>
   <startmode>Automatic</startmode>
@@ -85,6 +106,21 @@ if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
 
 & $serviceExe install
 if ($LASTEXITCODE -ne 0) { throw "WinSW install failed with exit $LASTEXITCODE" }
+
+# The virtual account exists only after the service is registered. Grant it
+# the install tree, the config, and the data directory it has to write.
+& icacls.exe $InstallDir "/grant" "${serviceAccount}:(OI)(CI)RX"
+if ($LASTEXITCODE -ne 0) { throw "icacls failed for $InstallDir with exit $LASTEXITCODE" }
+& icacls.exe $DataDir "/grant" "${serviceAccount}:(OI)(CI)M"
+if ($LASTEXITCODE -ne 0) { throw "icacls failed for $DataDir with exit $LASTEXITCODE" }
+$configDir = Split-Path -Parent $ConfigPath
+& icacls.exe $configDir "/grant" "${serviceAccount}:(OI)(CI)RX"
+if ($LASTEXITCODE -ne 0) { throw "icacls failed for $configDir with exit $LASTEXITCODE" }
+if (Test-Path -LiteralPath $ConfigPath) {
+  & icacls.exe $ConfigPath "/grant" "${serviceAccount}:R"
+  if ($LASTEXITCODE -ne 0) { throw "icacls failed for $ConfigPath with exit $LASTEXITCODE" }
+}
+
 & $serviceExe start
 if ($LASTEXITCODE -ne 0) { throw "WinSW start failed with exit $LASTEXITCODE" }
 
