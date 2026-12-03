@@ -5,10 +5,20 @@
 .DESCRIPTION
   Requires the WinSW (Windows Service Wrapper) executable.
   Download: https://github.com/winsw/winsw/releases
+  By default binds the gateway on 0.0.0.0:8080 (allow_plaintext_lan = true)
+  and configures Windows Defender Firewall for Tailscale (100.64.0.0/10) and
+  the local subnet. Pass -Loopback to bind 127.0.0.1:8080 instead.
+.PARAMETER Loopback
+  Bind gateway to 127.0.0.1:8080 with allow_plaintext_lan = false and skip firewall rules.
+.PARAMETER Seed
+  Optional seed peer(s) (`host:port` or `ip:port`) added to discovery.manual_peers.
+.PARAMETER GatewayKey
+  Optional gateway API key written to auth.gateway_api_key.
+.PARAMETER AdminKey
+  Optional admin API key written to auth.admin_api_key.
 .NOTES
-  The daemon binds the gateway on gateway.bind_addr (default :8080) and UDP
+  The daemon binds the gateway on gateway.bind_addr (default 0.0.0.0:8080) and UDP
   discovery on discovery.broadcast_port (default :9101). There is no :9100 listener.
-  Ensure Windows Firewall allows inbound on those ports for the subnet.
   The service runs as the virtual account NT SERVICE\<ServiceName>, not LocalSystem.
 #>
 
@@ -18,10 +28,231 @@ param(
   [string]$DisplayName = "LM Studio LAN AI Swarm",
   [string]$ConfigPath = "C:\ProgramData\lm-swarm\lm-swarm.toml",
   [string]$DataDir = "C:\ProgramData\lm-swarm\data",
-  [string]$WinswExe = "$PSScriptRoot\winsw.exe"
+  [string]$WinswExe = "$PSScriptRoot\winsw.exe",
+  [switch]$Loopback,
+  [string[]]$Seed = @(),
+  [string]$GatewayKey = "",
+  [string]$AdminKey = ""
 )
 
 $ErrorActionPreference = "Stop"
+
+function ConvertTo-NormalizedPeer([string]$Value) {
+  if ($null -eq $Value) { return "" }
+  $v = $Value.Trim()
+  $v = $v -replace '^(?i)https?://', ''
+  $v = $v.TrimEnd('/')
+  return $v.Trim()
+}
+
+function ConvertTo-TomlString([string]$Value) {
+  if ($null -eq $Value) { return '""' }
+  $escaped = $Value.Replace('\', '\\').Replace('"', '\"')
+  return '"' + $escaped + '"'
+}
+
+function Get-QuotedItems([string]$Raw) {
+  $items = New-Object System.Collections.Generic.List[string]
+  if ([string]::IsNullOrEmpty($Raw)) { return $items }
+  $inQuote = $false
+  $escaped = $false
+  $sb = New-Object System.Text.StringBuilder
+  for ($i = 0; $i -lt $Raw.Length; $i++) {
+    $ch = $Raw[$i]
+    if (-not $inQuote) {
+      if ($ch -eq '"') {
+        $inQuote = $true
+        $sb.Clear() | Out-Null
+      } elseif ($ch -eq '#') {
+        break
+      }
+    } else {
+      if ($escaped) {
+        $sb.Append($ch) | Out-Null
+        $escaped = $false
+      } elseif ($ch -eq '\') {
+        $escaped = $true
+      } elseif ($ch -eq '"') {
+        $inQuote = $false
+        $items.Add($sb.ToString())
+      } else {
+        $sb.Append($ch) | Out-Null
+      }
+    }
+  }
+  return $items
+}
+
+function Format-ManualPeersLine([string]$ExistingRaw, [string[]]$NewSeeds) {
+  $merged = New-Object System.Collections.Generic.List[string]
+  $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+  foreach ($item in (Get-QuotedItems $ExistingRaw)) {
+    if (-not [string]::IsNullOrWhiteSpace($item) -and $seen.Add($item)) {
+      $merged.Add($item)
+    }
+  }
+  foreach ($s in $NewSeeds) {
+    if (-not [string]::IsNullOrWhiteSpace($s) -and $seen.Add($s)) {
+      $merged.Add($s)
+    }
+  }
+  $quoted = @()
+  foreach ($m in $merged) {
+    $quoted += (ConvertTo-TomlString $m)
+  }
+  return "manual_peers = [" + ($quoted -join ", ") + "]"
+}
+
+function Update-TomlConfig {
+  param(
+    [string]$Path,
+    [bool]$ApplyBind,
+    [string]$BindAddr,
+    [string]$AllowLan,
+    [string[]]$NormalizedSeeds,
+    [string]$GwKey,
+    [string]$AdmKey
+  )
+
+  $hasSeeds = ($NormalizedSeeds.Count -gt 0)
+  $hasGwKey = (-not [string]::IsNullOrEmpty($GwKey))
+  $hasAdmKey = (-not [string]::IsNullOrEmpty($AdmKey))
+
+  if (-not $ApplyBind -and -not $hasSeeds -and -not $hasGwKey -and -not $hasAdmKey) {
+    return
+  }
+
+  $utf8 = New-Object System.Text.UTF8Encoding $false
+  $lines = [System.IO.File]::ReadAllLines($Path, $utf8)
+  $out = New-Object System.Collections.Generic.List[string]
+
+  $section = ""
+  $wroteBind = $false
+  $wroteLan = $false
+  $wrotePeers = $false
+  $wroteGw = $false
+  $wroteAdm = $false
+  $inPeersMultiline = $false
+  $peersBuf = ""
+
+  foreach ($line in $lines) {
+    if ($inPeersMultiline) {
+      $peersBuf = $peersBuf + " " + $line
+      if ($line -match '\]') {
+        $inPeersMultiline = $false
+        $out.Add((Format-ManualPeersLine $peersBuf $NormalizedSeeds))
+        $wrotePeers = $true
+        $peersBuf = ""
+      }
+      continue
+    }
+
+    if ($line -match '^\s*\[([a-zA-Z0-9_.-]+)\]\s*(?:#.*)?$') {
+      if ($section -eq "gateway" -and $ApplyBind) {
+        if (-not $wroteBind) { $out.Add("bind_addr = " + (ConvertTo-TomlString $BindAddr)); $wroteBind = $true }
+        if (-not $wroteLan) { $out.Add("allow_plaintext_lan = " + $AllowLan); $wroteLan = $true }
+      } elseif ($section -eq "discovery" -and $hasSeeds -and -not $wrotePeers) {
+        $out.Add((Format-ManualPeersLine "" $NormalizedSeeds))
+        $wrotePeers = $true
+      } elseif ($section -eq "auth") {
+        if ($hasGwKey -and -not $wroteGw) { $out.Add("gateway_api_key = " + (ConvertTo-TomlString $GwKey)); $wroteGw = $true }
+        if ($hasAdmKey -and -not $wroteAdm) { $out.Add("admin_api_key = " + (ConvertTo-TomlString $AdmKey)); $wroteAdm = $true }
+      }
+      $section = $Matches[1]
+      $out.Add($line)
+      continue
+    }
+
+    if ($section -eq "gateway" -and $ApplyBind) {
+      if ($line -match '^\s*bind_addr\s*=') {
+        $out.Add("bind_addr = " + (ConvertTo-TomlString $BindAddr))
+        $wroteBind = $true
+        continue
+      }
+      if ($line -match '^\s*allow_plaintext_lan\s*=') {
+        $out.Add("allow_plaintext_lan = " + $AllowLan)
+        $wroteLan = $true
+        continue
+      }
+    }
+
+    if ($section -eq "discovery" -and $hasSeeds) {
+      if ($line -match '^\s*manual_peers\s*=') {
+        if ($line -match '\]') {
+          $out.Add((Format-ManualPeersLine $line $NormalizedSeeds))
+          $wrotePeers = $true
+        } else {
+          $inPeersMultiline = $true
+          $peersBuf = $line
+        }
+        continue
+      }
+    }
+
+    if ($section -eq "auth") {
+      if ($hasGwKey -and $line -match '^\s*gateway_api_key\s*=') {
+        $out.Add("gateway_api_key = " + (ConvertTo-TomlString $GwKey))
+        $wroteGw = $true
+        continue
+      }
+      if ($hasAdmKey -and $line -match '^\s*admin_api_key\s*=') {
+        $out.Add("admin_api_key = " + (ConvertTo-TomlString $AdmKey))
+        $wroteAdm = $true
+        continue
+      }
+    }
+
+    $out.Add($line)
+  }
+
+  if ($section -eq "gateway" -and $ApplyBind) {
+    if (-not $wroteBind) { $out.Add("bind_addr = " + (ConvertTo-TomlString $BindAddr)); $wroteBind = $true }
+    if (-not $wroteLan) { $out.Add("allow_plaintext_lan = " + $AllowLan); $wroteLan = $true }
+  } elseif ($section -eq "discovery" -and $hasSeeds -and -not $wrotePeers) {
+    $out.Add((Format-ManualPeersLine "" $NormalizedSeeds))
+    $wrotePeers = $true
+  } elseif ($section -eq "auth") {
+    if ($hasGwKey -and -not $wroteGw) { $out.Add("gateway_api_key = " + (ConvertTo-TomlString $GwKey)); $wroteGw = $true }
+    if ($hasAdmKey -and -not $wroteAdm) { $out.Add("admin_api_key = " + (ConvertTo-TomlString $AdmKey)); $wroteAdm = $true }
+  }
+
+  if ($ApplyBind -and (-not $wroteBind -or -not $wroteLan)) {
+    $out.Add("")
+    $out.Add("[gateway]")
+    if (-not $wroteBind) { $out.Add("bind_addr = " + (ConvertTo-TomlString $BindAddr)) }
+    if (-not $wroteLan) { $out.Add("allow_plaintext_lan = " + $AllowLan) }
+  }
+  if ($hasSeeds -and -not $wrotePeers) {
+    $out.Add("")
+    $out.Add("[discovery]")
+    $out.Add((Format-ManualPeersLine "" $NormalizedSeeds))
+  }
+  if (($hasGwKey -and -not $wroteGw) -or ($hasAdmKey -and -not $wroteAdm)) {
+    $out.Add("")
+    $out.Add("[auth]")
+    if ($hasGwKey -and -not $wroteGw) { $out.Add("gateway_api_key = " + (ConvertTo-TomlString $GwKey)) }
+    if ($hasAdmKey -and -not $wroteAdm) { $out.Add("admin_api_key = " + (ConvertTo-TomlString $AdmKey)) }
+  }
+
+  [System.IO.File]::WriteAllLines($Path, $out.ToArray(), $utf8)
+}
+
+function Get-GatewayPort([string]$Path) {
+  $port = 8080
+  if (-not (Test-Path -LiteralPath $Path)) { return $port }
+  $inGateway = $false
+  foreach ($line in (Get-Content -LiteralPath $Path)) {
+    if ($line -match '^\s*\[([a-zA-Z0-9_.-]+)\]') {
+      $inGateway = ($Matches[1] -eq "gateway")
+      continue
+    }
+    if ($inGateway -and $line -match '^\s*bind_addr\s*=\s*"[^"]*:(\d+)"') {
+      $port = [int]$Matches[1]
+      break
+    }
+  }
+  return $port
+}
 
 if (-not (Test-Path -LiteralPath $WinswExe)) {
   Write-Error @"
@@ -51,8 +282,77 @@ New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
 New-Item -ItemType Directory -Path (Split-Path -Parent $ConfigPath) -Force | Out-Null
 
 # Write default config if missing
-if (-not (Test-Path $ConfigPath)) {
+$createdConfig = $false
+if (-not (Test-Path -LiteralPath $ConfigPath)) {
   & "$InstallDir\lm-swarm.exe" --init-config $ConfigPath
+  if ($LASTEXITCODE -ne 0) { throw "lm-swarm --init-config failed with exit $LASTEXITCODE" }
+  $createdConfig = $true
+}
+
+$normalizedSeeds = New-Object System.Collections.Generic.List[string]
+foreach ($seedArg in $Seed) {
+  foreach ($part in ($seedArg -split ',')) {
+    $norm = ConvertTo-NormalizedPeer $part
+    if (-not [string]::IsNullOrEmpty($norm)) {
+      $normalizedSeeds.Add($norm)
+    }
+  }
+}
+
+$applyBind = $false
+$bindAddr = "0.0.0.0:8080"
+$allowLan = "true"
+if ($Loopback) {
+  $applyBind = $true
+  $bindAddr = "127.0.0.1:8080"
+  $allowLan = "false"
+} elseif ($createdConfig) {
+  $applyBind = $true
+}
+
+Update-TomlConfig -Path $ConfigPath -ApplyBind $applyBind -BindAddr $bindAddr -AllowLan $allowLan -NormalizedSeeds $normalizedSeeds.ToArray() -GwKey $GatewayKey -AdmKey $AdminKey
+
+# Configure Windows Defender Firewall (idempotent) when not in -Loopback mode
+if (-not $Loopback) {
+  $gatewayPort = Get-GatewayPort $ConfigPath
+  $fwProfiles = Get-NetFirewallProfile -ErrorAction SilentlyContinue
+  if ($fwProfiles) {
+    foreach ($prof in $fwProfiles) {
+      if ("$($prof.AllowInboundRules)" -ne "True") {
+        Set-NetFirewallProfile -Name $prof.Name -AllowInboundRules True
+      }
+    }
+  }
+
+  $tsRuleName = "lm-swarm-gateway-tailscale"
+  if (Get-NetFirewallRule -Name $tsRuleName -ErrorAction SilentlyContinue) {
+    Remove-NetFirewallRule -Name $tsRuleName
+  }
+  New-NetFirewallRule `
+    -Name $tsRuleName `
+    -DisplayName "LM Swarm Gateway (Tailscale TCP $gatewayPort)" `
+    -Direction Inbound `
+    -Action Allow `
+    -Protocol TCP `
+    -LocalPort $gatewayPort `
+    -RemoteAddress "100.64.0.0/10" `
+    -Profile Any `
+    -Enabled True | Out-Null
+
+  $lanRuleName = "lm-swarm-gateway-lan"
+  if (Get-NetFirewallRule -Name $lanRuleName -ErrorAction SilentlyContinue) {
+    Remove-NetFirewallRule -Name $lanRuleName
+  }
+  New-NetFirewallRule `
+    -Name $lanRuleName `
+    -DisplayName "LM Swarm Gateway (LAN TCP $gatewayPort)" `
+    -Direction Inbound `
+    -Action Allow `
+    -Protocol TCP `
+    -LocalPort $gatewayPort `
+    -RemoteAddress LocalSubnet `
+    -Profile Private `
+    -Enabled True | Out-Null
 }
 
 function ConvertTo-XmlText([string]$Value) {
@@ -124,5 +424,7 @@ if (Test-Path -LiteralPath $ConfigPath) {
 & $serviceExe start
 if ($LASTEXITCODE -ne 0) { throw "WinSW start failed with exit $LASTEXITCODE" }
 
-Write-Host "Installed $ServiceName. Gateway: http://localhost:8080/v1" -ForegroundColor Green
+$displayHost = if ($Loopback) { "127.0.0.1" } else { "localhost" }
+$displayPort = Get-GatewayPort $ConfigPath
+Write-Host "Installed $ServiceName. Gateway: http://${displayHost}:${displayPort}/v1" -ForegroundColor Green
 Write-Host "Config: $ConfigPath" -ForegroundColor Green

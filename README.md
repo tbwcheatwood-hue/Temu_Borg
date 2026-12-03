@@ -93,7 +93,8 @@ Temu Borg treats each physical computer as **one logical `NodeId`** (`SHA-256(Ed
 | **UDP Subnet Broadcast** | [`discovery/beacon.rs`](daemon/src/discovery/beacon.rs) | Enumerates active local interfaces via `libc::getifaddrs`, classifies adapters (`Ethernet`, `Wifi`, `Loopback`, `Virtual`, `RoutedLan`), skips virtual/loopback NICs, and sends signed beacons to every eligible directed subnet broadcast plus `255.255.255.255`. |
 | **IPv4 & IPv6 Multicast** | [`discovery/beacon.rs`](daemon/src/discovery/beacon.rs) | Joins `discovery.multicast_v4_addr` (`239.255.91.1`, TTL=1) per eligible IPv4 interface and sends via `IP_MULTICAST_IF` per adapter; binds IPv6 (`IPV6_V6ONLY`, HOPS=1) to `discovery.multicast_v6_addr` (`ff02::9101`) per interface index when IPv6 is enabled. |
 | **mDNS / DNS-SD** | [`discovery/mdns.rs`](daemon/src/discovery/mdns.rs) | Optional `_lm-swarm._tcp.local.` advertisement & browse (`discovery.mdns = true`). Refreshes TXT beacons every 45s before the 120s replay window expires, falls back to `fetch=1` + `GET /api/node/identity` when model lists exceed TXT size limits, handles `ServiceRemoved` per endpoint, and shuts down cleanly. |
-| **Manual Peers & Direct API** | [`lib.rs`](daemon/src/lib.rs), [`data/gateway.rs`](daemon/src/data/gateway.rs) | Periodic refresh of `discovery.manual_peers` (`ip:port`, IPv4 or `[ipv6]:port`) and operator `POST /api/nodes/add` / `POST /api/nodes/{id}/endpoints` against `GET /api/node/identity`. |
+| **Tailscale Auto-Discovery** | [`discovery/tailscale.rs`](daemon/src/discovery/tailscale.rs) | Enabled by default (`discovery.tailscale_enabled = true`). Polls `tailscale status --json` every 30s (`5s` timeout), skips `Self` and offline peers, probes online `100.64.0.0/10` peers at `/api/node/identity` (`2s` connect timeout, bounded concurrency), and backs off cleanly when `tailscale` is absent or stopped. |
+| **Manual Peers & Direct API** | [`lib.rs`](daemon/src/lib.rs), [`data/gateway.rs`](daemon/src/data/gateway.rs) | Periodic refresh of `discovery.manual_peers` (`ip:port`, `[ipv6]:port`, or MagicDNS `host:port`) and operator `POST /api/nodes/add` / `POST /api/nodes/{id}/endpoints` against `GET /api/node/identity`. |
 | **ARP Neighbor Awareness** | [`discovery/interfaces.rs`](daemon/src/discovery/interfaces.rs) | Optional read-only `/proc/net/arp` awareness (`discovery.enable_arp_awareness = true`) exposed in `GET /api/network/diagnostics`, strictly filtered by `SubnetFilter`. Never implies authorization. |
 
 ### Resilient Supervisors & Multi-Path Mechanics
@@ -182,19 +183,35 @@ curl http://127.0.0.1:8080/v1/models -H "Authorization: Bearer <gateway_api_key>
 
 ### 3. Install as a Service
 
+Installers default new configs to `0.0.0.0:8080` (`allow_plaintext_lan = true`) and idempotently open the gateway port for Tailscale + LAN (`ufw`/`firewalld` on Linux, Windows Defender Firewall on Windows). Pass `--loopback` (or `-Loopback` on Windows) to bind `127.0.0.1:8080` and skip firewall changes.
+
 ```bash
 # Linux (current user systemd service — sees desktop user's `lms` CLI & LM Studio)
 services/install.sh --user --config lm-swarm.toml
 
+# Linux (user service with shared swarm keys and a Tailscale/MagicDNS seed peer)
+services/install.sh --user --seed gamingpc.tail1234.ts.net:8080 --gateway-key <gw> --admin-key <admin>
+
 # Linux (system-wide systemd service as `lm-swarm` user, binary in /opt/lm-swarm)
 services/install.sh
+
+# Linux (keep loopback-only bind without touching firewall rules)
+services/install.sh --user --loopback
 
 # Desktop console launcher (starts daemon + Vite UI and opens browser)
 ./launch.sh
 ```
 
-- **macOS**: `services/install.sh` installs the launchd plist (`services/macos/io.lmswarm.node.plist`).
-- **Windows**: Requires MSVC linker + Windows SDK `.lib` files (or `lld-link` + SDK) and [WinSW](https://github.com/winsw/winsw/releases) (`winsw.exe`) alongside `services/windows/install-lm-swarm.ps1`.
+```powershell
+# Windows (elevated PowerShell; WinSW beside script; opens Tailscale 100.64.0.0/10 + LAN firewall rules)
+.\services\windows\install-lm-swarm.ps1 -Seed "livingroom-ms-7e51:8080" -GatewayKey "<gw>" -AdminKey "<admin>"
+
+# Windows (opt out to loopback-only bind without firewall changes)
+.\services\windows\install-lm-swarm.ps1 -Loopback
+```
+
+- **macOS**: `services/install.sh` installs the launchd plist (`services/macos/io.lmswarm.node.plist`) and accepts `--loopback`, `--seed`, `--gateway-key`, and `--admin-key`.
+- **Windows**: Requires MSVC linker + Windows SDK `.lib` files (or `lld-link` + SDK) and [WinSW](https://github.com/winsw/winsw/releases) (`winsw.exe`) alongside `services/windows/install-lm-swarm.ps1`. Compatible with PowerShell 5.1 and PowerShell 7.
 
 ### 4. Connect Clients (OpenAI SDK / Continue / Cline / Open WebUI)
 
@@ -240,19 +257,22 @@ broadcast_interval_secs = 5
 peer_timeout_secs = 30
 probe_timeout_ms = 3000
 mdns = false                            # _lm-swarm._tcp.local.
-manual_peers = []                       # ["10.0.0.5:8080", "[fd00::5]:8080"]
+manual_peers = []                       # ["10.0.0.5:8080", "gamingpc.tail1234.ts.net:8080"]
 multicast = true                        # IPv4 + IPv6 multicast alongside subnet broadcasts
 multicast_v4_addr = "239.255.91.1"
 multicast_v6_addr = "ff02::9101"
 ipv6 = true
 allowed_interfaces = []                 # empty = all non-virtual LAN interfaces
-allowed_subnets = []                    # empty = private / link-local / loopback only
+allowed_subnets = []                    # empty = private / link-local / loopback / Tailscale CGNAT
 allow_non_private = false
 max_packets_per_sec_per_ip = 20         # 0 disables UDP flood rate limiter
 link_probe_interval_secs = 60
 route_switch_cooldown_secs = 15
 route_hysteresis_margin = 0.12
 enable_arp_awareness = false            # read-only /proc/net/arp in diagnostics
+tailscale_enabled = true                # poll `tailscale status --json` when tailscale is present
+tailscale_poll_interval_secs = 30       # LM_SWARM_TAILSCALE_POLL_INTERVAL_SECS overrides
+tailscale_peer_port = null              # null uses gateway port (8080); LM_SWARM_TAILSCALE_PEER_PORT overrides
 
 [scheduling]
 profile = "balanced"                    # performance-first | lowest-latency | balanced
@@ -301,7 +321,7 @@ See [`docs/API.md`](docs/API.md) for full request/response schemas.
 | `/orchestrator/status` | `GET` | gateway key | Active workflows, agents, consensus, GPU admission, circuit breakers |
 | `/orchestrator/tasks` | `POST` / `GET` | gateway key | Submit or inspect multi-agent DAG workflows |
 | `/api/nodes` | `GET` | admin key | Logical peers with `availability`, `active_endpoint`, `link_quality`, `endpoints`, GPUs, and models |
-| `/api/nodes/add` | `POST` | admin key | Add a peer manually via `{"address": "ip:port"}` |
+| `/api/nodes/add` | `POST` | admin key | Add a peer manually via `{"address": "host:port"}` (MagicDNS hostname or IP) |
 | `/api/nodes/{id}` | `GET` / `DELETE` | admin key | Inspect or remove a peer and its persisted endpoints |
 | `/api/nodes/{id}/trust` | `POST` | admin key | Set `{"trust": "trusted" \| "revoked"}` (plus optional `accept_move`) |
 | `/api/nodes/{id}/connect` | `POST` | admin key | Trust (if needed) and probe peer immediately |

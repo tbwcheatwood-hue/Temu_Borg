@@ -8,10 +8,15 @@
 #                  ~/.local/bin, config stays where it is (--config).
 # macOS:           launchd daemon as the unprivileged lm-swarm user (needs sudo).
 #
-# Usage: install.sh [--user] [--config FILE] [BINARY]
+# Usage: install.sh [OPTIONS] [BINARY]
 #   BINARY defaults to ./target/release/lm-swarm.
-#   --config FILE   config to run with (created by --init-config if missing).
-#                   Default: <repo>/lm-swarm.toml for --user, /etc/lm-swarm/lm-swarm.toml otherwise.
+#   --user              install as a systemd user unit (Linux only)
+#   --config FILE       config to run with (created by --init-config if missing).
+#                       Default: <repo>/lm-swarm.toml for --user, /etc/lm-swarm/lm-swarm.toml otherwise.
+#   --loopback          bind 127.0.0.1:8080 (default: 0.0.0.0:8080 with allow_plaintext_lan=true)
+#   --seed PEER         add seed peer host:port / ip:port to discovery.manual_peers (repeatable/comma-separated)
+#   --gateway-key KEY   set auth.gateway_api_key in the config
+#   --admin-key KEY     set auth.admin_api_key in the config
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,10 +35,28 @@ render_unit() {
   done < "$src"
 }
 
+normalize_peer() {
+  local raw="$1" lower
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  lower="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')"
+  case "$lower" in
+    http://*) raw="${raw:7}" ;;
+    https://*) raw="${raw:8}" ;;
+  esac
+  while [ "${raw%/}" != "$raw" ]; do
+    raw="${raw%/}"
+  done
+  printf '%s' "$raw"
+}
+
 MODE="system"
 BINARY=""
 CONFIG=""
-OS_ARGS=()
+LOOPBACK=0
+SEEDS=()
+GATEWAY_KEY=""
+ADMIN_KEY=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -43,8 +66,30 @@ while [ $# -gt 0 ]; do
       CONFIG="$2"
       shift
       ;;
+    --loopback|--local-only)
+      LOOPBACK=1
+      ;;
+    --seed)
+      [ $# -ge 2 ] || { echo "--seed needs a peer argument" >&2; exit 2; }
+      IFS=',' read -r -a _seed_parts <<< "$2"
+      for _s in "${_seed_parts[@]}"; do
+        _norm="$(normalize_peer "$_s")"
+        [ -n "$_norm" ] && SEEDS+=("$_norm")
+      done
+      shift
+      ;;
+    --gateway-key)
+      [ $# -ge 2 ] || { echo "--gateway-key needs a key argument" >&2; exit 2; }
+      GATEWAY_KEY="$2"
+      shift
+      ;;
+    --admin-key)
+      [ $# -ge 2 ] || { echo "--admin-key needs a key argument" >&2; exit 2; }
+      ADMIN_KEY="$2"
+      shift
+      ;;
     -h|--help)
-      sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     -*) echo "unknown option: $1" >&2; exit 2 ;;
@@ -62,16 +107,350 @@ if [ "$MODE" = "user" ] && [ "$(uname -s)" != "Linux" ]; then
   exit 2
 fi
 
+CREATED_CONFIG=0
+
 # --init-config overwrites unconditionally, so only run it when the file is missing.
 init_config_if_missing() {
-  local bin="$1" cfg="$2"
-  if [ -e "$cfg" ]; then
+  local bin="$1" cfg="$2" sudo_cmd="${3:-}" mode_perm="${4:-600}"
+  if [ -n "$sudo_cmd" ] && $sudo_cmd test -e "$cfg" 2>/dev/null; then
+    echo "[lm-swarm-install] keeping existing config $cfg"
+  elif [ -z "$sudo_cmd" ] && [ -e "$cfg" ]; then
     echo "[lm-swarm-install] keeping existing config $cfg"
   else
-    mkdir -p "$(dirname "$cfg")"
-    "$bin" --init-config "$cfg"
-    chmod 600 "$cfg"
+    $sudo_cmd mkdir -p "$(dirname "$cfg")"
+    $sudo_cmd "$bin" --init-config "$cfg"
+    $sudo_cmd chmod "$mode_perm" "$cfg"
+    CREATED_CONFIG=1
     echo "[lm-swarm-install] wrote default config $cfg"
+  fi
+}
+
+# Section-aware TOML update for bind_addr, allow_plaintext_lan, manual_peers, and API keys.
+configure_toml() {
+  local cfg="$1" sudo_cmd="${2:-}" mode_perm="${3:-600}" owner_spec="${4:-}"
+  local apply_bind=0 bind_addr="" allow_lan=""
+  if [ "$LOOPBACK" -eq 1 ]; then
+    apply_bind=1
+    bind_addr="127.0.0.1:8080"
+    allow_lan="false"
+  elif [ "$CREATED_CONFIG" -eq 1 ]; then
+    apply_bind=1
+    bind_addr="0.0.0.0:8080"
+    allow_lan="true"
+  fi
+
+  local seeds_joined=""
+  if [ "${#SEEDS[@]}" -gt 0 ]; then
+    seeds_joined="$(printf '%s\n' "${SEEDS[@]}" | awk '!seen[$0]++' | paste -sd ',' -)"
+  fi
+
+  if [ "$apply_bind" -eq 0 ] && [ -z "$seeds_joined" ] && [ -z "$GATEWAY_KEY" ] && [ -z "$ADMIN_KEY" ]; then
+    return 0
+  fi
+
+  local tmp_in tmp_out
+  tmp_in="$(mktemp)"
+  tmp_out="$(mktemp)"
+  if [ -n "$sudo_cmd" ]; then
+    $sudo_cmd cat "$cfg" > "$tmp_in"
+  else
+    cat "$cfg" > "$tmp_in"
+  fi
+
+  awk \
+    -v apply_bind="$apply_bind" \
+    -v bind_addr="$bind_addr" \
+    -v allow_lan="$allow_lan" \
+    -v seeds_csv="$seeds_joined" \
+    -v gw_key="$GATEWAY_KEY" \
+    -v adm_key="$ADMIN_KEY" '
+    function toml_escape(s,    r) {
+      r = s
+      gsub(/\\/, "\\\\", r)
+      gsub(/"/, "\\\"", r)
+      return r
+    }
+    function trim(s) {
+      sub(/^[[:space:]]+/, "", s)
+      sub(/[[:space:]]+$/, "", s)
+      return s
+    }
+    function emit_missing_in_section(sec) {
+      if (sec == "gateway" && apply_bind == 1) {
+        if (!wrote_bind) print "bind_addr = \"" toml_escape(bind_addr) "\""
+        if (!wrote_lan) print "allow_plaintext_lan = " allow_lan
+        wrote_bind = 1; wrote_lan = 1
+      } else if (sec == "discovery" && seeds_csv != "") {
+        if (!wrote_peers) {
+          print format_peers_line("")
+          wrote_peers = 1
+        }
+      } else if (sec == "auth") {
+        if (gw_key != "" && !wrote_gw) {
+          print "gateway_api_key = \"" toml_escape(gw_key) "\""
+          wrote_gw = 1
+        }
+        if (adm_key != "" && !wrote_adm) {
+          print "admin_api_key = \"" toml_escape(adm_key) "\""
+          wrote_adm = 1
+        }
+      }
+    }
+    function extract_quoted_items(raw,    items, n, i, ch, in_q, esc, cur, out) {
+      n = length(raw)
+      in_q = 0; esc = 0; cur = ""
+      for (i = 1; i <= n; i++) {
+        ch = substr(raw, i, 1)
+        if (!in_q) {
+          if (ch == "\"") { in_q = 1; cur = "" }
+          else if (ch == "#") break
+        } else {
+          if (esc) { cur = cur ch; esc = 0 }
+          else if (ch == "\\") { esc = 1 }
+          else if (ch == "\"") {
+            in_q = 0
+            peer_count++
+            peers[peer_count] = cur
+            peer_seen[cur] = 1
+          } else {
+            cur = cur ch
+          }
+        }
+      }
+    }
+    function format_peers_line(existing_raw,    n_add, add_arr, i, p, line) {
+      peer_count = 0
+      delete peers
+      delete peer_seen
+      if (existing_raw != "") {
+        extract_quoted_items(existing_raw)
+      }
+      n_add = split(seeds_csv, add_arr, ",")
+      for (i = 1; i <= n_add; i++) {
+        p = trim(add_arr[i])
+        if (p != "" && !(p in peer_seen)) {
+          peer_count++
+          peers[peer_count] = p
+          peer_seen[p] = 1
+        }
+      }
+      line = "manual_peers = ["
+      for (i = 1; i <= peer_count; i++) {
+        if (i > 1) line = line ", "
+        line = line "\"" toml_escape(peers[i]) "\""
+      }
+      line = line "]"
+      return line
+    }
+    BEGIN {
+      section = ""
+      wrote_bind = 0; wrote_lan = 0; wrote_peers = 0; wrote_gw = 0; wrote_adm = 0
+      in_peers_multiline = 0; peers_buf = ""
+    }
+    {
+      if (in_peers_multiline) {
+        peers_buf = peers_buf " " $0
+        if ($0 ~ /\]/) {
+          in_peers_multiline = 0
+          print format_peers_line(peers_buf)
+          wrote_peers = 1
+          peers_buf = ""
+        }
+        next
+      }
+
+      if ($0 ~ /^[[:space:]]*\[[a-zA-Z0-9_.-]+\][[:space:]]*(#.*)?$/) {
+        emit_missing_in_section(section)
+        line = trim($0)
+        sub(/^\[/, "", line)
+        sub(/\].*$/, "", line)
+        section = line
+        print $0
+        next
+      }
+
+      if (section == "gateway" && apply_bind == 1) {
+        if ($0 ~ /^[[:space:]]*bind_addr[[:space:]]*=/) {
+          print "bind_addr = \"" toml_escape(bind_addr) "\""
+          wrote_bind = 1
+          next
+        }
+        if ($0 ~ /^[[:space:]]*allow_plaintext_lan[[:space:]]*=/) {
+          print "allow_plaintext_lan = " allow_lan
+          wrote_lan = 1
+          next
+        }
+      }
+
+      if (section == "discovery" && seeds_csv != "") {
+        if ($0 ~ /^[[:space:]]*manual_peers[[:space:]]*=/) {
+          if ($0 ~ /\]/) {
+            print format_peers_line($0)
+            wrote_peers = 1
+          } else {
+            in_peers_multiline = 1
+            peers_buf = $0
+          }
+          next
+        }
+      }
+
+      if (section == "auth") {
+        if (gw_key != "" && $0 ~ /^[[:space:]]*gateway_api_key[[:space:]]*=/) {
+          print "gateway_api_key = \"" toml_escape(gw_key) "\""
+          wrote_gw = 1
+          next
+        }
+        if (adm_key != "" && $0 ~ /^[[:space:]]*admin_api_key[[:space:]]*=/) {
+          print "admin_api_key = \"" toml_escape(adm_key) "\""
+          wrote_adm = 1
+          next
+        }
+      }
+
+      print $0
+    }
+    END {
+      emit_missing_in_section(section)
+      if (apply_bind == 1 && (!wrote_bind || !wrote_lan)) {
+        print ""
+        print "[gateway]"
+        if (!wrote_bind) print "bind_addr = \"" toml_escape(bind_addr) "\""
+        if (!wrote_lan) print "allow_plaintext_lan = " allow_lan
+      }
+      if (seeds_csv != "" && !wrote_peers) {
+        print ""
+        print "[discovery]"
+        print format_peers_line("")
+      }
+      if ((gw_key != "" && !wrote_gw) || (adm_key != "" && !wrote_adm)) {
+        print ""
+        print "[auth]"
+        if (gw_key != "" && !wrote_gw) print "gateway_api_key = \"" toml_escape(gw_key) "\""
+        if (adm_key != "" && !wrote_adm) print "admin_api_key = \"" toml_escape(adm_key) "\""
+      }
+    }
+  ' "$tmp_in" > "$tmp_out"
+
+  if [ -n "$sudo_cmd" ]; then
+    $sudo_cmd cp "$tmp_out" "$cfg"
+    [ -n "$owner_spec" ] && $sudo_cmd chown "$owner_spec" "$cfg"
+    $sudo_cmd chmod "$mode_perm" "$cfg"
+  else
+    cp "$tmp_out" "$cfg"
+    chmod "$mode_perm" "$cfg"
+  fi
+  rm -f "$tmp_in" "$tmp_out"
+}
+
+read_gateway_port() {
+  local cfg="$1" sudo_cmd="${2:-}" port=""
+  if [ -n "$sudo_cmd" ]; then
+    port="$($sudo_cmd awk '/^\[gateway\]/{g=1;next}/^\[/{g=0}g && /^[[:space:]]*bind_addr[[:space:]]*=/{if(match($0,/:([0-9]+)/,m)){print m[1];exit}}' "$cfg" 2>/dev/null || true)"
+  else
+    port="$(awk '/^\[gateway\]/{g=1;next}/^\[/{g=0}g && /^[[:space:]]*bind_addr[[:space:]]*=/{if(match($0,/:([0-9]+)/,m)){print m[1];exit}}' "$cfg" 2>/dev/null || true)"
+  fi
+  printf '%s' "${port:-8080}"
+}
+
+detect_lan_cidrs() {
+  command -v ip >/dev/null 2>&1 || return 0
+  ip -4 -o route show scope link 2>/dev/null | awk '
+    {
+      cidr = $1
+      dev = ""
+      for (i = 1; i <= NF; i++) {
+        if ($i == "dev" && (i + 1) <= NF) { dev = $(i + 1); break }
+      }
+      if (cidr ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/ &&
+          cidr !~ /^169\.254\./ &&
+          dev != "" &&
+          dev != "lo" &&
+          dev !~ /^tailscale/ &&
+          dev !~ /^docker/ &&
+          dev !~ /^br-/ &&
+          dev !~ /^veth/ &&
+          dev !~ /^virbr/) {
+        if (!seen[cidr]++) print cidr
+      }
+    }
+  '
+}
+
+configure_linux_firewall() {
+  [ "$LOOPBACK" -eq 0 ] || return 0
+  local cfg="$1" cfg_sudo="${2:-}"
+  local port
+  port="$(read_gateway_port "$cfg" "$cfg_sudo")"
+
+  local fw_sudo=""
+  if [ "$(id -u)" -eq 0 ]; then
+    fw_sudo=""
+  elif [ "$MODE" = "system" ]; then
+    fw_sudo="sudo"
+  elif sudo -n true >/dev/null 2>&1; then
+    fw_sudo="sudo -n"
+  fi
+
+  local lan_cidrs=()
+  while IFS= read -r _cidr; do
+    [ -n "$_cidr" ] && lan_cidrs+=("$_cidr")
+  done < <(detect_lan_cidrs)
+
+  if command -v ufw >/dev/null 2>&1; then
+    local ufw_out=""
+    if [ "$(id -u)" -eq 0 ] || [ -n "$fw_sudo" ]; then
+      ufw_out="$($fw_sudo ufw status 2>/dev/null || true)"
+    fi
+    if printf '%s\n' "$ufw_out" | grep -q "^Status: active"; then
+      echo "[lm-swarm-install] configuring ufw rules for TCP/$port (tailscale0 + LAN)"
+      $fw_sudo ufw allow in on tailscale0 to any port "$port" proto tcp comment 'lm-swarm gateway (tailscale)' >/dev/null
+      for _cidr in "${lan_cidrs[@]}"; do
+        $fw_sudo ufw allow from "$_cidr" to any port "$port" proto tcp comment 'lm-swarm gateway (LAN)' >/dev/null
+      done
+      return 0
+    elif [ "$(id -u)" -ne 0 ] && [ -z "$fw_sudo" ]; then
+      echo "[lm-swarm-install] note: if ufw is active, run: sudo ufw allow in on tailscale0 to any port $port proto tcp"
+      for _cidr in "${lan_cidrs[@]}"; do
+        echo "[lm-swarm-install]   sudo ufw allow from $_cidr to any port $port proto tcp"
+      done
+      return 0
+    fi
+  fi
+
+  if command -v firewall-cmd >/dev/null 2>&1; then
+    local fw_state=""
+    if [ "$(id -u)" -eq 0 ] || [ -n "$fw_sudo" ]; then
+      fw_state="$($fw_sudo firewall-cmd --state 2>/dev/null || true)"
+    fi
+    if [ "$fw_state" = "running" ]; then
+      echo "[lm-swarm-install] configuring firewalld rules for TCP/$port (Tailscale + LAN)"
+      local changed=0
+      local ts_rule="rule family=\"ipv4\" source address=\"100.64.0.0/10\" port protocol=\"tcp\" port=\"$port\" accept"
+      if ! $fw_sudo firewall-cmd --permanent --query-rich-rule="$ts_rule" >/dev/null 2>&1; then
+        $fw_sudo firewall-cmd --permanent --add-rich-rule="$ts_rule" >/dev/null
+        changed=1
+      fi
+      local ts_zone
+      ts_zone="$($fw_sudo firewall-cmd --get-zone-of-interface=tailscale0 2>/dev/null || true)"
+      if [ -n "$ts_zone" ] && ! $fw_sudo firewall-cmd --zone="$ts_zone" --permanent --query-port="${port}/tcp" >/dev/null 2>&1; then
+        $fw_sudo firewall-cmd --zone="$ts_zone" --permanent --add-port="${port}/tcp" >/dev/null
+        changed=1
+      fi
+      for _cidr in "${lan_cidrs[@]}"; do
+        local lan_rule="rule family=\"ipv4\" source address=\"$_cidr\" port protocol=\"tcp\" port=\"$port\" accept"
+        if ! $fw_sudo firewall-cmd --permanent --query-rich-rule="$lan_rule" >/dev/null 2>&1; then
+          $fw_sudo firewall-cmd --permanent --add-rich-rule="$lan_rule" >/dev/null
+          changed=1
+        fi
+      done
+      if [ "$changed" -eq 1 ]; then
+        $fw_sudo firewall-cmd --reload >/dev/null
+      fi
+      return 0
+    elif [ "$(id -u)" -ne 0 ] && [ -z "$fw_sudo" ]; then
+      echo "[lm-swarm-install] note: if firewalld is active, run: sudo firewall-cmd --permanent --add-rich-rule='rule family=\"ipv4\" source address=\"100.64.0.0/10\" port protocol=\"tcp\" port=\"$port\" accept' && sudo firewall-cmd --reload"
+    fi
   fi
 }
 
@@ -83,9 +462,11 @@ case "$(uname -s)" in
       UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
       mkdir -p "$BIN_DIR" "$UNIT_DIR"
       install -m 755 "$BINARY" "$BIN_DIR/lm-swarm"
-      init_config_if_missing "$BIN_DIR/lm-swarm" "$CONFIG"
+      init_config_if_missing "$BIN_DIR/lm-swarm" "$CONFIG" "" "600"
+      configure_toml "$CONFIG" "" "600" ""
       CONFIG="$(cd "$(dirname "$CONFIG")" && pwd)/$(basename "$CONFIG")"
       render_unit "$USER_UNIT_SOURCE" "$UNIT_DIR/lm-swarm.service" "$BIN_DIR/lm-swarm" "$CONFIG"
+      configure_linux_firewall "$CONFIG" ""
       systemctl --user daemon-reload
       # Restart rather than `enable --now`: an already-running unit would keep the old binary.
       systemctl --user enable lm-swarm.service
@@ -107,10 +488,13 @@ case "$(uname -s)" in
       echo "[lm-swarm-install] installing binary"
       sudo install -o root -g root -m 755 "$BINARY" "$OPT_DIR/lm-swarm"
 
-      echo "[lm-swarm-install] writing default config"
-      init_config_if_missing "$BINARY" "$CONFIG"
+      echo "[lm-swarm-install] writing config"
+      init_config_if_missing "$OPT_DIR/lm-swarm" "$CONFIG" "sudo" "640"
+      configure_toml "$CONFIG" "sudo" "640" "root:lm-swarm"
       sudo chown root:lm-swarm "$CONFIG"
       sudo chmod 640 "$CONFIG"
+
+      configure_linux_firewall "$CONFIG" "sudo"
 
       echo "[lm-swarm-install] installing systemd service"
       sudo cp "$UNIT_SOURCE" /etc/systemd/system/lm-swarm.service
@@ -140,8 +524,9 @@ case "$(uname -s)" in
     sudo mkdir -p /etc/lm-swarm /var/lib/lm-swarm /opt/lm-swarm /Library/LaunchDaemons
     sudo chown lm-swarm:staff /var/lib/lm-swarm
     sudo install -o root -g wheel -m 755 "$BINARY" /opt/lm-swarm/lm-swarm
-    echo "[lm-swarm-install] writing default config"
-    init_config_if_missing "$BINARY" "$CONFIG"
+    echo "[lm-swarm-install] writing config"
+    init_config_if_missing /opt/lm-swarm/lm-swarm "$CONFIG" "sudo" "600"
+    configure_toml "$CONFIG" "sudo" "600" "lm-swarm:staff"
     sudo chown lm-swarm:staff "$CONFIG"
     sudo chmod 600 "$CONFIG"
     sudo touch /var/log/lm-swarm.log /var/log/lm-swarm.err.log

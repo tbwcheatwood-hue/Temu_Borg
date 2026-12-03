@@ -24,19 +24,22 @@ broadcast_interval_secs = 5
 peer_timeout_secs = 30
 probe_timeout_ms = 3000
 mdns = false
-manual_peers = []                       # ["10.0.0.5:8080"] gateway ip:port
+manual_peers = []                       # ["10.0.0.5:8080", "gamingpc.tail1234.ts.net:8080"]
 multicast = true                        # IPv4/IPv6 multicast alongside subnet broadcasts
 multicast_v4_addr = "239.255.91.1"      # IPv4 multicast group when multicast = true
 multicast_v6_addr = "ff02::9101"        # IPv6 link-local multicast group
 ipv6 = true                             # IPv6 discovery and endpoint support
 allowed_interfaces = []                 # empty allows all non-virtual LAN interfaces
-allowed_subnets = []                    # empty allows private/link-local/loopback only
+allowed_subnets = []                    # empty allows private/link-local/loopback/Tailscale CGNAT
 allow_non_private = false               # allow non-private IPs when allowed_subnets is empty
 max_packets_per_sec_per_ip = 20         # discovery UDP rate limit per source IP (0 = off)
 link_probe_interval_secs = 60           # interval between active TCP link quality probes
 route_switch_cooldown_secs = 15         # minimum cooldown between healthy route switches
 route_hysteresis_margin = 0.12          # minimum score gain to switch healthy routes
 enable_arp_awareness = false            # read-only local ARP awareness in diagnostics
+tailscale_enabled = true                # poll `tailscale status --json` when tailscale is present
+tailscale_poll_interval_secs = 30       # Tailscale peer poll interval in seconds
+tailscale_peer_port = null              # null uses gateway.bind_addr port (default 8080)
 
 [scheduling]
 profile = "balanced"                    # performance-first | lowest-latency | balanced
@@ -113,11 +116,13 @@ breaker_cooldown_secs = 30
 context_chars = 12000
 ```
 
-`--init-config` fills both API keys, leaves auth on, binds `127.0.0.1:8080`, and sets the file mode to `0600`. `node.inference_port` defaults to `1234` and is what peers are told to call for LM Studio.
+`--init-config` fills both API keys, leaves auth on, binds `127.0.0.1:8080`, and sets the file mode to `0600`. `services/install.sh`, `services/windows/install-lm-swarm.ps1`, and `launch.sh` default newly initialized configs to `0.0.0.0:8080` with `allow_plaintext_lan = true` and configure local/Tailscale firewall rules (pass `--loopback` on Linux/macOS or `-Loopback` on Windows to keep `127.0.0.1:8080` and skip firewall changes). Installers also accept `--seed` / `-Seed`, `--gateway-key` / `-GatewayKey`, and `--admin-key` / `-AdminKey`. `node.inference_port` defaults to `1234` and is what peers are told to call for LM Studio.
 
 `gateway.tls_cert` and `gateway.tls_key` must both be set to readable PEM files, or both be empty. One of them, or a missing file, refuses to start. The daemon does not generate certificates.
 
-`discovery.manual_peers` entries are `ip:port` where the port is that peer's gateway port. A hostname is rejected. Listing an address does not trust it.
+`discovery.manual_peers` entries accept `ip:port`, `[ipv6]:port`, or MagicDNS/DNS `host:port` (e.g. `livingroom-ms-7e51:8080`, `gamingpc.tail1234.ts.net:8080`) where the port is that peer's gateway port. Accidental `http://`/`https://` prefixes and trailing slashes are stripped. Listing an address does not trust it.
+
+Tailscale auto-discovery is enabled by default (`discovery.tailscale_enabled = true`, `discovery.tailscale_poll_interval_secs = 30`, `discovery.tailscale_peer_port = null`). Environment overrides `LM_SWARM_TAILSCALE_ENABLED`, `LM_SWARM_TAILSCALE_POLL_INTERVAL_SECS`, and `LM_SWARM_TAILSCALE_PEER_PORT` take precedence at startup. If `tailscale` is absent or stopped, the daemon logs once and backs off cleanly.
 
 `llama.enabled` does not turn on speculative decoding or distributed inference by itself. See `docs/LIMITATIONS.md`.
 

@@ -2,6 +2,13 @@
 # Desktop launcher: make sure the daemon and UI are up, then open the browser.
 set -u
 
+LOOPBACK=0
+for _arg in "$@"; do
+    case "$_arg" in
+        --loopback|--local-only) LOOPBACK=1 ;;
+    esac
+done
+
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 URL="http://127.0.0.1:5173/"
 LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}"
@@ -61,23 +68,56 @@ wait_for() {
     return 1
 }
 
+gateway_port() {
+    local cfg="$1" port=""
+    if [ -f "$cfg" ]; then
+        port="$(awk '/^\[gateway\]/{g=1;next}/^\[/{g=0}g && /^[[:space:]]*bind_addr[[:space:]]*=/{if(match($0,/:([0-9]+)/,m)){print m[1];exit}}' "$cfg" 2>/dev/null || true)"
+    fi
+    printf '%s' "${port:-8080}"
+}
+
+init_config_if_missing() {
+    local bin="$1" cfg="$2"
+    [ -f "$cfg" ] && return 0
+    "$bin" --init-config "$cfg" >>"$DAEMON_LOG" 2>&1 || return 1
+    chmod 600 "$cfg"
+    if [ "$LOOPBACK" -eq 0 ]; then
+        local tmp
+        tmp="$(mktemp)"
+        awk '
+            /^\[gateway\]/ { g = 1; print; next }
+            /^\[/ { g = 0 }
+            g && /^[[:space:]]*bind_addr[[:space:]]*=/ { print "bind_addr = \"0.0.0.0:8080\""; next }
+            g && /^[[:space:]]*allow_plaintext_lan[[:space:]]*=/ { print "allow_plaintext_lan = true"; next }
+            { print }
+        ' "$cfg" >"$tmp" && mv "$tmp" "$cfg" && chmod 600 "$cfg"
+    fi
+}
+
 start_daemon() {
-    if curl -sf -o /dev/null --max-time 2 http://127.0.0.1:8080/health; then
+    local cfg="$REPO/lm-swarm.toml"
+    local port
+    port="$(gateway_port "$cfg")"
+    local health_url="http://127.0.0.1:${port}/health"
+
+    if curl -sf -o /dev/null --max-time 2 "$health_url"; then
         return 0
     fi
     systemctl --user start lm-swarm.service >/dev/null 2>&1 || true
-    if curl -sf -o /dev/null --max-time 2 http://127.0.0.1:8080/health; then
+    if curl -sf -o /dev/null --max-time 2 "$health_url"; then
         return 0
     fi
     local bin="${HOME}/.local/bin/lm-swarm"
-    local cfg="$REPO/lm-swarm.toml"
     [ -x "$bin" ] || bin="$REPO/target/release/lm-swarm"
-    if [ ! -x "$bin" ] || [ ! -f "$cfg" ]; then
-        echo "lm-swarm is not installed" >>"$DAEMON_LOG"
+    if [ ! -x "$bin" ]; then
+        echo "lm-swarm binary is not installed" >>"$DAEMON_LOG"
         return 1
     fi
+    init_config_if_missing "$bin" "$cfg" || return 1
+    port="$(gateway_port "$cfg")"
+    health_url="http://127.0.0.1:${port}/health"
     nohup "$bin" --config "$cfg" >>"$DAEMON_LOG" 2>&1 &
-    wait_for "http://127.0.0.1:8080/health" 40
+    wait_for "$health_url" 40
 }
 
 fail() {
