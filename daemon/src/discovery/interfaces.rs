@@ -193,10 +193,18 @@ impl SubnetFilter {
     }
 }
 
-/// True for loopback, RFC1918/link-local IPv4, and ULA/link-local IPv6 (excluding tunnels).
+/// True for Tailscale CGNAT addresses (`100.64.0.0/10`).
+pub fn is_tailscale_cgnat(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    a == 100 && (64..=127).contains(&b)
+}
+
+/// True for loopback, RFC1918/link-local/Tailscale CGNAT IPv4, and ULA/link-local IPv6 (excluding tunnels).
 pub fn is_local_or_private_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_loopback(),
+        IpAddr::V4(v4) => {
+            v4.is_private() || v4.is_link_local() || v4.is_loopback() || is_tailscale_cgnat(v4)
+        }
         IpAddr::V6(v6) => {
             if is_v6_tunnel_or_mapped(v6) {
                 return v6.to_ipv4_mapped().is_some_and(|v4| is_local_or_private_ip(IpAddr::V4(v4)));
@@ -669,10 +677,14 @@ mod tests {
         assert!(filter.allows_ip("10.0.0.2".parse().unwrap()));
         assert!(filter.allows_ip("169.254.1.5".parse().unwrap()));
         assert!(filter.allows_ip("127.0.0.1".parse().unwrap()));
+        assert!(filter.allows_ip("100.64.0.1".parse().unwrap()));
+        assert!(filter.allows_ip("100.127.255.254".parse().unwrap()));
         assert!(filter.allows_ip("fe80::1".parse().unwrap()));
         assert!(filter.allows_ip("fd00::1".parse().unwrap()));
         assert!(filter.allows_ip("::1".parse().unwrap()));
 
+        assert!(!filter.allows_ip("100.63.255.255".parse().unwrap()));
+        assert!(!filter.allows_ip("100.128.0.0".parse().unwrap()));
         assert!(!filter.allows_ip("0.0.0.0".parse().unwrap()));
         assert!(!filter.allows_ip("::".parse().unwrap()));
         assert!(!filter.allows_ip("224.0.0.1".parse().unwrap()));

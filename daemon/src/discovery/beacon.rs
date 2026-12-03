@@ -62,6 +62,8 @@ pub struct DiscoveryDiagnostics {
     pub multicast_v4_state: DiscoveryState,
     pub ipv6_state: DiscoveryState,
     pub mdns_state: DiscoveryState,
+    #[serde(default)]
+    pub tailscale_state: DiscoveryState,
     pub active_broadcast_targets: Vec<String>,
     pub active_multicast_v4_interfaces: Vec<String>,
     pub active_multicast_v6_interfaces: Vec<String>,

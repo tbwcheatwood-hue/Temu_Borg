@@ -19,6 +19,7 @@ pub enum DiscoverySource {
     UdpBroadcast,
     UdpMulticast,
     Mdns,
+    Tailscale,
     Manual,
     DirectProbe,
 }
@@ -29,6 +30,7 @@ impl std::fmt::Display for DiscoverySource {
             DiscoverySource::UdpBroadcast => "udp_broadcast",
             DiscoverySource::UdpMulticast => "udp_multicast",
             DiscoverySource::Mdns => "mdns",
+            DiscoverySource::Tailscale => "tailscale",
             DiscoverySource::Manual => "manual",
             DiscoverySource::DirectProbe => "direct_probe",
         })

@@ -75,7 +75,12 @@ fn local_host(hostname: &str) -> bool {
         return false;
     };
     match ip {
-        std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        std::net::IpAddr::V4(ip) => {
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || crate::discovery::interfaces::is_tailscale_cgnat(ip)
+        }
         std::net::IpAddr::V6(ip) => {
             if is_tunnel(ip) {
                 return false;

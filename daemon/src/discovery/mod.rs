@@ -3,6 +3,7 @@
 pub mod beacon;
 pub mod interfaces;
 pub mod mdns;
+pub mod tailscale;
 
 pub use beacon::{
     build_own_beacon, peer_from_verified_beacon, Beacon, BeaconFactory, DiscoveryDiagnostics,
@@ -14,3 +15,6 @@ pub use interfaces::{
     Cidr, LocalInterface, NetworkType, SubnetFilter,
 };
 pub use mdns::{peer_from_txt, SERVICE_TYPE};
+pub use tailscale::{
+    parse_tailscale_status, run_tailscale_supervisor, TailscaleCandidate, TailscaleDiscoveryConfig,
+};

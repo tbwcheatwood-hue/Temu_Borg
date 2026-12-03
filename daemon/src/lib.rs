@@ -41,6 +41,7 @@ use crate::data::{app, GatewayState};
 use crate::data::limit::RateLimiter;
 use crate::discovery::beacon::{run_udp_supervisor, UdpDiscoveryOptions};
 use crate::discovery::mdns::run_mdns_supervisor;
+use crate::discovery::tailscale::{run_tailscale_supervisor, TailscaleDiscoveryConfig};
 use crate::discovery::{build_own_beacon, format_http_origin, peer_from_verified_beacon, Beacon, SubnetFilter};
 use crate::hardware::CommonHardwareAdapter;
 use crate::link::RoutePreference;
@@ -378,6 +379,48 @@ pub async fn run(config: Config) -> Result<()> {
                             .flatten();
                         if let Some((id, addr)) = probe {
                             spawn_probe(Arc::clone(&swarm_mdns), id, addr, probe_timeout);
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    if config.discovery.tailscale_enabled {
+        let ts_cfg = TailscaleDiscoveryConfig {
+            poll_interval: Duration::from_secs(config.discovery.tailscale_poll_interval_secs),
+            peer_port: config.effective_tailscale_peer_port(),
+        };
+        let swarm_ts = Arc::clone(&swarm);
+        let ts_shutdown = shutdown_rx.clone();
+        let ts_filter = subnet_filter.clone();
+        let ts_diag = swarm.diagnostics();
+        background.push(tokio::spawn(async move {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let supervisor = run_tailscale_supervisor(
+                ts_cfg,
+                node_id,
+                Arc::clone(&swarm_ts),
+                ts_filter,
+                ts_diag,
+                tx,
+                ts_shutdown,
+            );
+            tokio::pin!(supervisor);
+            loop {
+                tokio::select! {
+                    _ = &mut supervisor => {
+                        break;
+                    }
+                    event = rx.recv() => {
+                        let Some(event) = event else { break };
+                        let swarm = Arc::clone(&swarm_ts);
+                        let probe = tokio::task::spawn_blocking(move || swarm.handle_discovery_event(event))
+                            .await
+                            .ok()
+                            .flatten();
+                        if let Some((id, addr)) = probe {
+                            spawn_probe(Arc::clone(&swarm_ts), id, addr, probe_timeout);
                         }
                     }
                 }

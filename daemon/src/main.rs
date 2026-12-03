@@ -57,6 +57,8 @@ async fn main() -> anyhow::Result<()> {
         config_path.display()
     );
     let mut config = Config::load(&config_path)?;
+    config.apply_env_overrides();
+    config.validate()?;
     if let Some(dir) = args.data_dir {
         config.node.data_dir = Some(dir.display().to_string());
     }

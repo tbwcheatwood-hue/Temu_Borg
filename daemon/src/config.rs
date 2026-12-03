@@ -466,6 +466,15 @@ pub struct DiscoveryConfig {
     /// Read-only local ARP neighbor awareness for diagnostics.
     #[serde(default)]
     pub enable_arp_awareness: bool,
+    /// Enable automatic Tailscale peer discovery via `tailscale status --json`.
+    #[serde(default = "default_true")]
+    pub tailscale_enabled: bool,
+    /// Interval between `tailscale status --json` polls in seconds.
+    #[serde(default = "default_tailscale_poll_interval_secs")]
+    pub tailscale_poll_interval_secs: u64,
+    /// Gateway port probed on discovered Tailscale peers (None = daemon gateway port).
+    #[serde(default)]
+    pub tailscale_peer_port: Option<u16>,
 }
 
 fn default_probe_timeout_ms() -> u64 {
@@ -491,6 +500,9 @@ fn default_route_switch_cooldown_secs() -> u64 {
 }
 fn default_route_hysteresis_margin() -> f32 {
     0.12
+}
+fn default_tailscale_poll_interval_secs() -> u64 {
+    30
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -683,6 +695,9 @@ impl Default for Config {
                 route_switch_cooldown_secs: default_route_switch_cooldown_secs(),
                 route_hysteresis_margin: default_route_hysteresis_margin(),
                 enable_arp_awareness: false,
+                tailscale_enabled: true,
+                tailscale_poll_interval_secs: default_tailscale_poll_interval_secs(),
+                tailscale_peer_port: None,
             },
             scheduling: SchedulingConfig {
                 profile: SchedulingProfile::Balanced,
@@ -821,6 +836,12 @@ impl Config {
         if self.discovery.link_probe_interval_secs == 0 {
             anyhow::bail!("discovery.link_probe_interval_secs must be > 0");
         }
+        if self.discovery.tailscale_enabled && self.discovery.tailscale_poll_interval_secs == 0 {
+            anyhow::bail!("discovery.tailscale_poll_interval_secs must be > 0");
+        }
+        if self.discovery.tailscale_peer_port == Some(0) {
+            anyhow::bail!("discovery.tailscale_peer_port must be > 0");
+        }
         validate_tls(self.gateway.tls_cert.as_deref(), self.gateway.tls_key.as_deref())?;
         let tls_on = self
             .gateway
@@ -870,6 +891,42 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    pub fn effective_tailscale_peer_port(&self) -> u16 {
+        self.discovery
+            .tailscale_peer_port
+            .filter(|&p| p != 0)
+            .unwrap_or_else(|| self.gateway.bind_addr.port())
+    }
+
+    pub fn apply_env_overrides(&mut self) {
+        self.apply_env_overrides_with(|k| std::env::var(k).ok());
+    }
+
+    pub(crate) fn apply_env_overrides_with<F>(&mut self, get: F)
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if let Some(val) = get("LM_SWARM_TAILSCALE_ENABLED") {
+            match val.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => self.discovery.tailscale_enabled = true,
+                "0" | "false" | "no" | "off" => self.discovery.tailscale_enabled = false,
+                _ => {}
+            }
+        }
+        if let Some(val) = get("LM_SWARM_TAILSCALE_POLL_INTERVAL_SECS")
+            && let Ok(secs) = val.trim().parse::<u64>()
+            && secs > 0
+        {
+            self.discovery.tailscale_poll_interval_secs = secs;
+        }
+        if let Some(val) = get("LM_SWARM_TAILSCALE_PEER_PORT")
+            && let Ok(port) = val.trim().parse::<u16>()
+            && port > 0
+        {
+            self.discovery.tailscale_peer_port = Some(port);
+        }
     }
 }
 
@@ -1080,6 +1137,28 @@ telemetry_interval_ms = 1000
         assert!(cfg.discovery.ipv6);
         assert_eq!(cfg.discovery.link_probe_interval_secs, 60);
         assert_eq!(cfg.discovery.route_switch_cooldown_secs, 15);
+        assert!(cfg.discovery.tailscale_enabled);
+        assert_eq!(cfg.discovery.tailscale_poll_interval_secs, 30);
+        assert_eq!(cfg.discovery.tailscale_peer_port, None);
+        assert_eq!(cfg.effective_tailscale_peer_port(), 8080);
+    }
+
+    #[test]
+    fn tailscale_env_overrides_apply_cleanly() {
+        let mut cfg = Config::default();
+        cfg.auth.enabled = false;
+        assert_eq!(cfg.effective_tailscale_peer_port(), 8080);
+        cfg.apply_env_overrides_with(|k| match k {
+            "LM_SWARM_TAILSCALE_ENABLED" => Some("false".into()),
+            "LM_SWARM_TAILSCALE_POLL_INTERVAL_SECS" => Some("45".into()),
+            "LM_SWARM_TAILSCALE_PEER_PORT" => Some("9090".into()),
+            _ => None,
+        });
+        assert!(!cfg.discovery.tailscale_enabled);
+        assert_eq!(cfg.discovery.tailscale_poll_interval_secs, 45);
+        assert_eq!(cfg.discovery.tailscale_peer_port, Some(9090));
+        assert_eq!(cfg.effective_tailscale_peer_port(), 9090);
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]
