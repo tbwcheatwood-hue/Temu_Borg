@@ -80,6 +80,16 @@ pub struct LinkSample {
     pub latency_ms: f32,
     pub bandwidth_mbps: f32,
     pub class: LinkClass,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jitter_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packet_loss_ratio: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

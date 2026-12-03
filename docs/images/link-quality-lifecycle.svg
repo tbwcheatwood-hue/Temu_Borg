@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 520" width="1120" height="520" role="img" aria-label="Link Quality Scoring and Peer Availability Lifecycle">
+  <defs>
+    <linearGradient id="bg3" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#141a24"/>
+    </linearGradient>
+    <marker id="arr3G" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#3fb950"/>
+    </marker>
+    <marker id="arr3B" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff"/>
+    </marker>
+    <marker id="arr3A" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#d29922"/>
+    </marker>
+  </defs>
+
+  <rect width="1120" height="520" rx="14" fill="url(#bg3)"/>
+  <text x="560" y="38" text-anchor="middle" fill="#f0f6fc" font-family="ui-sans-serif, system-ui, sans-serif" font-size="20" font-weight="700">Continuous Link Quality Monitoring &amp; Swarm Availability Lifecycle</text>
+  <text x="560" y="60" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13">Real Observed Measurements Only · Zero Fabricated Scores · Granular Availability States</text>
+
+  <!-- Active Probing -->
+  <rect x="30" y="92" width="245" height="392" rx="10" fill="#161b22" stroke="#58a6ff" stroke-width="1.5"/>
+  <text x="152" y="118" text-anchor="middle" fill="#58a6ff" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.5" font-weight="700">Measured Signal Sources</text>
+
+  <rect x="46" y="138" width="213" height="84" rx="7" fill="#0d1117" stroke="#30363d"/>
+  <text x="152" y="158" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Concurrent HeartbeatMonitor</text>
+  <text x="152" y="175" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Bounded Semaphore (16 concurrent)</text>
+  <text x="152" y="191" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Signed GET /api/node/status RTT</text>
+  <text x="152" y="207" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Verifies Candidate Endpoints</text>
+
+  <rect x="46" y="236" width="213" height="92" rx="7" fill="#0d1117" stroke="#30363d"/>
+  <text x="152" y="256" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Non-Blocking TcpLinkProber</text>
+  <text x="152" y="273" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">5x TCP Connect RTT + Jitter + Loss</text>
+  <text x="152" y="289" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">1 MiB Upload to /api/node/probe</text>
+  <text x="152" y="305" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Lightweight mode skips bulk upload</text>
+  <text x="152" y="320" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Classifies 10GbE / 2.5GbE / 1GbE / Wi-Fi</text>
+
+  <rect x="46" y="342" width="213" height="124" rx="7" fill="#0d1117" stroke="#30363d"/>
+  <text x="152" y="362" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">EndpointQualityTracker (N=32)</text>
+  <text x="152" y="381" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Median / Min / Max RTT (ms)</text>
+  <text x="152" y="397" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Mean-Diff Jitter · Packet Loss Ratio</text>
+  <text x="152" y="413" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Availability &amp; Flap Stability Score</text>
+  <text x="152" y="429" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Unmeasured terms omitted (never faked)</text>
+  <text x="152" y="447" text-anchor="middle" fill="#58a6ff" font-family="ui-monospace, monospace" font-size="10">quality_score in 0.0 .. 1.0</text>
+
+  <!-- LinkQualityTier -->
+  <rect x="315" y="92" width="245" height="392" rx="10" fill="#161b22" stroke="#3fb950" stroke-width="1.5"/>
+  <text x="437" y="118" text-anchor="middle" fill="#3fb950" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.5" font-weight="700">LinkQualityTier Classification</text>
+
+  <rect x="332" y="140" width="211" height="58" rx="7" fill="#0e2917" stroke="#3fb950"/>
+  <text x="437" y="162" text-anchor="middle" fill="#3fb950" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="700">Excellent</text>
+  <text x="437" y="180" text-anchor="middle" fill="#e6edf3" font-family="ui-monospace, monospace" font-size="10">score&gt;=0.85 rtt&lt;=5ms loss&lt;=1% jit&lt;=2ms</text>
+
+  <rect x="332" y="209" width="211" height="58" rx="7" fill="#0f2336" stroke="#58a6ff"/>
+  <text x="437" y="231" text-anchor="middle" fill="#58a6ff" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="700">Good</text>
+  <text x="437" y="249" text-anchor="middle" fill="#e6edf3" font-family="ui-monospace, monospace" font-size="10">score&gt;=0.65 rtt&lt;=25ms loss&lt;=5% jit&lt;=10ms</text>
+
+  <rect x="332" y="278" width="211" height="58" rx="7" fill="#272010" stroke="#d29922"/>
+  <text x="437" y="300" text-anchor="middle" fill="#d29922" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="700">Fair</text>
+  <text x="437" y="318" text-anchor="middle" fill="#e6edf3" font-family="ui-monospace, monospace" font-size="10">score&gt;=0.40 rtt&lt;=100ms loss&lt;=15%</text>
+
+  <rect x="332" y="347" width="211" height="58" rx="7" fill="#2a1a12" stroke="#f0883e"/>
+  <text x="437" y="369" text-anchor="middle" fill="#f0883e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="700">Poor</text>
+  <text x="437" y="387" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">High latency / jitter / loss (&lt; 0.40)</text>
+
+  <rect x="332" y="416" width="211" height="52" rx="7" fill="#261416" stroke="#f85149"/>
+  <text x="437" y="437" text-anchor="middle" fill="#ff7b72" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="700">Unavailable</text>
+  <text x="437" y="454" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">0 samples, &gt;=3 failures, or &gt;=80% loss</text>
+
+  <!-- PeerAvailability -->
+  <rect x="600" y="92" width="250" height="392" rx="10" fill="#161b22" stroke="#d29922" stroke-width="1.5"/>
+  <text x="725" y="118" text-anchor="middle" fill="#d29922" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.5" font-weight="700">PeerAvailability States</text>
+
+  <rect x="617" y="140" width="216" height="44" rx="6" fill="#0d1117" stroke="#3fb950"/>
+  <text x="725" y="159" text-anchor="middle" fill="#3fb950" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">healthy</text>
+  <text x="725" y="175" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5">Primary pinned path up &amp; clean</text>
+
+  <rect x="617" y="194" width="216" height="44" rx="6" fill="#0d1117" stroke="#58a6ff"/>
+  <text x="725" y="213" text-anchor="middle" fill="#58a6ff" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">failover_active</text>
+  <text x="725" y="229" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5">Connected via healthy backup endpoint</text>
+
+  <rect x="617" y="248" width="216" height="44" rx="6" fill="#0d1117" stroke="#f0883e"/>
+  <text x="725" y="267" text-anchor="middle" fill="#f0883e" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">degraded</text>
+  <text x="725" y="283" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5">Online with Poor link or &gt;5% loss</text>
+
+  <rect x="617" y="302" width="216" height="52" rx="6" fill="#0d1117" stroke="#d29922"/>
+  <text x="725" y="321" text-anchor="middle" fill="#d29922" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">temporarily_unreachable</text>
+  <text x="725" y="337" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5">1-2 missed heartbeats (not evicted)</text>
+
+  <rect x="617" y="364" width="216" height="48" rx="6" fill="#0d1117" stroke="#bc8cff"/>
+  <text x="725" y="383" text-anchor="middle" fill="#bc8cff" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">not_accepting_workloads</text>
+  <text x="725" y="399" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5">Connected; operator paused routing</text>
+
+  <rect x="617" y="422" width="216" height="46" rx="6" fill="#0d1117" stroke="#f85149"/>
+  <text x="725" y="441" text-anchor="middle" fill="#ff7b72" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">unavailable</text>
+  <text x="725" y="457" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5">Suspended or &gt;=3 consecutive misses</text>
+
+  <!-- Swarm & Orchestrator Consumers -->
+  <rect x="890" y="92" width="200" height="392" rx="10" fill="#161b22" stroke="#bc8cff" stroke-width="1.5"/>
+  <text x="990" y="118" text-anchor="middle" fill="#bc8cff" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.5" font-weight="700">Swarm Consumers</text>
+
+  <rect x="906" y="144" width="168" height="96" rx="7" fill="#0d1117" stroke="#30363d"/>
+  <text x="990" y="165" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">SchedulingEngine</text>
+  <text x="990" y="184" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Weighs RTT, BW, jitter,</text>
+  <text x="990" y="199" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">packet loss &amp; quality</text>
+  <text x="990" y="214" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Dampens degraded (0.85x)</text>
+
+  <rect x="906" y="254" width="168" height="104" rx="7" fill="#0d1117" stroke="#30363d"/>
+  <text x="990" y="275" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Orchestrator</text>
+  <text x="990" y="294" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">ModelCand prefers</text>
+  <text x="990" y="309" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">high-quality low-RTT links</text>
+  <text x="990" y="324" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Trips node:&lt;id&gt; breaker</text>
+  <text x="990" y="339" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">when Unavailable</text>
+
+  <rect x="906" y="372" width="168" height="94" rx="7" fill="#0d1117" stroke="#30363d"/>
+  <text x="990" y="393" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Telemetry &amp; Console</text>
+  <text x="990" y="412" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">WS /telemetry LinkSample</text>
+  <text x="990" y="428" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">GET /api/nodes endpoints</text>
+  <text x="990" y="444" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">GET /api/network/diagnostics</text>
+
+  <!-- Arrows -->
+  <line x1="275" y1="288" x2="313" y2="288" stroke="#58a6ff" stroke-width="2" marker-end="url(#arr3B)"/>
+  <line x1="560" y1="288" x2="598" y2="288" stroke="#3fb950" stroke-width="2" marker-end="url(#arr3G)"/>
+  <line x1="850" y1="288" x2="888" y2="288" stroke="#d29922" stroke-width="2" marker-end="url(#arr3A)"/>
+</svg>

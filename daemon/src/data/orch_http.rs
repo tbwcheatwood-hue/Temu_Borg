@@ -16,18 +16,35 @@ pub fn catalog(state: &GatewayState) -> Vec<ModelCand> {
     let reg = registry.read().unwrap();
     reg.all()
         .into_iter()
-        .map(|model| ModelCand {
-            id: model.id.clone(),
-            roles: model.roles.clone(),
-            loaded: model.load_state == LoadState::Loaded,
-            node_id: model.host_node.map(|id| id.to_hex()).unwrap_or_default(),
-            gpu: model.gpu_allocation.as_deref().and_then(|value| value.parse().ok()),
-            memory: model.memory_requirement_bytes,
-            quant: model.quantization.to_string(),
-            tokens_per_sec: model.historical_tokens_per_sec,
-            healthy: model.host_node.is_some_and(|id| state.swarm.execution_ready(&id))
-                && model.load_state != LoadState::LoadFailed
-                && model.backend_compatible,
+        .map(|model| {
+            let node = model.host_node.and_then(|id| state.swarm.node_info(&id));
+            let active_metrics = node.as_ref().and_then(|n| n.active_link_metrics());
+            let is_local = model.host_node == Some(state.swarm.identity());
+            let (link_quality_score, latency_ms, network_degraded) = if is_local {
+                (Some(1.0), Some(0.0), false)
+            } else if let Some(m) = active_metrics.filter(|m| m.sample_count > 0) {
+                let degraded = m.quality_tier == crate::link::LinkQualityTier::Poor
+                    || m.packet_loss_ratio > 0.05;
+                (Some(m.quality_score), m.rtt_ms, degraded)
+            } else {
+                (None, None, false)
+            };
+            ModelCand {
+                id: model.id.clone(),
+                roles: model.roles.clone(),
+                loaded: model.load_state == LoadState::Loaded,
+                node_id: model.host_node.map(|id| id.to_hex()).unwrap_or_default(),
+                gpu: model.gpu_allocation.as_deref().and_then(|value| value.parse().ok()),
+                memory: model.memory_requirement_bytes,
+                quant: model.quantization.to_string(),
+                tokens_per_sec: model.historical_tokens_per_sec,
+                healthy: model.host_node.is_some_and(|id| state.swarm.execution_ready(&id))
+                    && model.load_state != LoadState::LoadFailed
+                    && model.backend_compatible,
+                link_quality_score,
+                latency_ms,
+                network_degraded,
+            }
         })
         .collect()
 }

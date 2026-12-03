@@ -33,14 +33,17 @@ pub use identity::{GatewayAuth, NodeId, NodeIdentity, TrustState};
 pub use registry::{ModelCapabilities, ModelEntry, ModelRegistry, Quantization};
 pub use hardware::traits::{GpuInfo, GpuVendor, HardwareAdapter, HardwareSnapshot, LinkClass, LinkSample, TelemetrySample};
 
-use crate::control::{SchedulingEngine, SwarmControl, VramBroker};
 use crate::control::swarm_broker::NodeClient;
+use crate::control::{PeerAvailability, SchedulingEngine, SwarmControl, VramBroker};
 use crate::data::routing::Router as DataRouter;
 use crate::data::streaming::ProxyClient;
 use crate::data::{app, GatewayState};
 use crate::data::limit::RateLimiter;
-use crate::discovery::{build_own_beacon, peer_from_verified_beacon, Beacon, BeaconFactory, UdpDiscovery};
+use crate::discovery::beacon::{run_udp_supervisor, UdpDiscoveryOptions};
+use crate::discovery::mdns::run_mdns_supervisor;
+use crate::discovery::{build_own_beacon, format_http_origin, peer_from_verified_beacon, Beacon, SubnetFilter};
 use crate::hardware::CommonHardwareAdapter;
+use crate::link::RoutePreference;
 use crate::llama::{locate, LlamaBins};
 use crate::registry::LoadState;
 use crate::lms::LmsAdapterImpl;
@@ -260,29 +263,42 @@ pub async fn run(config: Config) -> Result<()> {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-    // --- Discovery (UDP beacon) ---
+    // --- Discovery (UDP broadcast + multicast + IPv6 supervisor) ---
     let mut background: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let probe_timeout = Duration::from_millis(config.discovery.probe_timeout_ms);
+    let subnet_filter = SubnetFilter::from_config(&config.discovery)
+        .context("building discovery subnet filter")?;
     if config.discovery.enabled {
-        let factory_for_udp = Arc::clone(&beacon_factory);
-        let build_beacon: BeaconFactory = Box::new(move || factory_for_udp());
         let bind_addr: SocketAddr = format!("0.0.0.0:{}", config.discovery.broadcast_port)
             .parse()
             .context("parsing discovery bind address")?;
         let broadcast_addr: SocketAddr = format!("255.255.255.255:{}", config.discovery.broadcast_port)
             .parse()
             .context("parsing broadcast address")?;
-        let (discovery_tx, mut discovery_rx) = tokio::sync::mpsc::unbounded_channel::<crate::discovery::DiscoveryEvent>();
-        let discovery = UdpDiscovery::new(
-            node_id,
-            bind_addr,
-            broadcast_addr,
-            Duration::from_secs(config.discovery.broadcast_interval_secs),
-            Duration::from_secs(config.discovery.peer_timeout_secs),
-            build_beacon,
-        )
-        .await
-        .context("binding discovery socket")?;
+        let multicast_v4_addr = config
+            .discovery
+            .multicast_v4_addr
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| std::net::Ipv4Addr::new(239, 255, 91, 1));
+        let multicast_v6_addr = config
+            .discovery
+            .multicast_v6_addr
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| std::net::Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x9101));
+        let udp_options = UdpDiscoveryOptions {
+            subnet_filter: subnet_filter.clone(),
+            multi_interface: true,
+            multicast: config.discovery.multicast,
+            multicast_v4_addr,
+            multicast_v6_addr,
+            ipv6: config.discovery.ipv6,
+            max_packets_per_sec_per_ip: config.discovery.max_packets_per_sec_per_ip,
+            diagnostics: swarm.diagnostics(),
+        };
+        let (discovery_tx, mut discovery_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::discovery::DiscoveryEvent>();
 
         let swarm_evt = Arc::clone(&swarm);
         let mut discovery_shutdown = shutdown_rx.clone();
@@ -298,7 +314,10 @@ pub async fn run(config: Config) -> Result<()> {
                     event = discovery_rx.recv() => {
                         let Some(event) = event else { break };
                         let swarm = Arc::clone(&swarm_evt);
-                        let probe = tokio::task::spawn_blocking(move || swarm.handle_discovery_event(event)).await.ok().flatten();
+                        let probe = tokio::task::spawn_blocking(move || swarm.handle_discovery_event(event))
+                            .await
+                            .ok()
+                            .flatten();
                         if let Some((id, addr)) = probe {
                             spawn_probe(Arc::clone(&swarm_evt), id, addr, probe_timeout);
                         }
@@ -307,8 +326,22 @@ pub async fn run(config: Config) -> Result<()> {
             }
         }));
         let udp_shutdown = shutdown_rx.clone();
+        let factory_for_udp = Arc::clone(&beacon_factory);
+        let b_interval = Duration::from_secs(config.discovery.broadcast_interval_secs);
+        let p_timeout = Duration::from_secs(config.discovery.peer_timeout_secs);
         background.push(tokio::spawn(async move {
-            discovery.run(discovery_tx, udp_shutdown).await;
+            run_udp_supervisor(
+                node_id,
+                bind_addr,
+                broadcast_addr,
+                b_interval,
+                p_timeout,
+                factory_for_udp,
+                udp_options,
+                discovery_tx,
+                udp_shutdown,
+            )
+            .await;
         }));
     } else {
         info!("UDP discovery disabled");
@@ -318,22 +351,31 @@ pub async fn run(config: Config) -> Result<()> {
         let factory = Arc::clone(&beacon_factory);
         let swarm_mdns = Arc::clone(&swarm);
         let mdns_shutdown = shutdown_rx.clone();
+        let mdns_filter = subnet_filter.clone();
+        let mdns_diag = swarm.diagnostics();
         background.push(tokio::spawn(async move {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let browse = crate::discovery::mdns::run(factory, node_id, tx, mdns_shutdown);
-            tokio::pin!(browse);
+            let supervisor = run_mdns_supervisor(
+                factory,
+                node_id,
+                mdns_filter,
+                mdns_diag,
+                tx,
+                mdns_shutdown,
+            );
+            tokio::pin!(supervisor);
             loop {
                 tokio::select! {
-                    result = &mut browse => {
-                        if let Err(e) = result {
-                            warn!(error = %e, "mDNS discovery stopped");
-                        }
+                    _ = &mut supervisor => {
                         break;
                     }
                     event = rx.recv() => {
                         let Some(event) = event else { break };
                         let swarm = Arc::clone(&swarm_mdns);
-                        let probe = tokio::task::spawn_blocking(move || swarm.handle_discovery_event(event)).await.ok().flatten();
+                        let probe = tokio::task::spawn_blocking(move || swarm.handle_discovery_event(event))
+                            .await
+                            .ok()
+                            .flatten();
                         if let Some((id, addr)) = probe {
                             spawn_probe(Arc::clone(&swarm_mdns), id, addr, probe_timeout);
                         }
@@ -353,9 +395,20 @@ pub async fn run(config: Config) -> Result<()> {
         let swarm_manual = Arc::clone(&swarm);
         let refresh = Duration::from_secs(config.discovery.peer_timeout_secs.max(15));
         let mut manual_shutdown = shutdown_rx.clone();
+        let manual_client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().ok();
+        let manual_filter = subnet_filter.clone();
         background.push(tokio::spawn(async move {
             loop {
-                refresh_manual_peers(manual_peers.clone(), Arc::clone(&swarm_manual), probe_timeout).await;
+                if let Some(ref client) = manual_client {
+                    refresh_manual_peers(
+                        client,
+                        &manual_peers,
+                        Arc::clone(&swarm_manual),
+                        &manual_filter,
+                        probe_timeout,
+                    )
+                    .await;
+                }
                 tokio::select! {
                     biased;
                     result = manual_shutdown.changed() => {
@@ -397,6 +450,8 @@ pub async fn run(config: Config) -> Result<()> {
     let hb_config = crate::control::heartbeat_monitor::HeartbeatConfig {
         interval_secs: hb_interval.max(5),
         timeout_ms: hb_timeout,
+        link_probe_interval_secs: config.discovery.link_probe_interval_secs,
+        ..Default::default()
     };
     let hb_monitor = Arc::new(crate::control::heartbeat_monitor::HeartbeatMonitor::new(
         hb_swarm,
@@ -431,8 +486,16 @@ pub async fn run(config: Config) -> Result<()> {
                     let snapshot = hw.snapshot().await;
                     let mut devices = crate::orchestrator::devices_from_hardware(&node_id.to_hex(), &snapshot.gpus);
                     for peer in swarm_tel.all_nodes() {
-                        if peer.node_id == node_id
-                            || peer.suspended
+                        if peer.node_id == node_id {
+                            continue;
+                        }
+                        orchestrator_hw.observe_peer_network(
+                            &peer.node_id.to_hex(),
+                            peer.availability == PeerAvailability::Unavailable,
+                            &peer.last_error,
+                        );
+                        if peer.suspended
+                            || !peer.accepting_workloads
                             || peer.connection_state != crate::control::ConnectionState::Connected
                         {
                             continue;
@@ -556,23 +619,25 @@ fn spawn_probe(swarm: Arc<SwarmControl>, node: crate::identity::NodeId, addr: So
         })
         .await;
         match result {
-            Ok(result) if result.error.is_none() => swarm.update_link(node, result),
-            Ok(result) => warn!(node = %node, error = ?result.error, "link probe failed"),
+            Ok(result) => swarm.record_endpoint_probe(node, addr, result),
             Err(e) => warn!(error = %e, "link probe task failed"),
         }
     });
 }
 
-async fn refresh_manual_peers(peers: Vec<SocketAddr>, swarm: Arc<SwarmControl>, probe_timeout: Duration) {
-    let client = match reqwest::Client::builder().timeout(Duration::from_secs(5)).build() {
-        Ok(client) => client,
-        Err(e) => {
-            warn!(error = %e, "manual peer client could not be built");
-            return;
+async fn refresh_manual_peers(
+    client: &reqwest::Client,
+    peers: &[SocketAddr],
+    swarm: Arc<SwarmControl>,
+    subnet_filter: &SubnetFilter,
+    probe_timeout: Duration,
+) {
+    for &addr in peers {
+        if !subnet_filter.allows_ip(addr.ip()) {
+            warn!(%addr, "skipping manual peer outside allowed subnets");
+            continue;
         }
-    };
-    for addr in peers {
-        let url = format!("http://{addr}/api/node/identity");
+        let url = format!("{}/api/node/identity", format_http_origin(addr.ip(), addr.port()));
         let response = match client.get(&url).send().await {
             Ok(response) => response,
             Err(e) => {
@@ -595,8 +660,8 @@ async fn refresh_manual_peers(peers: Vec<SocketAddr>, swarm: Arc<SwarmControl>, 
             warn!(%addr, "manual peer beacon failed verification");
             continue;
         };
-        // The port we connected to is the observed gateway port.
         peer.api_port = addr.port();
+        peer.source = crate::link::DiscoverySource::Manual;
         let swarm_probe = Arc::clone(&swarm);
         let probe = tokio::task::spawn_blocking(move || {
             swarm_probe.handle_discovery_event(crate::discovery::DiscoveryEvent::PeerDiscovered(peer))
@@ -620,12 +685,32 @@ async fn refresh_pairing(swarm: Arc<SwarmControl>, client: Arc<NodeClient>) {
                 && n.api_port != 0
                 && matches!(n.trust, TrustState::Trusted | TrustState::Paired)
         })
-        .map(|n| (n.node_id, SocketAddr::new(n.address, n.api_port)))
+        .map(|n| n.node_id)
         .collect();
-    for (id, addr) in peers {
-        match client.trusts_us(addr).await {
-            Ok(trusts) => swarm.note_reciprocal_trust(id, trusts),
-            Err(e) => warn!(node = %id, error = %e, "could not ask peer whether it trusts us"),
+    for id in peers {
+        let eps = swarm.select_endpoints_for(&id, RoutePreference::HighReliability);
+        let addrs: Vec<SocketAddr> = if eps.is_empty() {
+            swarm
+                .node_info(&id)
+                .map(|n| vec![SocketAddr::new(n.address, n.api_port)])
+                .unwrap_or_default()
+        } else {
+            eps.into_iter().map(|e| e.socket_addr()).collect()
+        };
+        let mut last_err = None;
+        let mut done = false;
+        for addr in addrs {
+            match client.trusts_us(addr).await {
+                Ok(trusts) => {
+                    swarm.note_reciprocal_trust(id, trusts);
+                    done = true;
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if !done && let Some(e) = last_err {
+            warn!(node = %id, error = %e, "could not ask peer whether it trusts us");
         }
     }
 }

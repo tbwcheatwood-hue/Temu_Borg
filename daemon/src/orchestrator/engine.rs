@@ -185,6 +185,22 @@ impl Orchestrator {
         }
     }
 
+    /// Update the per-node network circuit breaker from peer availability state.
+    pub fn observe_peer_network(&self, node_id: &str, unavailable: bool, reason: &str) {
+        let mut inner = self.inner.lock().expect("orchestrator");
+        let key = format!("node:{node_id}");
+        if unavailable {
+            let msg = if reason.is_empty() {
+                "peer network unavailable"
+            } else {
+                reason
+            };
+            inner.breakers.trip(&key, msg);
+        } else if inner.breakers.state_of(&key) != BreakerState::Closed {
+            inner.breakers.succeed(&key);
+        }
+    }
+
     pub fn cancel(&self, id: &str) -> bool {
         let inner = self.inner.lock().expect("orchestrator");
         let Some(flag) = inner.cancel.get(id) else {
@@ -1028,6 +1044,9 @@ mod tests {
                 quant: "q8".into(),
                 tokens_per_sec: Some(20.0),
                 healthy: true,
+                link_quality_score: None,
+                latency_ms: None,
+                network_degraded: false,
             },
             ModelCand {
                 id: "coder-q4".into(),
@@ -1039,6 +1058,9 @@ mod tests {
                 quant: "q4".into(),
                 tokens_per_sec: Some(30.0),
                 healthy: true,
+                link_quality_score: None,
+                latency_ms: None,
+                network_degraded: false,
             },
         ]
     }

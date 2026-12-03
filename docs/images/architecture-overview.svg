@@ -1,0 +1,139 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 660" width="1120" height="660" role="img" aria-label="Temu Borg Architecture Overview">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#131a24"/>
+    </linearGradient>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#3fb950"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#d29922"/>
+    </marker>
+    <marker id="arrowPurple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#bc8cff"/>
+    </marker>
+  </defs>
+
+  <rect width="1120" height="660" rx="14" fill="url(#bgGrad)"/>
+
+  <!-- Title -->
+  <text x="560" y="38" text-anchor="middle" fill="#f0f6fc" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="21" font-weight="700">Temu Borg — Multi-Path LAN AI Swarm Architecture</text>
+  <text x="560" y="60" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="13">OpenAI-Compatible Gateway · Ed25519 Signed Control Plane · Multi-Adapter Routing · Per-GPU Orchestrator</text>
+
+  <!-- Clients & Console -->
+  <rect x="35" y="90" width="215" height="230" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+  <text x="142" y="116" text-anchor="middle" fill="#58a6ff" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700">Clients &amp; Console</text>
+  <rect x="52" y="132" width="181" height="44" rx="7" fill="#0d1117" stroke="#1f6feb" stroke-width="1"/>
+  <text x="142" y="151" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">OpenAI SDK / Continue / Cline</text>
+  <text x="142" y="167" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="11">/v1/chat, /v1/embeddings</text>
+  <rect x="52" y="188" width="181" height="44" rx="7" fill="#0d1117" stroke="#1f6feb" stroke-width="1"/>
+  <text x="142" y="207" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Vite + React Console (:5173)</text>
+  <text x="142" y="223" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="11">WS /telemetry · /api/nodes</text>
+  <rect x="52" y="244" width="181" height="58" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="142" y="263" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Integrated IDE &amp; Terminal</text>
+  <text x="142" y="279" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="11">Jailed Workspace + PTY WS</text>
+  <text x="142" y="294" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Admin key gated</text>
+
+  <!-- Gateway -->
+  <rect x="295" y="90" width="245" height="230" rx="10" fill="#161b22" stroke="#58a6ff" stroke-width="1.5"/>
+  <text x="417" y="116" text-anchor="middle" fill="#58a6ff" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700">Gateway HTTP / TLS (:8080)</text>
+  <rect x="312" y="132" width="211" height="42" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="417" y="150" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Auth &amp; Rate Limiter</text>
+  <text x="417" y="166" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5">Gateway Key (/v1) · Admin Key (/api)</text>
+  <rect x="312" y="185" width="211" height="58" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="417" y="203" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Data Router &amp; Streaming Proxy</text>
+  <text x="417" y="219" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5">Connect-Phase Failover (No Dupes)</text>
+  <text x="417" y="234" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="10">IPv4 + [IPv6] Origin Support</text>
+  <rect x="312" y="254" width="211" height="52" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="417" y="273" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Signed Node-to-Node API</text>
+  <text x="417" y="289" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="10">/api/node/{status,trust,load,probe}</text>
+
+  <!-- Orchestrator & Tools -->
+  <rect x="295" y="355" width="245" height="265" rx="10" fill="#161b22" stroke="#bc8cff" stroke-width="1.5"/>
+  <text x="417" y="381" text-anchor="middle" fill="#bc8cff" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700">Orchestrator &amp; Tools</text>
+  <rect x="312" y="397" width="211" height="48" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="417" y="416" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">DAG Planner &amp; Judge Consensus</text>
+  <text x="417" y="432" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5">Auto / Swarm / Consensus / Saver</text>
+  <rect x="312" y="456" width="211" height="48" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="417" y="475" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Per-GPU Admission &amp; Breakers</text>
+  <text x="417" y="491" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5">Thermal, RAM, Node Link Breakers</text>
+  <rect x="312" y="515" width="211" height="86" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="417" y="534" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Sandboxed Tool Loop &amp; MCP</text>
+  <text x="417" y="551" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5">Bubblewrap Jail · Stdio/HTTP MCP</text>
+  <text x="417" y="567" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5">Native + Assisted Tool Calls</text>
+  <text x="417" y="583" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5">Artifact &amp; QR Verification</text>
+
+  <!-- Control Plane -->
+  <rect x="585" y="90" width="250" height="530" rx="10" fill="#161b22" stroke="#3fb950" stroke-width="1.5"/>
+  <text x="710" y="116" text-anchor="middle" fill="#3fb950" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700">Control Plane (SwarmControl)</text>
+  <rect x="602" y="132" width="216" height="68" rx="7" fill="#0d1117" stroke="#238636" stroke-width="1"/>
+  <text x="710" y="152" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Multi-Protocol Discovery</text>
+  <text x="710" y="168" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5">Broadcast + IPv4/v6 Multicast</text>
+  <text x="710" y="184" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5">mDNS + Manual + ARP Diagnostics</text>
+
+  <rect x="602" y="212" width="216" height="72" rx="7" fill="#0d1117" stroke="#238636" stroke-width="1"/>
+  <text x="710" y="232" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Multi-Path Endpoint Registry</text>
+  <text x="710" y="248" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5">1 NodeId -&gt; N PeerEndpoints</text>
+  <text x="710" y="264" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5">Cooldown + Hysteresis Selection</text>
+
+  <rect x="602" y="296" width="216" height="72" rx="7" fill="#0d1117" stroke="#238636" stroke-width="1"/>
+  <text x="710" y="316" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Heartbeat &amp; Link Monitor</text>
+  <text x="710" y="332" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5">Concurrent Probes + RTT/Jitter</text>
+  <text x="710" y="348" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5">Loss, Throughput &amp; Tier Scoring</text>
+
+  <rect x="602" y="380" width="216" height="68" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="710" y="400" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Scheduling Engine (6 Profiles)</text>
+  <text x="710" y="416" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5">VRAM, Load, Queue, Link Quality</text>
+  <text x="710" y="432" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5">Balanced · Latency · Affinity · etc.</text>
+
+  <rect x="602" y="460" width="216" height="68" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="710" y="480" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">VRAM Broker &amp; Model Registry</text>
+  <text x="710" y="496" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5">Per-Card Margin · Safe Eviction</text>
+  <text x="710" y="512" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5">Active-Request Guard</text>
+
+  <rect x="602" y="540" width="216" height="62" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="710" y="560" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">SQLite Store (WAL)</text>
+  <text x="710" y="576" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="10">nodes, peer_endpoints, roles, kv</text>
+  <text x="710" y="591" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="10">routing_log, workflows</text>
+
+  <!-- Execution Targets -->
+  <rect x="880" y="90" width="205" height="230" rx="10" fill="#161b22" stroke="#d29922" stroke-width="1.5"/>
+  <text x="982" y="116" text-anchor="middle" fill="#d29922" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700">Local Node Runtime</text>
+  <rect x="897" y="134" width="171" height="52" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="982" y="154" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">LM Studio (:1234/v1)</text>
+  <text x="982" y="170" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5">lms ls / status / load</text>
+  <rect x="897" y="198" width="171" height="50" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="982" y="218" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Hardware Telemetry</text>
+  <text x="982" y="234" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5">sysinfo · hwmon · nvidia-smi</text>
+  <rect x="897" y="258" width="171" height="46" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="982" y="277" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Optional llama.cpp</text>
+  <text x="982" y="293" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5">.gguf + trusted RPC peers</text>
+
+  <rect x="880" y="355" width="205" height="265" rx="10" fill="#161b22" stroke="#d29922" stroke-width="1.5"/>
+  <text x="982" y="381" text-anchor="middle" fill="#d29922" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700">Trusted Swarm Peers</text>
+  <rect x="897" y="399" width="171" height="62" rx="7" fill="#0d1117" stroke="#238636" stroke-width="1"/>
+  <text x="982" y="418" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Primary Path (Ethernet)</text>
+  <text x="982" y="434" text-anchor="middle" fill="#3fb950" font-family="ui-monospace, monospace" font-size="10.5">eth0 · 10.0.1.5:8080</text>
+  <text x="982" y="450" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Low RTT · High Throughput</text>
+
+  <rect x="897" y="473" width="171" height="62" rx="7" fill="#0d1117" stroke="#1f6feb" stroke-width="1"/>
+  <text x="982" y="492" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Backup Path (Wi-Fi / IPv6)</text>
+  <text x="982" y="508" text-anchor="middle" fill="#58a6ff" font-family="ui-monospace, monospace" font-size="10.5">wlan0 · [fd00::5]:8080</text>
+  <text x="982" y="524" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Automatic Failover Ready</text>
+
+  <rect x="897" y="547" width="171" height="56" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="982" y="567" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Peer LM Studio + Broker</text>
+  <text x="982" y="584" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5">Signed Ed25519 Lifecycle</text>
+
+  <!-- Arrows -->
+  <line x1="250" y1="205" x2="293" y2="205" stroke="#58a6ff" stroke-width="2" marker-end="url(#arrowBlue)"/>
+  <line x1="540" y1="210" x2="583" y2="210" stroke="#3fb950" stroke-width="2" marker-end="url(#arrowGreen)"/>
+  <line x1="417" y1="320" x2="417" y2="353" stroke="#bc8cff" stroke-width="2" marker-end="url(#arrowPurple)"/>
+  <line x1="540" y1="450" x2="583" y2="450" stroke="#bc8cff" stroke-width="2" marker-end="url(#arrowPurple)"/>
+  <line x1="835" y1="205" x2="878" y2="205" stroke="#d29922" stroke-width="2" marker-end="url(#arrowAmber)"/>
+  <line x1="835" y1="470" x2="878" y2="470" stroke="#d29922" stroke-width="2" marker-end="url(#arrowAmber)"/>
+</svg>

@@ -68,3 +68,16 @@ CREATE TABLE IF NOT EXISTS workflows (
     body        TEXT NOT NULL,
     updated_at  INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS peer_endpoints (
+    node_id        TEXT NOT NULL,
+    address        TEXT NOT NULL,
+    api_port       INTEGER NOT NULL,
+    inference_port INTEGER NOT NULL DEFAULT 1234,
+    rpc_port       INTEGER NOT NULL DEFAULT 0,
+    interface_name TEXT,
+    network_type   TEXT NOT NULL DEFAULT 'unknown',
+    verified       INTEGER NOT NULL DEFAULT 0,
+    last_seen      INTEGER NOT NULL,
+    PRIMARY KEY (node_id, address, api_port)
+);

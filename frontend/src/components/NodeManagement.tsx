@@ -76,9 +76,15 @@ function NodeRow({
       </div>
       <div className="mt-1 text-[11px] text-muted">
         <span className={`text-xs ${cls}`}>{label}</span>
+        {node.availability && node.availability !== "healthy" && node.availability !== "unknown"
+          ? ` (${node.availability.replace(/_/g, " ")})`
+          : ""}
         {node.execution_ready ? " · ready" : ""}
         {" · "}VRAM {formatGb(node.vram_used_bytes)}/{formatGb(node.vram_total_bytes)}
         {node.link_class ? ` · ${node.link_class}` : ""}
+        {node.link_quality?.quality_tier ? ` · ${node.link_quality.quality_tier}` : ""}
+        {node.link_quality?.rtt_ms != null ? ` (${node.link_quality.rtt_ms.toFixed(1)} ms)` : ""}
+        {(node.endpoints?.length ?? 0) > 1 ? ` · ${node.endpoints?.length} paths` : ""}
       </div>
       {node.address && node.address !== "0.0.0.0" && (
         <div className="mt-1 text-[10px] text-muted truncate" title={node.node_id}>
@@ -150,6 +156,14 @@ function NodeRow({
           <div>os {node.os || "—"} · {node.arch || "—"}</div>
           <div>heartbeat {formatWhen(node.last_heartbeat)} · seen {formatWhen(node.last_seen)}</div>
           {node.inference_url && <div className="break-all">inference {node.inference_url}</div>}
+          {(node.endpoints ?? []).map((ep) => (
+            <div key={`${ep.address}:${ep.api_port}`} className="truncate">
+              {ep.active ? "active " : "path "}
+              {ep.address}:{ep.api_port}
+              {ep.network_type ? ` · ${ep.network_type}` : ""}
+              {ep.interface ? ` (${ep.interface})` : ""}
+            </div>
+          ))}
           {caps.length > 0 && <div>capabilities {caps.join(", ")}</div>}
           {models.map((model) => (
             <div key={model.id} className="truncate">

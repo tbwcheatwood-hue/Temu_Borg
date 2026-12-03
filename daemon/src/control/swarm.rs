@@ -1,28 +1,64 @@
-//! Control plane: swarm registration, heartbeats, trust, and node health.
+//! Control plane: swarm registration, multi-path endpoints, heartbeats, trust,
+//! and node health.
 
 use crate::config::Config;
 use crate::control::scheduler::SchedulingEngine;
 use crate::control::vram_broker::VramBroker;
-use crate::discovery::{DiscoveryEvent, PeerInfo};
+use crate::discovery::{
+    classify_remote_ip, enumerate_interfaces, DiscoveryDiagnostics, DiscoveryEvent, NetworkType,
+    PeerInfo, SubnetFilter,
+};
 use crate::hardware::traits::{GpuInfo, GpuVendor, HardwareSnapshot};
 use crate::identity::{NodeId, TrustState};
-use crate::link::traits::LinkProbeResult;
+use crate::link::{
+    select_best_route, DiscoverySource, EndpointTrust, LinkMetrics, LinkProbeResult,
+    LinkQualityTier, PeerEndpoint, RoutePreference, RouteSelectionPolicy,
+};
 use crate::registry::ModelRegistry;
 use crate::store::Store;
 use crate::telemetry::{hardware_sample, TelemetryHub};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
+
+/// High-level swarm availability state distinguishing offline peers from
+/// degraded, failed-over, temporarily unreachable, or workload-paused nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerAvailability {
+    Healthy,
+    Degraded,
+    FailoverActive,
+    TemporarilyUnreachable,
+    Unavailable,
+    NotAcceptingWorkloads,
+    #[default]
+    Unknown,
+}
+
+impl std::fmt::Display for PeerAvailability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            PeerAvailability::Healthy => "healthy",
+            PeerAvailability::Degraded => "degraded",
+            PeerAvailability::FailoverActive => "failover_active",
+            PeerAvailability::TemporarilyUnreachable => "temporarily_unreachable",
+            PeerAvailability::Unavailable => "unavailable",
+            PeerAvailability::NotAcceptingWorkloads => "not_accepting_workloads",
+            PeerAvailability::Unknown => "unknown",
+        })
+    }
+}
 
 /// Snapshot of a known peer's operational state.
 #[derive(Debug, Clone)]
 pub struct NodeInfo {
     pub node_id: NodeId,
     pub name: String,
-    /// Address this peer's beacons arrive from (never a self-reported value).
+    /// Active primary address used for API and inference traffic.
     pub address: IpAddr,
     /// Port of the node's gateway, where the signed node API is served.
     pub api_port: u16,
@@ -42,10 +78,10 @@ pub struct NodeInfo {
     pub health_score: f32,
     pub consecutive_failures: u32,
     pub quarantined_until: Option<Instant>,
-    /// A later beacon from another address. It is not used until the operator accepts it.
+    /// A later beacon from another address. Recorded as a candidate until
+    /// operator acceptance or authenticated verification.
     pub pending_address: Option<(IpAddr, u16, u16)>,
-    /// Connection state tracked by the heartbeat monitor. `Unknown` until the
-    /// first probe, then `Connecting`/`Connected`/`Disconnected`/`Unavailable`.
+    /// Connection state tracked by the heartbeat monitor.
     pub connection_state: ConnectionState,
     /// Operator disconnect. Heartbeats must not mark the peer connected again.
     pub suspended: bool,
@@ -55,12 +91,22 @@ pub struct NodeInfo {
     pub last_heartbeat_unix: i64,
     /// Last probe or discovery failure an operator can read. Empty when healthy.
     pub last_error: String,
+    /// All known network endpoints belonging to this logical peer.
+    pub endpoints: Vec<PeerEndpoint>,
+    /// Currently selected endpoint `(address, api_port)`.
+    pub active_endpoint: Option<SocketAddr>,
+    /// Operator-pinned primary endpoint `(address, api_port)`.
+    pub pinned_endpoint: Option<SocketAddr>,
+    /// Timestamp of the last route switch for cooldown enforcement.
+    pub last_route_switch: Option<Instant>,
+    /// Granular availability state for orchestration & UI.
+    pub availability: PeerAvailability,
+    /// Whether this node is currently accepting new workloads.
+    pub accepting_workloads: bool,
 }
 
 /// Direction-agnostic connection state for a peer, tracked by the heartbeat
-/// monitor. This is independent of trust: a revoked peer can still show
-/// `Disconnected`, and a trusted peer shows `Unavailable` only after repeated
-/// heartbeat failures.
+/// monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ConnectionState {
     #[default]
@@ -82,10 +128,19 @@ impl NodeInfo {
     pub fn is_quarantined(&self) -> bool {
         self.quarantined_until.is_some_and(|q| Instant::now() < q)
     }
+
+    /// Metrics for the currently active endpoint (if tracked).
+    pub fn active_link_metrics(&self) -> Option<&LinkMetrics> {
+        let active = self.active_endpoint?;
+        self.endpoints
+            .iter()
+            .find(|ep| ep.socket_addr() == active)
+            .map(|ep| &ep.metrics)
+    }
 }
 
-/// Control plane: tracks swarm membership, health, trust, and delegates
-/// scheduling and VRAM to collaborating engines.
+/// Control plane: tracks swarm membership, multi-path endpoints, health, trust,
+/// and delegates scheduling and VRAM to collaborating engines.
 pub struct SwarmControl {
     config: Config,
     identity: NodeId,
@@ -96,8 +151,11 @@ pub struct SwarmControl {
     registry: Arc<RwLock<ModelRegistry>>,
     telemetry: Arc<TelemetryHub>,
     /// Beacon signatures already accepted in this process, so a replay cannot
-    /// be applied a second time. The pinned address is what survives a restart.
+    /// be applied a second time.
     seen_beacons: Mutex<HashMap<String, Instant>>,
+    route_policy: RouteSelectionPolicy,
+    subnet_filter: SubnetFilter,
+    diagnostics: Arc<RwLock<DiscoveryDiagnostics>>,
 }
 
 impl SwarmControl {
@@ -109,6 +167,14 @@ impl SwarmControl {
         store: Arc<Store>,
         registry: Arc<RwLock<ModelRegistry>>,
     ) -> Self {
+        let route_policy = RouteSelectionPolicy {
+            cooldown: Duration::from_secs(config.discovery.route_switch_cooldown_secs),
+            hysteresis_margin: config.discovery.route_hysteresis_margin,
+            min_quality_threshold: 0.25,
+            max_endpoints_per_peer: 8,
+            stale_endpoint_timeout: Duration::from_secs(config.discovery.peer_timeout_secs.max(30) * 6),
+        };
+        let subnet_filter = SubnetFilter::from_config(&config.discovery).unwrap_or_default();
         let control = Self {
             config,
             identity,
@@ -119,12 +185,27 @@ impl SwarmControl {
             registry,
             telemetry: Arc::new(TelemetryHub::new()),
             seen_beacons: Mutex::new(HashMap::new()),
+            route_policy,
+            subnet_filter,
+            diagnostics: Arc::new(RwLock::new(DiscoveryDiagnostics::default())),
         };
         control.restore_pins();
         control
     }
 
-    /// Put saved trusted addresses in memory before any beacon arrives.
+    pub fn diagnostics(&self) -> Arc<RwLock<DiscoveryDiagnostics>> {
+        Arc::clone(&self.diagnostics)
+    }
+
+    pub fn subnet_filter(&self) -> &SubnetFilter {
+        &self.subnet_filter
+    }
+
+    pub fn route_policy(&self) -> &RouteSelectionPolicy {
+        &self.route_policy
+    }
+
+    /// Put saved trusted addresses and endpoints in memory before any beacon arrives.
     fn restore_pins(&self) {
         let peers = match self.store.pinned_peers() {
             Ok(peers) => peers,
@@ -133,8 +214,42 @@ impl SwarmControl {
                 return;
             }
         };
+        let local_ifaces = enumerate_interfaces();
         let mut nodes = self.nodes.write().unwrap();
         for peer in peers {
+            let (iface, net_type) = classify_remote_ip(peer.address, &local_ifaces);
+            let pinned_sa = SocketAddr::new(peer.address, peer.api_port);
+            let mut endpoints = vec![PeerEndpoint::new(
+                peer.address,
+                peer.api_port,
+                peer.inference_port,
+                0,
+                iface,
+                net_type,
+                DiscoverySource::Manual,
+                EndpointTrust::Verified,
+            )];
+            if let Ok(saved) = self.store.peer_endpoints(&peer.node_id) {
+                for s in saved {
+                    let sa = SocketAddr::new(s.address, s.api_port);
+                    if sa != pinned_sa {
+                        endpoints.push(PeerEndpoint::new(
+                            s.address,
+                            s.api_port,
+                            s.inference_port,
+                            s.rpc_port,
+                            s.interface_name,
+                            s.network_type,
+                            DiscoverySource::Manual,
+                            if s.verified {
+                                EndpointTrust::Verified
+                            } else {
+                                EndpointTrust::Candidate
+                            },
+                        ));
+                    }
+                }
+            }
             nodes.entry(peer.node_id).or_insert(NodeInfo {
                 node_id: peer.node_id,
                 name: peer.name,
@@ -162,6 +277,12 @@ impl SwarmControl {
                 last_seen_unix: unix_now(),
                 last_heartbeat_unix: 0,
                 last_error: String::new(),
+                endpoints,
+                active_endpoint: Some(pinned_sa),
+                pinned_endpoint: Some(pinned_sa),
+                last_route_switch: None,
+                availability: PeerAvailability::Unknown,
+                accepting_workloads: true,
             });
         }
     }
@@ -178,9 +299,10 @@ impl SwarmControl {
             return true;
         }
         if seen.len() >= 4096
-            && let Some(oldest) = seen.iter().min_by_key(|(_, at)| *at).map(|(sig, _)| sig.clone()) {
-                seen.remove(&oldest);
-            }
+            && let Some(oldest) = seen.iter().min_by_key(|(_, at)| *at).map(|(sig, _)| sig.clone())
+        {
+            seen.remove(&oldest);
+        }
         seen.insert(sig.to_string(), now);
         false
     }
@@ -199,12 +321,24 @@ impl SwarmControl {
 
     pub fn register_self(&self, name: String, os: String, arch: String, api_port: u16) {
         let mut nodes = self.nodes.write().unwrap();
+        let self_addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let self_ep = PeerEndpoint::new(
+            self_addr,
+            api_port,
+            self.config.node.inference_port,
+            0,
+            Some("lo".into()),
+            NetworkType::Loopback,
+            DiscoverySource::Manual,
+            EndpointTrust::Verified,
+        );
+        let sa = SocketAddr::new(self_addr, api_port);
         nodes.insert(
             self.identity,
             NodeInfo {
                 node_id: self.identity,
                 name: name.clone(),
-                address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                address: self_addr,
                 api_port,
                 os: os.clone(),
                 arch: arch.clone(),
@@ -224,10 +358,18 @@ impl SwarmControl {
                 connection_state: ConnectionState::Connected,
                 suspended: false,
                 hostname: host_name(),
-                cpu_cores: std::thread::available_parallelism().ok().map(|n| u32::try_from(n.get()).unwrap_or(u32::MAX)),
+                cpu_cores: std::thread::available_parallelism()
+                    .ok()
+                    .map(|n| u32::try_from(n.get()).unwrap_or(u32::MAX)),
                 last_seen_unix: unix_now(),
                 last_heartbeat_unix: unix_now(),
                 last_error: String::new(),
+                endpoints: vec![self_ep],
+                active_endpoint: Some(sa),
+                pinned_endpoint: Some(sa),
+                last_route_switch: None,
+                availability: PeerAvailability::Healthy,
+                accepting_workloads: true,
             },
         );
         drop(nodes);
@@ -236,21 +378,41 @@ impl SwarmControl {
         }
     }
 
-    pub fn handle_discovery_event(&self, event: DiscoveryEvent) -> Option<(NodeId, std::net::SocketAddr)> {
+    pub fn handle_discovery_event(&self, event: DiscoveryEvent) -> Option<(NodeId, SocketAddr)> {
         match event {
             DiscoveryEvent::PeerDiscovered(peer) => self.peer_discovered(peer),
+            DiscoveryEvent::EndpointLost(node_id, addr) => {
+                self.endpoint_lost(node_id, addr);
+                None
+            }
             DiscoveryEvent::PeerLost(node_id) => {
-                let mut nodes = self.nodes.write().unwrap();
-                if let Some(n) = nodes.get_mut(&node_id) {
-                    n.online = false;
-                    if !n.suspended {
-                        n.connection_state = ConnectionState::Unavailable;
-                        n.last_error = "no discovery beacon before the peer timeout".into();
+                let mark_offline = {
+                    let mut nodes = self.nodes.write().unwrap();
+                    if let Some(n) = nodes.get_mut(&node_id) {
+                        let recent_hb = n.last_heartbeat_unix > 0
+                            && n.last_heartbeat.elapsed()
+                                < Duration::from_secs(self.config.discovery.peer_timeout_secs);
+                        if recent_hb {
+                            info!(
+                                node = %node_id,
+                                "discovery beacon timed out while TCP heartbeat remains healthy; keeping peer active"
+                            );
+                            false
+                        } else {
+                            n.online = false;
+                            if !n.suspended {
+                                n.connection_state = ConnectionState::Unavailable;
+                                n.availability = PeerAvailability::Unavailable;
+                                n.last_error = "no discovery beacon before the peer timeout".into();
+                            }
+                            warn!(node = %node_id, "peer marked unavailable (discovery timeout)");
+                            true
+                        }
+                    } else {
+                        false
                     }
-                    warn!(node = %node_id, "peer marked unavailable (discovery timeout)");
-                }
-                drop(nodes);
-                if let Err(e) = self.store.set_node_offline(&node_id) {
+                };
+                if mark_offline && let Err(e) = self.store.set_node_offline(&node_id) {
                     warn!(error = %e, "failed to mark peer offline in store");
                 }
                 None
@@ -258,11 +420,42 @@ impl SwarmControl {
         }
     }
 
+    fn endpoint_lost(&self, node_id: NodeId, addr: SocketAddr) {
+        let mut nodes = self.nodes.write().unwrap();
+        let Some(n) = nodes.get_mut(&node_id) else {
+            return;
+        };
+        let recent_hb = n.last_heartbeat_unix > 0
+            && n.last_heartbeat.elapsed()
+                < Duration::from_secs(self.config.discovery.peer_timeout_secs);
+        if let Some(ep) = n.endpoints.iter_mut().find(|ep| ep.socket_addr() == addr) {
+            if recent_hb && ep.metrics.consecutive_failures == 0 && ep.metrics.sample_count > 0 {
+                return;
+            }
+            ep.tracker.record_sample(
+                false,
+                None,
+                None,
+                None,
+                None,
+                Some("discovery endpoint lost".into()),
+            );
+            ep.metrics = ep.tracker.metrics();
+        }
+        if n.active_endpoint == Some(addr) {
+            self.recompute_route_locked(n, RoutePreference::Balanced);
+        }
+        n.availability = Self::compute_availability(n);
+    }
+
     /// Record a verified, freshly signed beacon. Trust is never granted here:
     /// it comes from what an operator previously decided (persisted), else
     /// stays `Unknown` until approved. Returns a probe target when the peer
-    /// is new or its observed address changed.
-    fn peer_discovered(&self, peer: PeerInfo) -> Option<(NodeId, std::net::SocketAddr)> {
+    /// is new or its observed primary address changed.
+    fn peer_discovered(&self, peer: PeerInfo) -> Option<(NodeId, SocketAddr)> {
+        if !self.subnet_filter.allows_ip(peer.address) {
+            return None;
+        }
         let stored = self.store.node_trust(&peer.node_id).unwrap_or_else(|e| {
             warn!(error = %e, "failed to read stored trust for peer");
             None
@@ -272,13 +465,13 @@ impl SwarmControl {
             self.nodes.write().unwrap().remove(&peer.node_id);
             return None;
         }
-        // A stored Paired decision is restored, never created, by discovery.
         let trust = stored.unwrap_or(TrustState::Unknown);
         if self.remember_beacon(&peer.sig) {
             tracing::debug!(peer = %peer.node_id, "dropping a replayed beacon");
             return None;
         }
 
+        let observed_sa = SocketAddr::new(peer.address, peer.api_port);
         let mut nodes = self.nodes.write().unwrap();
         let previous = nodes.get(&peer.node_id).cloned();
         let is_new = previous.is_none();
@@ -286,22 +479,48 @@ impl SwarmControl {
             .as_ref()
             .map(|n| n.address != peer.address || n.api_port != peer.api_port)
             .unwrap_or(true);
-        // A trusted or paired peer keeps the address it was approved at.
-        // A beacon from another source is recorded and left for the operator.
+
+        // For already-trusted/paired peers, protect the pinned address from raw
+        // unauthenticated UDP moves: if this endpoint is not yet Verified,
+        // register it as Candidate and record `pending_address` without moving
+        // `node.address` until verified by operator or signed TCP status check.
         if Self::is_routable_trust(trust)
             && let Some(prev) = previous.as_ref()
-                && (prev.address != peer.address || prev.api_port != peer.api_port) {
-                    if let Some(current) = nodes.get_mut(&peer.node_id) {
-                        current.pending_address = Some((peer.address, peer.api_port, peer.inference_port));
-                    }
+            && (prev.address != peer.address || prev.api_port != peer.api_port)
+        {
+            let already_verified = prev
+                .endpoints
+                .iter()
+                .any(|ep| ep.socket_addr() == observed_sa && ep.trust == EndpointTrust::Verified);
+            if let Some(current) = nodes.get_mut(&peer.node_id) {
+                current.last_seen = Instant::now();
+                current.last_seen_unix = unix_now();
+                Self::upsert_endpoint_locked(
+                    current,
+                    &peer,
+                    if already_verified {
+                        EndpointTrust::Verified
+                    } else {
+                        EndpointTrust::Candidate
+                    },
+                    self.route_policy.max_endpoints_per_peer,
+                );
+                if !already_verified {
+                    current.pending_address = Some((peer.address, peer.api_port, peer.inference_port));
                     warn!(
                         peer = %peer.node_id,
                         pinned = %prev.address,
                         observed = %peer.address,
-                        "ignoring beacon that would move a trusted peer"
+                        "recorded candidate endpoint for trusted peer without moving pinned primary"
                     );
-                    return None;
+                } else {
+                    self.recompute_route_locked(current, RoutePreference::Balanced);
+                    current.availability = Self::compute_availability(current);
                 }
+            }
+            return None;
+        }
+
         let link = if address_changed {
             None
         } else {
@@ -317,44 +536,81 @@ impl SwarmControl {
             previous.as_ref().map(|n| n.connection_state).unwrap_or(ConnectionState::Connecting)
         };
         let now = unix_now();
-        nodes.insert(
-            peer.node_id,
-            NodeInfo {
-                node_id: peer.node_id,
-                name: peer.name,
-                address: peer.address,
-                api_port: peer.api_port,
-                os: previous.as_ref().map(|n| n.os.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "unknown".into()),
-                arch: previous.as_ref().map(|n| n.arch.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "unknown".into()),
-                trust,
-                online: !suspended && connection_state == ConnectionState::Connected,
-                last_seen: Instant::now(),
-                last_heartbeat: previous.as_ref().map(|n| n.last_heartbeat).unwrap_or_else(Instant::now),
-                hardware: hardware.clone(),
-                link,
-                rpc_port: peer.rpc_port,
-                inference_port: peer.inference_port,
-                roles: previous.as_ref().map(|n| n.roles.clone()).unwrap_or_default(),
-                health_score: previous.as_ref().map(|n| n.health_score).unwrap_or(0.5),
-                consecutive_failures: previous.as_ref().map(|n| n.consecutive_failures).unwrap_or(0),
-                quarantined_until: previous.as_ref().and_then(|n| n.quarantined_until),
-                pending_address: None,
-                connection_state,
-                suspended,
-                hostname: previous.as_ref().map(|n| n.hostname.clone()).unwrap_or_default(),
-                cpu_cores: previous.as_ref().and_then(|n| n.cpu_cores),
-                last_seen_unix: now,
-                last_heartbeat_unix: previous.as_ref().map(|n| n.last_heartbeat_unix).unwrap_or(0),
-                last_error: if suspended {
-                    previous.as_ref().map(|n| n.last_error.clone()).unwrap_or_default()
-                } else if address_changed {
-                    String::new()
-                } else {
-                    previous.as_ref().map(|n| n.last_error.clone()).unwrap_or_default()
-                },
+
+        let mut endpoints = previous.as_ref().map(|n| n.endpoints.clone()).unwrap_or_default();
+        let ep_trust = if Self::is_routable_trust(trust) && !address_changed {
+            EndpointTrust::Verified
+        } else {
+            EndpointTrust::Candidate
+        };
+        let mut temp_node = NodeInfo {
+            node_id: peer.node_id,
+            name: peer.name.clone(),
+            address: peer.address,
+            api_port: peer.api_port,
+            os: previous
+                .as_ref()
+                .map(|n| n.os.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "unknown".into()),
+            arch: previous
+                .as_ref()
+                .map(|n| n.arch.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "unknown".into()),
+            trust,
+            online: !suspended && connection_state == ConnectionState::Connected,
+            last_seen: Instant::now(),
+            last_heartbeat: previous.as_ref().map(|n| n.last_heartbeat).unwrap_or_else(Instant::now),
+            hardware: hardware.clone(),
+            link,
+            rpc_port: peer.rpc_port,
+            inference_port: peer.inference_port,
+            roles: previous.as_ref().map(|n| n.roles.clone()).unwrap_or_default(),
+            health_score: previous.as_ref().map(|n| n.health_score).unwrap_or(0.5),
+            consecutive_failures: previous.as_ref().map(|n| n.consecutive_failures).unwrap_or(0),
+            quarantined_until: previous.as_ref().and_then(|n| n.quarantined_until),
+            pending_address: None,
+            connection_state,
+            suspended,
+            hostname: previous.as_ref().map(|n| n.hostname.clone()).unwrap_or_default(),
+            cpu_cores: previous.as_ref().and_then(|n| n.cpu_cores),
+            last_seen_unix: now,
+            last_heartbeat_unix: previous.as_ref().map(|n| n.last_heartbeat_unix).unwrap_or(0),
+            last_error: if suspended {
+                previous.as_ref().map(|n| n.last_error.clone()).unwrap_or_default()
+            } else if address_changed {
+                String::new()
+            } else {
+                previous.as_ref().map(|n| n.last_error.clone()).unwrap_or_default()
             },
+            endpoints: std::mem::take(&mut endpoints),
+            active_endpoint: previous
+                .as_ref()
+                .and_then(|n| n.active_endpoint)
+                .filter(|_| !address_changed)
+                .or(Some(observed_sa)),
+            pinned_endpoint: previous
+                .as_ref()
+                .and_then(|n| n.pinned_endpoint)
+                .or_else(|| Self::is_routable_trust(trust).then_some(observed_sa)),
+            last_route_switch: previous.as_ref().and_then(|n| n.last_route_switch),
+            availability: previous
+                .as_ref()
+                .map(|n| n.availability)
+                .unwrap_or(PeerAvailability::Unknown),
+            accepting_workloads: previous.as_ref().is_none_or(|n| n.accepting_workloads),
+        };
+        Self::upsert_endpoint_locked(
+            &mut temp_node,
+            &peer,
+            ep_trust,
+            self.route_policy.max_endpoints_per_peer,
         );
+        temp_node.availability = Self::compute_availability(&temp_node);
+        nodes.insert(peer.node_id, temp_node);
         drop(nodes);
+
         if is_new {
             info!(peer = %peer.node_id, addr = %peer.address, trust = ?trust, "peer discovered");
         }
@@ -379,8 +635,161 @@ impl SwarmControl {
 
         if Self::is_routable_trust(trust) {
             self.persist_pin(peer.node_id, peer.address, peer.api_port, peer.inference_port);
+            let _ = self.store.upsert_peer_endpoint(
+                &peer.node_id,
+                peer.address,
+                peer.api_port,
+                peer.inference_port,
+                peer.rpc_port,
+                peer.interface.as_deref(),
+                peer.network_type,
+                true,
+            );
         }
-        address_changed.then_some((peer.node_id, std::net::SocketAddr::new(peer.address, peer.api_port)))
+        address_changed.then_some((peer.node_id, observed_sa))
+    }
+
+    fn upsert_endpoint_locked(
+        node: &mut NodeInfo,
+        peer: &PeerInfo,
+        min_trust: EndpointTrust,
+        max_endpoints: usize,
+    ) {
+        let sa = SocketAddr::new(peer.address, peer.api_port);
+        if let Some(existing) = node.endpoints.iter_mut().find(|ep| ep.socket_addr() == sa) {
+            existing.last_seen = Instant::now();
+            existing.last_seen_unix = unix_now();
+            existing.inference_port = peer.inference_port;
+            existing.rpc_port = peer.rpc_port;
+            if peer.interface.is_some() {
+                existing.interface = peer.interface.clone();
+            }
+            if peer.network_type != NetworkType::Unknown {
+                existing.network_type = peer.network_type;
+            }
+            existing.source = peer.source;
+            if min_trust == EndpointTrust::Verified {
+                existing.trust = EndpointTrust::Verified;
+            }
+            return;
+        }
+        if node.endpoints.len() >= max_endpoints {
+            // Prefer evicting an unverified/non-active/non-pinned oldest endpoint.
+            let victim_idx = node
+                .endpoints
+                .iter()
+                .enumerate()
+                .filter(|(_, ep)| {
+                    Some(ep.socket_addr()) != node.active_endpoint
+                        && Some(ep.socket_addr()) != node.pinned_endpoint
+                })
+                .min_by_key(|(_, ep)| (ep.trust == EndpointTrust::Verified, ep.last_seen))
+                .map(|(idx, _)| idx);
+            if let Some(idx) = victim_idx {
+                node.endpoints.remove(idx);
+            }
+        }
+        node.endpoints.push(PeerEndpoint::new(
+            peer.address,
+            peer.api_port,
+            peer.inference_port,
+            peer.rpc_port,
+            peer.interface.clone(),
+            peer.network_type,
+            peer.source,
+            min_trust,
+        ));
+    }
+
+    fn recompute_route_locked(&self, node: &mut NodeInfo, pref: RoutePreference) {
+        let now = Instant::now();
+        let Some(sel) = select_best_route(
+            &node.endpoints,
+            node.active_endpoint,
+            node.last_route_switch,
+            pref,
+            &self.route_policy,
+            now,
+        ) else {
+            return;
+        };
+        if sel.switched {
+            let prev = node.active_endpoint;
+            node.active_endpoint = Some(sel.primary);
+            node.last_route_switch = Some(now);
+            if let Some(ep) = node.endpoints.iter_mut().find(|e| e.socket_addr() == sel.primary) {
+                if prev.is_some() && prev != Some(sel.primary) {
+                    ep.flap_count = ep.flap_count.saturating_add(1);
+                    ep.last_state_change = Some(now);
+                }
+                node.address = ep.address;
+                node.api_port = ep.api_port;
+                node.inference_port = ep.inference_port;
+                node.rpc_port = ep.rpc_port;
+                if ep.metrics.sample_count > 0 {
+                    node.link = Some(link_result_from_metrics(node.node_id, ep.socket_addr(), &ep.metrics));
+                }
+            }
+            if prev.is_some() && prev != Some(sel.primary) {
+                info!(
+                    node = %node.node_id,
+                    from = ?prev,
+                    to = %sel.primary,
+                    reason = %sel.reason,
+                    "switched peer active route"
+                );
+            }
+        } else if let Some(ep) = node.endpoints.iter().find(|e| e.socket_addr() == sel.primary) {
+            node.address = ep.address;
+            node.api_port = ep.api_port;
+            node.inference_port = ep.inference_port;
+            node.rpc_port = ep.rpc_port;
+            if ep.metrics.sample_count > 0 {
+                node.link = Some(link_result_from_metrics(node.node_id, ep.socket_addr(), &ep.metrics));
+            }
+        }
+    }
+
+    fn compute_availability(n: &NodeInfo) -> PeerAvailability {
+        if n.suspended {
+            return PeerAvailability::Unavailable;
+        }
+        if !n.accepting_workloads && n.connection_state == ConnectionState::Connected {
+            return PeerAvailability::NotAcceptingWorkloads;
+        }
+        match n.connection_state {
+            ConnectionState::Unknown | ConnectionState::Connecting => PeerAvailability::Unknown,
+            ConnectionState::Unavailable => PeerAvailability::Unavailable,
+            ConnectionState::Disconnected => PeerAvailability::TemporarilyUnreachable,
+            ConnectionState::Connected => {
+                if n.consecutive_failures > 0 {
+                    return PeerAvailability::TemporarilyUnreachable;
+                }
+                let active_ep = n
+                    .active_endpoint
+                    .and_then(|addr| n.endpoints.iter().find(|ep| ep.socket_addr() == addr));
+                if let Some(ep) = active_ep
+                    && ep.metrics.sample_count > 0
+                {
+                    match ep.metrics.quality_tier {
+                        LinkQualityTier::Poor => return PeerAvailability::Degraded,
+                        LinkQualityTier::Fair if ep.metrics.packet_loss_ratio > 0.05 => {
+                            return PeerAvailability::Degraded;
+                        }
+                        LinkQualityTier::Unavailable => {
+                            return PeerAvailability::TemporarilyUnreachable;
+                        }
+                        _ => {}
+                    }
+                }
+                if let (Some(pin), Some(act)) = (n.pinned_endpoint, n.active_endpoint)
+                    && pin != act
+                {
+                    return PeerAvailability::FailoverActive;
+                }
+                PeerAvailability::Healthy
+            }
+        }
     }
 
     fn persist_pin(&self, node_id: NodeId, address: IpAddr, api_port: u16, inference_port: u16) {
@@ -402,15 +811,293 @@ impl SwarmControl {
             let Some((address, api_port, inference_port)) = node.pending_address.take() else {
                 return false;
             };
+            let sa = SocketAddr::new(address, api_port);
+            if let Some(ep) = node.endpoints.iter_mut().find(|e| e.socket_addr() == sa) {
+                ep.trust = EndpointTrust::Verified;
+                ep.inference_port = inference_port;
+            } else {
+                let local_ifaces = enumerate_interfaces();
+                let (iface, net_type) = classify_remote_ip(address, &local_ifaces);
+                node.endpoints.push(PeerEndpoint::new(
+                    address,
+                    api_port,
+                    inference_port,
+                    node.rpc_port,
+                    iface,
+                    net_type,
+                    DiscoverySource::Manual,
+                    EndpointTrust::Verified,
+                ));
+            }
             node.address = address;
             node.api_port = api_port;
             node.inference_port = inference_port;
+            node.active_endpoint = Some(sa);
+            node.pinned_endpoint = Some(sa);
             node.link = None;
             node.connection_state = ConnectionState::Connecting;
+            node.availability = PeerAvailability::Unknown;
             node.online = false;
             (address, api_port, inference_port)
         };
         self.persist_pin(node_id, accepted.0, accepted.1, accepted.2);
+        let _ = self.store.upsert_peer_endpoint(
+            &node_id,
+            accepted.0,
+            accepted.1,
+            accepted.2,
+            0,
+            None,
+            NetworkType::Unknown,
+            true,
+        );
+        true
+    }
+
+    /// Register or promote a cryptographically verified endpoint on an existing peer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_verified_endpoint(
+        &self,
+        node_id: NodeId,
+        address: IpAddr,
+        api_port: u16,
+        inference_port: u16,
+        rpc_port: u16,
+        interface: Option<String>,
+        network_type: NetworkType,
+        source: DiscoverySource,
+    ) -> bool {
+        if address.is_unspecified() || api_port == 0 || !self.subnet_filter.allows_ip(address) {
+            return false;
+        }
+        let sa = SocketAddr::new(address, api_port);
+        let (iface, net_type) = if interface.is_some() || network_type != NetworkType::Unknown {
+            (interface, network_type)
+        } else {
+            let local_ifaces = enumerate_interfaces();
+            classify_remote_ip(address, &local_ifaces)
+        };
+
+        let updated = {
+            let mut nodes = self.nodes.write().unwrap();
+            let Some(node) = nodes.get_mut(&node_id) else {
+                return false;
+            };
+            if let Some(ep) = node.endpoints.iter_mut().find(|e| e.socket_addr() == sa) {
+                ep.trust = EndpointTrust::Verified;
+                ep.last_seen = Instant::now();
+                ep.last_seen_unix = unix_now();
+                if inference_port != 0 {
+                    ep.inference_port = inference_port;
+                }
+                if rpc_port != 0 {
+                    ep.rpc_port = rpc_port;
+                }
+                if iface.is_some() {
+                    ep.interface = iface.clone();
+                }
+                if net_type != NetworkType::Unknown {
+                    ep.network_type = net_type;
+                }
+                ep.source = source;
+            } else {
+                if node.endpoints.len() >= self.route_policy.max_endpoints_per_peer {
+                    let victim = node
+                        .endpoints
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, ep)| {
+                            Some(ep.socket_addr()) != node.active_endpoint
+                                && Some(ep.socket_addr()) != node.pinned_endpoint
+                        })
+                        .min_by_key(|(_, ep)| (ep.trust == EndpointTrust::Verified, ep.last_seen))
+                        .map(|(i, _)| i);
+                    if let Some(i) = victim {
+                        node.endpoints.remove(i);
+                    }
+                }
+                node.endpoints.push(PeerEndpoint::new(
+                    address,
+                    api_port,
+                    if inference_port == 0 { 1234 } else { inference_port },
+                    rpc_port,
+                    iface.clone(),
+                    net_type,
+                    source,
+                    EndpointTrust::Verified,
+                ));
+            }
+            if node
+                .pending_address
+                .is_some_and(|(pa, pp, _)| pa == address && pp == api_port)
+            {
+                node.pending_address = None;
+            }
+            if node.pinned_endpoint.is_none() {
+                node.pinned_endpoint = Some(sa);
+            }
+            self.recompute_route_locked(node, RoutePreference::Balanced);
+            node.availability = Self::compute_availability(node);
+            true
+        };
+        if updated {
+            let _ = self.store.upsert_peer_endpoint(
+                &node_id,
+                address,
+                api_port,
+                if inference_port == 0 { 1234 } else { inference_port },
+                rpc_port,
+                iface.as_deref(),
+                net_type,
+                true,
+            );
+        }
+        updated
+    }
+
+    /// Record a heartbeat/connectivity/probe observation for a specific endpoint
+    /// and re-evaluate multi-path route selection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_endpoint_observation(
+        &self,
+        node_id: NodeId,
+        endpoint: SocketAddr,
+        ok: bool,
+        rtt_ms: Option<f32>,
+        connect_ms: Option<f32>,
+        heartbeat_ms: Option<f32>,
+        bandwidth_mbps: Option<f32>,
+        error: Option<String>,
+    ) {
+        let publish = {
+            let mut nodes = self.nodes.write().unwrap();
+            let Some(node) = nodes.get_mut(&node_id) else {
+                return;
+            };
+            let now = Instant::now();
+            if let Some(ep) = node.endpoints.iter_mut().find(|e| e.socket_addr() == endpoint) {
+                ep.tracker
+                    .record_sample(ok, rtt_ms, connect_ms, heartbeat_ms, bandwidth_mbps, error);
+                ep.metrics = ep.tracker.metrics();
+                if ok {
+                    ep.last_seen = now;
+                    ep.last_seen_unix = unix_now();
+                    ep.clear_backoff();
+                } else {
+                    ep.record_backoff(now);
+                }
+            }
+            self.recompute_route_locked(node, RoutePreference::Balanced);
+            node.availability = Self::compute_availability(node);
+            node.hardware.clone().map(|hw| (hw, node.link.clone()))
+        };
+        if let Some((hw, link)) = publish {
+            self.telemetry.publish(hardware_sample(node_id, hw, link.as_ref()));
+        }
+    }
+
+    /// Record a full or lightweight TCP `LinkProbeResult` on a specific endpoint.
+    pub fn record_endpoint_probe(&self, node_id: NodeId, endpoint: SocketAddr, result: LinkProbeResult) {
+        let publish = {
+            let mut nodes = self.nodes.write().unwrap();
+            let Some(node) = nodes.get_mut(&node_id) else {
+                return;
+            };
+            let now = Instant::now();
+            if let Some(ep) = node.endpoints.iter_mut().find(|e| e.socket_addr() == endpoint) {
+                ep.tracker.record_probe_result(&result);
+                ep.metrics = ep.tracker.metrics();
+                if result.bandwidth_mbps > 0.0 {
+                    ep.last_bandwidth_probe = Some(now);
+                }
+                if result.error.is_none() {
+                    ep.clear_backoff();
+                } else {
+                    ep.record_backoff(now);
+                }
+            }
+            if node.active_endpoint == Some(endpoint) || node.active_endpoint.is_none() {
+                node.link = Some(result);
+            }
+            self.recompute_route_locked(node, RoutePreference::Balanced);
+            node.availability = Self::compute_availability(node);
+            node.hardware.clone().map(|hw| (hw, node.link.clone()))
+        };
+        if let Some((hw, link)) = publish {
+            self.telemetry.publish(hardware_sample(node_id, hw, link.as_ref()));
+        }
+    }
+
+    /// Return ordered `[primary, backup1, ...]` endpoints for `node_id` given a workload preference.
+    pub fn select_endpoints_for(&self, node_id: &NodeId, pref: RoutePreference) -> Vec<PeerEndpoint> {
+        let nodes = self.nodes.read().unwrap();
+        let Some(node) = nodes.get(node_id) else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        if let Some(sel) = select_best_route(
+            &node.endpoints,
+            node.active_endpoint,
+            node.last_route_switch,
+            pref,
+            &self.route_policy,
+            now,
+        ) {
+            let mut ordered = Vec::with_capacity(1 + sel.backups.len());
+            if let Some(primary) = node.endpoints.iter().find(|e| e.socket_addr() == sel.primary) {
+                ordered.push(primary.clone());
+            }
+            for backup in sel.backups {
+                if let Some(ep) = node.endpoints.iter().find(|e| e.socket_addr() == backup) {
+                    ordered.push(ep.clone());
+                }
+            }
+            return ordered;
+        }
+        node.endpoints.clone()
+    }
+
+    /// Remove stale candidate or long-unreachable secondary endpoints without
+    /// deleting the active or pinned endpoint.
+    pub fn prune_stale_endpoints(&self) {
+        let timeout = self.route_policy.stale_endpoint_timeout;
+        let mut to_remove: Vec<(NodeId, IpAddr, u16)> = Vec::new();
+        {
+            let mut nodes = self.nodes.write().unwrap();
+            for (id, node) in nodes.iter_mut() {
+                if *id == self.identity {
+                    continue;
+                }
+                let active = node.active_endpoint;
+                let pinned = node.pinned_endpoint;
+                node.endpoints.retain(|ep| {
+                    let sa = ep.socket_addr();
+                    if Some(sa) == active || Some(sa) == pinned {
+                        return true;
+                    }
+                    let stale = ep.last_seen.elapsed() > timeout
+                        && (ep.trust == EndpointTrust::Candidate
+                            || ep.metrics.quality_tier == LinkQualityTier::Unavailable);
+                    if stale {
+                        to_remove.push((*id, ep.address, ep.api_port));
+                    }
+                    !stale
+                });
+            }
+        }
+        for (id, addr, port) in to_remove {
+            let _ = self.store.remove_peer_endpoint(&id, addr, port);
+        }
+    }
+
+    /// Mark whether a node is currently accepting new workloads.
+    pub fn set_accepting_workloads(&self, node_id: NodeId, accepting: bool) -> bool {
+        let mut nodes = self.nodes.write().unwrap();
+        let Some(n) = nodes.get_mut(&node_id) else {
+            return false;
+        };
+        n.accepting_workloads = accepting;
+        n.availability = Self::compute_availability(n);
         true
     }
 
@@ -426,6 +1113,7 @@ impl SwarmControl {
             n.last_error.clear();
             n.consecutive_failures = n.consecutive_failures.saturating_sub(1);
             n.health_score = (n.health_score + 0.1).min(1.0);
+            n.availability = Self::compute_availability(n);
         }
         drop(nodes);
         if let Err(e) = self.store.touch_node(&node_id) {
@@ -446,6 +1134,19 @@ impl SwarmControl {
     }
 
     pub fn update_link(&self, node_id: NodeId, link: LinkProbeResult) {
+        let endpoint = link.endpoint.or_else(|| {
+            self.nodes
+                .read()
+                .unwrap()
+                .get(&node_id)
+                .map(|n| SocketAddr::new(n.address, n.api_port))
+        });
+        if let Some(ep_addr) = endpoint
+            && ep_addr.port() != 0
+        {
+            self.record_endpoint_probe(node_id, ep_addr, link);
+            return;
+        }
         let hardware = {
             let mut nodes = self.nodes.write().unwrap();
             let Some(n) = nodes.get_mut(&node_id) else {
@@ -477,9 +1178,10 @@ impl SwarmControl {
         }
         let mut nodes = self.nodes.write().unwrap();
         if let Some(n) = nodes.get_mut(&node_id)
-            && !n.roles.contains(&role) {
-                n.roles.push(role);
-            }
+            && !n.roles.contains(&role)
+        {
+            n.roles.push(role);
+        }
     }
 
     pub fn revoke_role(&self, node_id: NodeId, role: &str) {
@@ -497,9 +1199,26 @@ impl SwarmControl {
         {
             let mut nodes = self.nodes.write().unwrap();
             match nodes.get_mut(&node_id) {
-                Some(n) => n.trust = trust,
+                Some(n) => {
+                    n.trust = trust;
+                    if Self::is_routable_trust(trust) {
+                        let primary_sa = SocketAddr::new(n.address, n.api_port);
+                        if n.api_port != 0 && !n.address.is_unspecified() {
+                            if n.pinned_endpoint.is_none() {
+                                n.pinned_endpoint = Some(primary_sa);
+                            }
+                            if n.active_endpoint.is_none() {
+                                n.active_endpoint = Some(primary_sa);
+                            }
+                            for ep in &mut n.endpoints {
+                                if ep.socket_addr() == primary_sa {
+                                    ep.trust = EndpointTrust::Verified;
+                                }
+                            }
+                        }
+                    }
+                }
                 None => {
-                    // Remember revoked-but-offline peers too.
                     if trust != TrustState::Revoked {
                         warn!(node = %node_id, "cannot set trust on unknown peer");
                         return;
@@ -533,24 +1252,40 @@ impl SwarmControl {
                             last_seen_unix: unix_now(),
                             last_heartbeat_unix: 0,
                             last_error: String::new(),
+                            endpoints: Vec::new(),
+                            active_endpoint: None,
+                            pinned_endpoint: None,
+                            last_route_switch: None,
+                            availability: PeerAvailability::Unavailable,
+                            accepting_workloads: false,
                         },
                     );
                 }
             }
         }
-        // The peer may never have been written to the store (discovery does not
-        // persist peers), so upsert rather than update.
         let info = self.nodes.read().unwrap().get(&node_id).cloned();
-        let (name, os, arch) = info.map_or_else(
+        let (name, os, arch) = info.as_ref().map_or_else(
             || (node_id.short(), String::new(), String::new()),
-            |n| (n.name, n.os, n.arch),
+            |n| (n.name.clone(), n.os.clone(), n.arch.clone()),
         );
         if let Err(e) = self.store.upsert_node(&node_id, &name, &os, &arch, trust) {
             error!(error = %e, "failed to persist trust decision");
         }
         if Self::is_routable_trust(trust) {
-            if let Some(node) = self.node_info(&node_id) {
+            if let Some(node) = info {
                 self.persist_pin(node_id, node.address, node.api_port, node.inference_port);
+                if node.api_port != 0 && !node.address.is_unspecified() {
+                    let _ = self.store.upsert_peer_endpoint(
+                        &node_id,
+                        node.address,
+                        node.api_port,
+                        node.inference_port,
+                        node.rpc_port,
+                        None,
+                        NetworkType::Unknown,
+                        true,
+                    );
+                }
             }
         } else if let Err(e) = self.store.clear_pinned_endpoint(&node_id) {
             warn!(error = %e, "failed to clear pinned peer address");
@@ -567,6 +1302,7 @@ impl SwarmControl {
                 n.quarantined_until = Some(Instant::now() + Duration::from_secs(60));
                 warn!(node = %node_id, "node quarantined after repeated failures");
             }
+            n.availability = Self::compute_availability(n);
         }
     }
 
@@ -576,6 +1312,7 @@ impl SwarmControl {
             n.consecutive_failures = 0;
             n.quarantined_until = None;
             n.health_score = (n.health_score + 0.2).min(1.0);
+            n.availability = Self::compute_availability(n);
         }
     }
 
@@ -584,10 +1321,13 @@ impl SwarmControl {
         matches!(trust, TrustState::Trusted | TrustState::Paired)
     }
 
-    /// A peer is eligible for work only after trust, a successful probe, and a clean health record.
+    /// A peer is eligible for work only after trust, a successful probe,
+    /// clean health, and `accepting_workloads == true`.
     pub fn execution_ready(&self, node_id: &NodeId) -> bool {
         if *node_id == self.identity {
-            return self.node_info(node_id).is_some_and(|n| n.online && !n.suspended);
+            return self
+                .node_info(node_id)
+                .is_some_and(|n| n.online && !n.suspended && n.accepting_workloads);
         }
         self.node_info(node_id).is_some_and(|n| Self::ready(&n))
     }
@@ -595,6 +1335,7 @@ impl SwarmControl {
     fn ready(n: &NodeInfo) -> bool {
         n.connection_state == ConnectionState::Connected
             && !n.suspended
+            && n.accepting_workloads
             && n.is_healthy()
             && Self::is_routable_trust(n.trust)
     }
@@ -608,6 +1349,7 @@ impl SwarmControl {
         n.suspended = true;
         n.online = false;
         n.connection_state = ConnectionState::Disconnected;
+        n.availability = PeerAvailability::Unavailable;
         n.last_error = "disconnected by operator".into();
         true
     }
@@ -623,8 +1365,12 @@ impl SwarmControl {
         n.quarantined_until = None;
         n.health_score = n.health_score.max(0.5);
         n.connection_state = ConnectionState::Connecting;
+        n.availability = PeerAvailability::Unknown;
         n.online = false;
         n.last_error.clear();
+        for ep in &mut n.endpoints {
+            ep.clear_backoff();
+        }
         true
     }
 
@@ -670,7 +1416,8 @@ impl SwarmControl {
                     hw.gpus.push(GpuInfo::default());
                 }
                 hw.gpus[0].vram_total_bytes = Some(status.vram_total_bytes);
-                hw.gpus[0].vram_used_bytes = Some(status.vram_total_bytes.saturating_sub(status.vram_available_bytes));
+                hw.gpus[0].vram_used_bytes =
+                    Some(status.vram_total_bytes.saturating_sub(status.vram_available_bytes));
             }
             n.hardware = Some(hw.clone());
             hw
@@ -682,7 +1429,8 @@ impl SwarmControl {
                 .models
                 .iter()
                 .map(|model| {
-                    let mut entry = crate::registry::ModelEntry::new(model.identifier.clone(), model.identifier.clone());
+                    let mut entry =
+                        crate::registry::ModelEntry::new(model.identifier.clone(), model.identifier.clone());
                     entry.host_node = Some(node_id);
                     entry.memory_requirement_bytes = model.size_bytes;
                     if let Some(existing) = self.registry.read().unwrap().get(&model.identifier) {
@@ -698,7 +1446,8 @@ impl SwarmControl {
                 .collect();
             self.registry.write().unwrap().replace_node_models(node_id, entries);
         }
-        let loaded: std::collections::HashSet<String> = status.models_loaded.iter().map(|model| model.identifier.clone()).collect();
+        let loaded: std::collections::HashSet<String> =
+            status.models_loaded.iter().map(|model| model.identifier.clone()).collect();
         let ids: Vec<String> = self
             .registry
             .read()
@@ -729,9 +1478,7 @@ impl SwarmControl {
             .collect();
         nodes
             .values()
-            .filter(|n| {
-                n.node_id != self.identity && !excluded.contains(&n.node_id) && Self::ready(n)
-            })
+            .filter(|n| n.node_id != self.identity && !excluded.contains(&n.node_id) && Self::ready(n))
             .cloned()
             .collect()
     }
@@ -755,6 +1502,7 @@ impl SwarmControl {
             }
             n.connection_state = state;
             n.online = state == ConnectionState::Connected;
+            n.availability = Self::compute_availability(n);
             n.hardware.clone().map(|hw| (hw, n.link.clone()))
         };
         if let Some((hw, link)) = publish {
@@ -801,16 +1549,41 @@ impl SwarmControl {
     }
 
     pub fn remove_node(&self, node_id: NodeId) -> bool {
+        if node_id == self.identity {
+            return false;
+        }
         let removed = self.nodes.write().unwrap().remove(&node_id).is_some();
         if removed {
             let _ = self.store.set_node_trust(&node_id, TrustState::Unknown);
             let _ = self.store.clear_pinned_endpoint(&node_id);
+            let _ = self.store.clear_peer_endpoints(&node_id);
         }
         removed
     }
 
     pub fn registry(&self) -> Arc<RwLock<ModelRegistry>> {
         Arc::clone(&self.registry)
+    }
+}
+
+fn link_result_from_metrics(
+    node_id: NodeId,
+    endpoint: SocketAddr,
+    m: &LinkMetrics,
+) -> LinkProbeResult {
+    LinkProbeResult {
+        peer_node_id: node_id,
+        latency_ms: m.rtt_ms.unwrap_or(0.0),
+        bandwidth_mbps: m.throughput_mbps.unwrap_or(0.0),
+        class: m.link_class,
+        error: m.last_error.clone(),
+        measured_at: m.last_measured_unix,
+        endpoint: Some(endpoint),
+        jitter_ms: m.jitter_ms,
+        packet_loss_ratio: Some(m.packet_loss_ratio),
+        connect_time_ms: m.connect_time_ms,
+        quality_score: Some(m.quality_score),
+        quality_tier: Some(m.quality_tier),
     }
 }
 
@@ -848,7 +1621,10 @@ fn unix_now() -> i64 {
 }
 
 fn host_name() -> String {
-    hostname::get().ok().and_then(|name| name.into_string().ok()).unwrap_or_default()
+    hostname::get()
+        .ok()
+        .and_then(|name| name.into_string().ok())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -863,7 +1639,6 @@ mod tests {
         let registry = Arc::new(RwLock::new(ModelRegistry::new()));
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(&dir.path().join("t.db")).unwrap());
-        // Keep the temp dir alive for the store.
         std::mem::forget(dir);
         SwarmControl::new(config, identity, scheduler, vram_broker, store, registry)
     }
@@ -882,6 +1657,9 @@ mod tests {
             inference_port: 1234,
             sig: format!("sig-{id}"),
             last_seen: Instant::now(),
+            source: DiscoverySource::UdpBroadcast,
+            interface: None,
+            network_type: NetworkType::Ethernet,
         }
     }
 
@@ -891,10 +1669,8 @@ mod tests {
         c.register_self("self".into(), "linux".into(), "x86_64".into(), 8080);
         let p = peer(2);
         let id = p.node_id;
-        // Discovery never implies trust, whatever the pairing settings.
         c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(p));
         assert!(c.schedulable_nodes().is_empty());
-        // Its inventory is visible in the registry regardless.
         assert!(c.registry().read().unwrap().get("llama-3.1-8b").is_some());
 
         c.set_trust(id, TrustState::Trusted);
@@ -902,7 +1678,6 @@ mod tests {
         c.set_connection_state(id, ConnectionState::Connected);
         let schedulable = c.schedulable_nodes();
         assert_eq!(schedulable[0].name, "peer");
-        // A later beacon from the same address must not reset the decision or the link.
         c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(peer(2)));
         assert_eq!(c.schedulable_nodes().len(), 1);
     }
@@ -913,7 +1688,6 @@ mod tests {
         let id = NodeId::from_bytes([2u8; 32]);
         c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(peer(2)));
         c.set_trust(id, TrustState::Trusted);
-        // Same store, fresh in-memory state: the beacon restores persisted trust.
         let config = Config::default();
         let c2 = SwarmControl::new(
             config,
@@ -940,7 +1714,6 @@ mod tests {
         assert_eq!(c.schedulable_nodes().len(), 1);
         c.set_trust(id, TrustState::Revoked);
         assert!(c.schedulable_nodes().is_empty());
-        // A valid-looking beacon from a revoked peer changes nothing.
         let mut again = peer(2);
         again.sig = "sig-2-revoked".into();
         c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(again));
@@ -965,7 +1738,7 @@ mod tests {
     #[test]
     fn trusted_self_is_not_schedulable_remote() {
         let c = test_control();
-        assert!(c.schedulable_nodes().is_empty()); // only self registered
+        assert!(c.schedulable_nodes().is_empty());
     }
 
     #[test]
@@ -1004,6 +1777,12 @@ mod tests {
                 class: crate::hardware::traits::LinkClass::GigE,
                 error: None,
                 measured_at: 1,
+                endpoint: None,
+                jitter_ms: None,
+                packet_loss_ratio: None,
+                connect_time_ms: None,
+                quality_score: None,
+                quality_tier: None,
             },
         );
         let mut again = peer(2);
@@ -1105,6 +1884,21 @@ mod tests {
     }
 
     #[test]
+    fn discovery_timeout_keeps_peer_online_when_tcp_heartbeat_is_recent() {
+        let c = test_control();
+        let id = NodeId::from_bytes([2u8; 32]);
+        c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(peer(2)));
+        c.set_trust(id, TrustState::Trusted);
+        c.heartbeat(id);
+        c.set_connection_state(id, ConnectionState::Connected);
+        c.handle_discovery_event(DiscoveryEvent::PeerLost(id));
+        let info = c.node_info(&id).unwrap();
+        assert!(info.online);
+        assert_eq!(info.connection_state, ConnectionState::Connected);
+        assert_eq!(c.schedulable_nodes().len(), 1);
+    }
+
+    #[test]
     fn operator_disconnect_stays_down_until_reconnect() {
         let c = test_control();
         let id = NodeId::from_bytes([2u8; 32]);
@@ -1133,7 +1927,6 @@ mod tests {
         c.set_connection_state(id, ConnectionState::Unavailable);
         assert_eq!(c.connection_state(&id), Some(ConnectionState::Unavailable));
 
-        // Unknown node returns None.
         assert_eq!(c.connection_state(&NodeId::from_bytes([99u8; 32])), None);
     }
 
@@ -1148,7 +1941,7 @@ mod tests {
         assert!(c.node_info(&id).is_some());
         assert!(c.remove_node(id));
         assert!(c.node_info(&id).is_none());
-        assert!(c.remove_node(id) == false, "second removal returns false");
+        assert!(!c.remove_node(id), "second removal returns false");
     }
 
     #[test]

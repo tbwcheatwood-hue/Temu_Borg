@@ -1,370 +1,409 @@
-# Temu Borg
+<p align="center">
+  <img src="assets/temu-borg.png" alt="Temu Borg emblem" width="112" />
+</p>
 
-**Temu Borg** is a LAN AI swarm orchestrator. Each machine running LM Studio also runs the `lm-swarm` daemon. Clients talk to one OpenAI-compatible gateway, and the daemon routes chat completions to a trusted node that has the model.
+<h1 align="center">Temu Borg</h1>
 
-The console below is the running UI at `http://127.0.0.1:5173/` on this machine. The top bar shows gateway status, CPU temperature, and each GPU on its own: temperature, fan percent, utilization, and used VRAM against that card's total. The RAM pill is measured system memory (`sysinfo`), with the LM Studio offload mode beside it (`gpu ratio` when `lms load --gpu` accepts an offload ratio). That RAM figure is not extra VRAM, and the two cards are not added together. A filled mark in the model list is a model LM Studio already has loaded. Settings holds the gateway key and the admin key. Chat uses the gateway key. Nodes, roles, and scheduling use the admin key.
+<p align="center">
+  <strong>LM Studio Native LAN AI Swarm Orchestrator, Multi-Path Peer Mesh &amp; OpenAI-Compatible Gateway</strong>
+</p>
+
+<p align="center">
+  Discover authorized machines automatically across Ethernet, Wi-Fi, IPv4, IPv6, and mDNS — monitor real link quality in real time, broker per-GPU VRAM safely, and route OpenAI-compatible inference and multi-agent workflows across your LAN without cloud dependencies.
+</p>
+
+---
+
+## Table of Contents
+
+- [Visual Tour & Live Console](#visual-tour--live-console)
+- [System Architecture](#system-architecture)
+- [Multi-Protocol LAN Discovery & Multi-Path Connectivity](#multi-protocol-lan-discovery--multi-path-connectivity)
+- [Link Quality Monitoring & Availability States](#link-quality-monitoring--availability-states)
+- [Scheduling, Per-GPU VRAM Brokering & Orchestrator](#scheduling-per-gpu-vram-brokering--orchestrator)
+- [Security Model](#security-model)
+- [Quick Start & Installation](#quick-start--installation)
+- [Configuration Reference](#configuration-reference)
+- [API Reference](#api-reference)
+- [Testing & Verification](#testing--verification)
+- [Directory Structure](#directory-structure)
+- [Known Limitations](#known-limitations)
+- [Roadmap](#roadmap)
+- [License](#license)
+
+---
+
+## Visual Tour & Live Console
+
+Every machine running LM Studio runs the `lm-swarm` Rust daemon (`daemon/`). Clients connect to one OpenAI-compatible gateway (`:8080/v1`), while the Vite + React operator console (`frontend/`, `:5173`) streams real-time hardware thermals, per-GPU VRAM, link quality, and orchestrated workflows.
+
+### Operator Console (Desktop & Responsive Narrow View)
+
+The top bar displays gateway health, CPU temperature/fan speed (`k10temp` / `coretemp` / `hwmon`), each GPU individually (temperature, fan percent, utilization, and used vs. total VRAM), and measured system RAM (`sysinfo`) alongside LM Studio's GPU offload mode (`gpu ratio` when `lms load --gpu` supports an offload ratio). Cards are never summed into one pool, and missing sensors stay blank rather than invented.
 
 ![Temu Borg console on a wide window, with per-GPU VRAM, measured RAM, run mode, and agent tools](docs/images/ui-desktop.png)
 
-The same screen stacks when the window is narrow. Each GPU and the RAM line wrap onto their own row.
+When resized to a narrow window, the telemetry header, GPU cards, and control panes reflow cleanly into stacked rows:
 
 ![Temu Borg console on a narrow window](docs/images/ui-narrow.png)
 
-Run mode is `automatic`, `direct`, `swarm`, `consensus`, or `resource-saver`. Agent tools can be on in every mode. Direct calls `POST /v1/agent/completions`. The other modes call `POST /orchestrator/tasks`, and tool-capable roles use that same loop. A reply that names a workspace QR file is drawn in the chat, on a white square, from `GET /v1/workspace/qr-<hex>.png`.
+### Swarm Node Overview & Telemetry Dashboard
+
+The console monitors discovered and trusted peers, connection state, link class/quality, model load state, role assignments, and scheduling profiles (`performance-first`, `lowest-latency`, `balanced`, `vram-conservation`, `model-affinity`, `manual`):
+
+![Swarm node and telemetry dashboard](docs/images/dashboard.png)
+
+### Agent Tools, Sandboxed Execution & Inline Artifacts
+
+Run modes include `automatic`, `direct`, `swarm`, `consensus`, and `resource-saver`. Direct mode with tools calls `POST /v1/agent/completions`, while orchestrated modes call `POST /orchestrator/tasks` with shared sandboxed tool loops (Bubblewrap jail + stdio/HTTP MCP servers). Verified workspace artifacts (such as generated QR PNGs from `GET /v1/workspace/qr-<hex>.png`) render directly beneath the assistant message:
 
 ![A QR request in the chat. The reply names the PNG, and the picture is shown under it.](docs/images/chat-qr.png)
 
+### Safe VRAM Brokering & Refusal Transparency
+
+Before proxying an inference request, the target node's `VramBroker` checks per-GPU free VRAM minus `vram.safety_margin_bytes`. Idle models can be evicted safely, active serving models are never interrupted, and models that exceed safe GPU + measured RAM headroom produce an explicit refusal rather than crashing LM Studio:
+
+![Explicit VRAM broker refusal when a model exceeds safe GPU/memory headroom](docs/images/broker-refusal.png)
+
+---
+
+## System Architecture
+
+![Temu Borg Architecture Overview](docs/images/architecture-overview.svg)
+
+Temu Borg cleanly separates four cooperating planes inside `lm-swarm-daemon`:
+
+1. **Control Plane ([`control/swarm.rs`](daemon/src/control/swarm.rs))**: Multi-protocol discovery, Ed25519 identity & trust management, multi-path endpoint registry (`1 NodeId -> N PeerEndpoints`), concurrent heartbeat monitoring, weighted scheduling (`control/scheduler.rs`), per-node VRAM brokering (`control/vram_broker.rs`), and SQLite WAL persistence (`store.rs`).
+2. **Data Plane ([`data/gateway.rs`](daemon/src/data/gateway.rs), [`data/routing.rs`](daemon/src/data/routing.rs), [`data/streaming.rs`](daemon/src/data/streaming.rs))**: OpenAI-compatible `/v1/chat/completions`, `/v1/embeddings`, and `/v1/models` endpoints, SSE pass-through streaming, per-IP token-bucket rate limiting, and connection-phase-only failover across backup peer endpoints.
+3. **Orchestrator & Tools ([`orchestrator/`](daemon/src/orchestrator/mod.rs), [`tools/`](daemon/src/tools/mod.rs), [`mcp/`](daemon/src/mcp/mod.rs))**: DAG task planning, per-GPU admission control, multi-judge consensus, autonomous circuit breakers (thermal, RAM pressure, token/turn/repetition budgets, and per-node network availability), plus sandboxed agent tools and MCP integration.
+4. **Integrated IDE & Telemetry ([`ide/`](daemon/src/ide/mod.rs), [`telemetry.rs`](daemon/src/telemetry.rs))**: Jailed workspace file explorer/editor, admin-authenticated PTY terminal WebSocket, and non-blocking WebSocket `/telemetry` fan-out.
+
+---
+
+## Multi-Protocol LAN Discovery & Multi-Path Connectivity
+
+![Multi-Protocol LAN Discovery and Multi-Path Failover](docs/images/multipath-discovery.svg)
+
+Temu Borg treats each physical computer as **one logical `NodeId`** (`SHA-256(Ed25519 public key)`) capable of advertising and maintaining **multiple independently monitored network endpoints** (Ethernet, Wi-Fi, IPv4, IPv6, routed LAN).
+
+### Discovery Protocols
+
+| Protocol | Module | Behavior & Resilience |
+|---|---|---|
+| **UDP Subnet Broadcast** | [`discovery/beacon.rs`](daemon/src/discovery/beacon.rs) | Enumerates active local interfaces via `libc::getifaddrs`, classifies adapters (`Ethernet`, `Wifi`, `Loopback`, `Virtual`, `RoutedLan`), skips virtual/loopback NICs, and sends signed beacons to every eligible directed subnet broadcast plus `255.255.255.255`. |
+| **IPv4 & IPv6 Multicast** | [`discovery/beacon.rs`](daemon/src/discovery/beacon.rs) | Joins `discovery.multicast_v4_addr` (`239.255.91.1`, TTL=1) per eligible IPv4 interface and sends via `IP_MULTICAST_IF` per adapter; binds IPv6 (`IPV6_V6ONLY`, HOPS=1) to `discovery.multicast_v6_addr` (`ff02::9101`) per interface index when IPv6 is enabled. |
+| **mDNS / DNS-SD** | [`discovery/mdns.rs`](daemon/src/discovery/mdns.rs) | Optional `_lm-swarm._tcp.local.` advertisement & browse (`discovery.mdns = true`). Refreshes TXT beacons every 45s before the 120s replay window expires, falls back to `fetch=1` + `GET /api/node/identity` when model lists exceed TXT size limits, handles `ServiceRemoved` per endpoint, and shuts down cleanly. |
+| **Manual Peers & Direct API** | [`lib.rs`](daemon/src/lib.rs), [`data/gateway.rs`](daemon/src/data/gateway.rs) | Periodic refresh of `discovery.manual_peers` (`ip:port`, IPv4 or `[ipv6]:port`) and operator `POST /api/nodes/add` / `POST /api/nodes/{id}/endpoints` against `GET /api/node/identity`. |
+| **ARP Neighbor Awareness** | [`discovery/interfaces.rs`](daemon/src/discovery/interfaces.rs) | Optional read-only `/proc/net/arp` awareness (`discovery.enable_arp_awareness = true`) exposed in `GET /api/network/diagnostics`, strictly filtered by `SubnetFilter`. Never implies authorization. |
+
+### Resilient Supervisors & Multi-Path Mechanics
+- **Automatic Recovery**: `run_udp_supervisor` and `run_mdns_supervisor` wrap discovery loops with bounded exponential backoff (`1s -> 2s -> 4s -> 8s -> 16s -> 30s`) so port conflicts or transient interface outages never crash the daemon.
+- **No Duplicate Nodes**: Discovering the same peer simultaneously over Ethernet, Wi-Fi, IPv4, IPv6, or mDNS updates endpoints under one `NodeInfo` (`MAX_PEERS = 256`, `MAX_ENDPOINTS_PER_PEER = 8`) and persists verified paths in SQLite (`peer_endpoints`).
+- **UDP Timeout Tolerance**: If UDP beacons temporarily drop while TCP `/api/node/status` heartbeats remain healthy, the peer stays `Connected` and schedulable.
+- **DHCP & New-Interface Transitions**: Unverified address changes on trusted peers are held as `Candidate` (`pending_address`) until verified cryptographically via signed `/api/node/status` or explicit operator acceptance (`reconnect` / `POST /api/nodes/{id}/endpoints`).
+- **Hysteresis & Safe Failover**: `select_best_route` ([`link/multipath.rs`](daemon/src/link/multipath.rs)) enforces a configurable cooldown (`route_switch_cooldown_secs`, default `15s`) and score margin (`route_hysteresis_margin`, default `0.12`) to prevent flapping, while immediately triggering emergency failover if the active path fails 2 probes or drops below threshold. Data-plane proxying retries backup endpoints **strictly on TCP connect failure** (`e.is_connect()`), guaranteeing zero duplicate request execution once any request connects.
+
+---
+
+## Link Quality Monitoring & Availability States
+
+![Continuous Link Quality Monitoring and Peer Availability Lifecycle](docs/images/link-quality-lifecycle.svg)
+
+Every endpoint maintains an independent 32-sample sliding window ([`EndpointQualityTracker`](daemon/src/link/quality.rs)) fed by concurrent [`HeartbeatMonitor`](daemon/src/control/heartbeat_monitor.rs) checks and non-blocking [`TcpLinkProber`](daemon/src/link/probe.rs) measurements:
+
+- **Observed Metrics**: Median / min / max RTT (`ms`), mean-difference jitter (`ms`), packet loss ratio (`0.0..=1.0`), TCP connect time, signed heartbeat RTT, 1 MiB `/api/node/probe` upload throughput (`Mbps`), availability ratio, and flap-penalized stability score. Unmeasured dimensions are omitted from scoring — never fabricated.
+- **Link Quality Tiers (`LinkQualityTier`)**:
+  - `excellent`: `quality_score >= 0.85`, `rtt <= 5 ms`, `loss <= 1%`, `jitter <= 2 ms`
+  - `good`: `quality_score >= 0.65`, `rtt <= 25 ms`, `loss <= 5%`, `jitter <= 10 ms`
+  - `fair`: `quality_score >= 0.40`, `rtt <= 100 ms`, `loss <= 15%`
+  - `poor`: active link with elevated latency, jitter, or packet loss
+  - `unavailable`: unmeasured (`sample_count == 0`), `>= 3` consecutive failures, or `>= 80%` loss
+- **Granular Swarm Availability (`PeerAvailability`)**:
+  - `healthy` · `failover_active` (running on verified backup path) · `degraded` · `temporarily_unreachable` (1–2 missed probes, not prematurely evicted) · `not_accepting_workloads` (connected but paused via `POST /api/nodes/{id}/workloads`) · `unavailable` (suspended or `>= 3` failures; trips `node:<id>` orchestrator breaker).
+
+---
+
+## Scheduling, Per-GPU VRAM Brokering & Orchestrator
+
+The scheduler ([`control/scheduler.rs`](daemon/src/control/scheduler.rs)) scores trusted, execution-ready nodes across model load state, free VRAM, VRAM fit, active queue depth, GPU utilization, historical tokens/sec, node health, measured RTT, jitter, packet loss, throughput, composite link quality, CPU utilization, GPU temperature, and manual priority:
+
+| Profile | Bias |
+|---|---|
+| `performance-first` | Throughput, link bandwidth, free VRAM, and GPU load |
+| `lowest-latency` | Measured link RTT/quality and already-loaded models |
+| `balanced` | Throughput, link quality, health, and hardware samples together |
+| `vram-conservation` | Free VRAM and model fit ahead of speed |
+| `model-affinity` | Keep requests on the node where the model is already hot |
+| `manual` | Operator weights in `scheduling.manual_priorities` |
+
+- **Per-GPU Admission & VRAM Broker**: `vram.safety_margin_bytes` (default `2 GiB`) is enforced per card. Idle models may be unloaded (`lms unload`), active models are protected, and system RAM offload (`lms load --gpu <ratio>`) is used only when `sysinfo` measures enough free RAM above `vram.ram_reserve_bytes`.
+- **Orchestrator**: In `automatic` mode, simple prompts stay on the fast direct streaming path; multi-step prompts, `swarm/orchestrate`, or explicit modes (`swarm`, `consensus`, `resource-saver`) run a DAG with judge consensus, per-GPU budgets, and circuit breakers. See [`docs/ORCHESTRATOR.md`](docs/ORCHESTRATOR.md) and [`docs/TOOLS.md`](docs/TOOLS.md).
+
+---
+
+## Security Model
+
+- **Discovery != Trust**: Receiving a valid signed UDP/mDNS beacon never authorizes a peer to execute workloads or call node lifecycle routes. Peers stay `unknown` until explicitly approved via `POST /api/nodes/{id}/trust`, `POST /api/nodes/{id}/connect`, or `auth.trusted_nodes`. `revoked` peers are dropped and ignored across restarts.
+- **Cryptographic Identity**: Every node owns an Ed25519 keypair (`NodeId = SHA-256(pub_key)`). Beacons carry a signature and timestamp (`<= 120s` skew, replay-cached). Node-to-node API requests carry Ed25519 signatures over method, path, SHA-256 body hash, timestamp (`<= 60s`), and nonce.
+- **Observed Address Wins**: Beacons contain no IP field; peers always record the packet/socket source IP and ignore unverified IP changes on trusted nodes until verified.
+- **Pre-Parse Flood & Boundary Guards**: UDP discovery drops packets `> 16 KiB`, unauthorized subnets (`SubnetFilter`, blocking public/Teredo/6to4 IPs unless explicitly configured), and per-IP floods (`max_packets_per_sec_per_ip`) **before** JSON parsing or signature verification. API keys and secrets are never emitted in discovery beacons.
+- **Gateway Transport & Auth Separation**: Separate `gateway_api_key` (`/v1`, `/orchestrator`, `/telemetry`) and `admin_api_key` (`/api/*`, `/ide/*`). Non-loopback binds refuse to start without TLS (`gateway.tls_cert` + `gateway.tls_key`) unless `gateway.allow_plaintext_lan = true`. See [`docs/SECURITY.md`](docs/SECURITY.md).
+
+---
+
+## Quick Start & Installation
+
+### 1. Build the Daemon & Frontend
+
 ```bash
-curl http://localhost:8080/health
-curl http://localhost:8080/v1/models
-curl -N http://localhost:8080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"model":"<model-id>","messages":[{"role":"user","content":"hello"}],"stream":true}'
-```
-
-Continue, Cline, Open WebUI, and the Python `openai` SDK work with `base_url="http://<swarm-ip>:8080/v1"`. When `auth.enabled` is true, send `auth.gateway_api_key` as the bearer token.
-
-Linux is the tested install path. Windows needs the Windows SDK (or `lld-link` plus the SDK libraries) and a [WinSW](https://github.com/winsw/winsw/releases) binary named `winsw.exe` next to `services/windows/install-lm-swarm.ps1`. The script stops if either `winsw.exe` or `lm-swarm.exe` is missing. macOS uses the launchd plist installed by `services/install.sh`; the binary and config must already exist at the paths in that plist.
-
----
-
-## What it does
-
-Every machine runs `lm-swarm`. Each daemon:
-
-1. **Detects** local LM Studio (`lms` on `PATH`, REST API on `127.0.0.1:1234`). A node with no `lms` still serves as a gateway for peers.
-2. **Discovers** peers with a signed UDP beacon on `discovery.broadcast_port` (default `9101`, every 5s). The source address of the packet is the peer address. A discovered peer stays `unknown` until an operator marks it `trusted`.
-3. **Samples** local CPU, RAM, CPU temperature, GPU temperature, and GPU fan speed on `hardware.telemetry_interval_ms` (default 1s), refreshes the local model list every 5s, and publishes those samples on WebSocket `/telemetry`. Peer VRAM on that stream comes from signed beacons. A beacon does not carry utilization, temperature, or fan speed. A sensor this machine does not expose stays absent.
-4. **Schedules** `/v1/chat/completions` onto a trusted node that actually has the requested model. Scoring uses VRAM, load state, health, GPU and CPU samples, and manual priority.
-5. **Brokers VRAM** on the node that will serve the request. Idle models can be unloaded. A model with in-flight requests is not unloaded.
-6. **Serves** `http://<swarm-ip>:8080/v1` and proxies the completion, including SSE streams, to that node's LM Studio.
-7. **Plans** a workflow when a task needs one. Automatic mode leaves a short chat on the streaming path. Swarm, consensus, and resource-saver modes use the orchestrator. Each GPU is scheduled on its own VRAM, temperature, and load. A model that is already loaded is admitted without reserving its weights a second time. See `docs/ORCHESTRATOR.md`.
-8. **Runs tools** on this machine when agent tools are on. Direct mode and orchestrated roles that are allowed to call tools share `daemon/src/tools/agent.rs`. Judges read the tool results and do not call tools. A task that requires a file or a QR code is not complete on a prose claim. See `docs/TOOLS.md`.
-
-Beacons are signed with the node's Ed25519 key. The node id is SHA-256 of the public key. Node-to-node load and unload calls are signed too. Discovery does not grant trust.
-
----
-
-## Architecture
-
-```mermaid
-flowchart TB
-    subgraph Client["Clients"]
-        C1[Chat completions]
-        C2[Models list]
-    end
-
-    subgraph Gateway["Gateway :8080"]
-        G1["/v1 chat + models"]
-        G2[Router]
-        G3["/api/nodes trust"]
-    end
-
-    subgraph NodeA["This node"]
-        A1[lms load / unload]
-        A2["LM Studio :1234/v1"]
-        A3[Hardware sample]
-    end
-
-    subgraph NodeB["Trusted peer"]
-        B1[lms load / unload]
-        B2["LM Studio :1234/v1"]
-    end
-
-    subgraph Swarm["UDP beacon :9101"]
-        S1[Signed identity]
-        S2[Trust store]
-        S3[Scheduler]
-    end
-
-    C1 --> Gateway
-    C2 --> Gateway
-    Gateway --> G2
-    G2 -->|local| NodeA
-    G2 -->|signed node API| NodeB
-    NodeA -.->|beacon| Swarm
-    NodeB -.->|beacon| Swarm
-```
-
-The control plane (discovery, trust, scheduling, VRAM decisions, SQLite) does not run inference. The data plane forwards a normal chat body to LM Studio and relays the response, including fields the gateway does not interpret (`tools`, images, `response_format`). A request with `"agent": true`, or `POST /v1/agent/completions`, runs the local tool loop instead. Orchestrated roles that run tools call that same loop. See `docs/TOOLS.md`.
-
----
-
-## Frontend
-
-The Vite + React UI (`frontend/`, dev server on `:5173`) proxies `/v1`, `/api`, `/health`, `/orchestrator`, and `/telemetry` to `127.0.0.1:8080`. The top bar shows gateway status, this machine's CPU temperature and fan, each GPU's temperature, fan, utilization, and VRAM, measured free RAM against total RAM, and a Settings button. CPU temperature is `k10temp` Tctl or `coretemp` Package id 0. CPU fan speed is RPM only when a hwmon label names the CPU fan. GPU fan speed is the percent `nvidia-smi` reports, not RPM. A missing sensor is left blank. RAM comes from `sysinfo` available memory. The label next to it is `gpu ratio` when LM Studio's `lms load --gpu` is an offload ratio, and it is omitted when that flag was not found. Settings holds the endpoint, the node id, the gateway key, and the admin key.
-
-The page shows the model list, a run-mode select, an agent-tools switch, and the chat. Direct mode with tools calls `POST /v1/agent/completions` and shows each tool request, its status, and its result. Automatic, swarm, consensus, and resource-saver call `POST /orchestrator/tasks` and list each role's state. With tools on, those roles that are allowed to call tools use the same loop, and the stage list shows each call. A chat message that contains `qr-<hex>.png` loads that file from `GET /v1/workspace/<name>` and draws it on white. The backend select (swarm, Ollama, or a configured OpenAI-compatible server) and the protocol select (auto, native, or assisted) are on the Direct path. Node trust and revoke, a pending address move, VRAM and link class, role assignment, and the six scheduling profiles stay on the side. VRAM conservation stays on screen next to the hardware weights of the profile the next chat uses. Choosing a profile saves it, and the next start keeps that choice ahead of `scheduling.profile`. `launch.sh` starts the user service if it is down, starts the dev server if port 5173 is closed, and opens the console.
-
----
-
-## Quick start
-
-### Build
-
-```bash
+# Build optimized release binary
 cargo build --release
+
+# Build frontend production bundle (optional for dev; required for preview/static)
+cd frontend
+npm install
+npm run build
+cd ..
 ```
 
-### Config
+### 2. Initialize Config & Run Manually
 
 ```bash
 ./target/release/lm-swarm --init-config lm-swarm.toml
 ./target/release/lm-swarm --config lm-swarm.toml
 ```
 
-The process refuses to start when the config file is missing. `lm-swarm.toml` holds API keys when you set them, and it is gitignored.
-
-### Check
+Verify the running daemon:
 
 ```bash
-curl http://localhost:8080/health
-# status, service, endpoint, node_id, and thermal
-# thermal.cpu_temperature_c, thermal.cpu_fan_rpm, thermal.gpus[].temperature_c, thermal.gpus[].fan_speed_percent
-
-curl http://localhost:8080/v1/models
-# {"data":[...],"object":"list"}
+curl http://127.0.0.1:8080/health
+curl http://127.0.0.1:8080/v1/models -H "Authorization: Bearer <gateway_api_key>"
 ```
 
-### Frontend
+### 3. Install as a Service
 
 ```bash
-cd frontend
-npm install
-npm run dev      # :5173, proxies to :8080
-npm run build
-```
-
-### Linux service
-
-From the repo root, after `cargo build --release`:
-
-```bash
-# current user, so the daemon can see that user's lms
+# Linux (current user systemd service — sees desktop user's `lms` CLI & LM Studio)
 services/install.sh --user --config lm-swarm.toml
 
-# system unit as user lm-swarm, binary in /opt/lm-swarm (needs sudo)
+# Linux (system-wide systemd service as `lm-swarm` user, binary in /opt/lm-swarm)
 services/install.sh
+
+# Desktop console launcher (starts daemon + Vite UI and opens browser)
+./launch.sh
 ```
 
-`--user` is the right choice when LM Studio is installed for a desktop user. The system unit only finds `lms` if it is on the system `PATH` (for example `/usr/local/bin`).
+- **macOS**: `services/install.sh` installs the launchd plist (`services/macos/io.lmswarm.node.plist`).
+- **Windows**: Requires MSVC linker + Windows SDK `.lib` files (or `lld-link` + SDK) and [WinSW](https://github.com/winsw/winsw/releases) (`winsw.exe`) alongside `services/windows/install-lm-swarm.ps1`.
+
+### 4. Connect Clients (OpenAI SDK / Continue / Cline / Open WebUI)
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://<swarm-ip>:8080/v1",
+    api_key="<gateway_api_key>",
+)
+resp = client.chat.completions.create(
+    model="swarm/coder",  # or any discovered model id
+    messages=[{"role": "user", "content": "hello"}],
+    stream=True,
+)
+```
 
 ---
 
-## Configuration
+## Configuration Reference
 
-`lm-swarm --init-config` writes this shape. Keys from older notes that this daemon does not read: `listen_addr`, `require_pairing`, `reserve_bytes`, `bind_interface`, and a `[telemetry]` table. `manual_peers` lives under `[discovery]`, not `[node]`.
+`lm-swarm --init-config lm-swarm.toml` writes a private (`0600`) config with generated API keys. Missing keys added in newer releases automatically fall back to defaults (preserving compatibility with existing configs). See [`docs/CONFIG.md`](docs/CONFIG.md) for all sections (`[tools]`, `[orchestrator]`, `[ide]`).
 
 ```toml
 [node]
 name = "lm-swarm-node"
-data_dir = null                    # default: the user data dir / lm-swarm
-                                   # CLI --data-dir overrides this
-inference_port = 1234              # local LM Studio port advertised to peers
+data_dir = null                         # CLI --data-dir overrides this
+inference_port = 1234                   # local LM Studio port advertised to peers
 
 [gateway]
-bind_addr = "127.0.0.1:8080"      # loopback until you choose a LAN address
+bind_addr = "127.0.0.1:8080"            # loopback until you choose a LAN address
 request_timeout_secs = 300
-max_request_body_bytes = 16777216  # 16 MiB
-rate_limit_rps = 0                 # 0 disables the /v1 per-IP limiter
-tls_cert = null                    # both empty: plaintext
-tls_key = null                     # both set to readable PEM files: HTTPS
-allow_plaintext_lan = false       # set true to bind a LAN address without TLS
+max_request_body_bytes = 16777216       # 16 MiB
+rate_limit_rps = 0                      # 0 disables /v1 per-IP limiter
+tls_cert = null
+tls_key = null
+allow_plaintext_lan = false             # required to bind non-loopback without TLS
 
 [discovery]
 enabled = true
-broadcast_port = 9101
+broadcast_port = 9101                   # UDP discovery port (not gateway port)
 broadcast_interval_secs = 5
 peer_timeout_secs = 30
 probe_timeout_ms = 3000
-mdns = false
-manual_peers = []                  # ["10.0.0.5:8080"] peer gateway ip:port
+mdns = false                            # _lm-swarm._tcp.local.
+manual_peers = []                       # ["10.0.0.5:8080", "[fd00::5]:8080"]
+multicast = true                        # IPv4 + IPv6 multicast alongside subnet broadcasts
+multicast_v4_addr = "239.255.91.1"
+multicast_v6_addr = "ff02::9101"
+ipv6 = true
+allowed_interfaces = []                 # empty = all non-virtual LAN interfaces
+allowed_subnets = []                    # empty = private / link-local / loopback only
+allow_non_private = false
+max_packets_per_sec_per_ip = 20         # 0 disables UDP flood rate limiter
+link_probe_interval_secs = 60
+route_switch_cooldown_secs = 15
+route_hysteresis_margin = 0.12
+enable_arp_awareness = false            # read-only /proc/net/arp in diagnostics
 
 [scheduling]
-profile = "balanced"               # performance-first | lowest-latency | balanced
-                                   # vram-conservation | model-affinity | manual
+profile = "balanced"                    # performance-first | lowest-latency | balanced
+                                        # vram-conservation | model-affinity | manual
 concurrency_limit_per_node = 4
 excluded_nodes = []
-manual_priorities = []             # [{ node_id = "<64 hex>", priority = 5 }]
+manual_priorities = []                  # [{ node_id = "<64 hex>", priority = 5 }]
 
 [vram]
-safety_margin_bytes = 2147483648   # 2 GiB
+safety_margin_bytes = 2147483648        # 2 GiB
 load_timeout_secs = 300
 unload_timeout_secs = 120
-ram_reserve_bytes = 0              # 0 means 2 GiB left for the OS
+ram_reserve_bytes = 0                   # 0 leaves 2 GiB for the OS
 
 [auth]
 enabled = true
 gateway_api_key = "<generated>"
 admin_api_key = "<generated>"
-trusted_nodes = []                 # node ids treated as already trusted
+trusted_nodes = []
 
 [hardware]
 telemetry_interval_ms = 1000
 
 [llama]
-enabled = false                    # optional llama.cpp backend, not LM Studio
+enabled = false                         # optional llama.cpp backend, not LM Studio
 rpc_port = 0
 listen_port = 18080
 draft_model = null
-model_dir = null                   # required existing directory when llama.enabled is true
+model_dir = null                        # required existing directory when enabled = true
 ```
-
-`--init-config` generates the two API keys, turns auth on, binds the gateway to loopback, and writes the file mode `0600`. `inference_port` is the local LM Studio port advertised to peers. A missing `[tools]` or `[orchestrator]` table keeps the defaults in `docs/CONFIG.md`. `vram.ram_reserve_bytes` of 0 means 2 GiB of system RAM is left for the OS.
-
-Startup validation rejects an empty node name, a zero safety margin, a zero peer timeout, a zero broadcast interval while discovery is on, a zero telemetry interval, a zero request timeout, a zero probe timeout, a manual peer that is not `ip:port`, TLS config with only one path or a missing file, a non-loopback bind without TLS unless `gateway.allow_plaintext_lan` is true, `auth.enabled` with an empty gateway or admin key, and `llama.enabled` without an existing `llama.model_dir`. The gateway key and the admin key are separate: `/v1` and `/telemetry` take the gateway key, and `/api/nodes`, `/api/roles`, and `/api/scheduling` take the admin key.
 
 ---
 
-## API
+## API Reference
+
+See [`docs/API.md`](docs/API.md) for full request/response schemas.
 
 | Endpoint | Method | Auth | Description |
 |---|---|---|---|
-| `/health` | GET | none | `{ status, service, endpoint, node_id, thermal }`. `thermal` is this node's CPU temperature, CPU fan RPM, and each GPU's temperature and fan percent. Missing sensors are null |
-| `/v1/models` | GET | gateway key when auth is on | Models in the registry. Each entry has `id`, `loaded`, `node`, `local` |
-| `/v1/chat/completions` | POST | gateway key when auth is on | Routed chat completion. `stream: true` returns SSE. `"agent": true` runs the local tool loop |
-| `/v1/agent/completions` | POST | gateway key when auth is on | The interactive tool loop. SSE events include tool requests, results, and text |
-| `/v1/workspace/{name}` | GET | gateway key when auth is on | A workspace QR image. The name must be `qr-<hex>.png`. Anything else is 404 |
-| `/v1/embeddings` | POST | gateway key when auth is on | Proxied embeddings. The daemon does not invent vectors |
-| `/orchestrator/status` | GET | gateway key when auth is on | Workflow counts and measured RAM. `memory.source` is `sysinfo` or `unmeasured` |
-| `/orchestrator/tasks` | POST | gateway key when auth is on | Start a workflow. `tools: true` lets tool-capable roles call the agent loop |
-| `/orchestrator/tasks/{id}` | GET | gateway key when auth is on | Workflow state, node tool evidence, and `final_text` |
-| `/api/nodes` | GET | admin key when auth is on | Known nodes, including VRAM and link class when measured |
-| `/api/nodes/{node_id}/trust` | POST | admin key when auth is on | Body `{ "trust": "trusted" }` or `"revoked"` |
-| `/api/roles` | POST | admin key when auth is on | Body `{ "role": "coder", "model": "<model id>" }` |
-| `/api/roles/{role}` | DELETE | admin key when auth is on | Clears that role |
-| `/api/scheduling` | GET | admin key when auth is on | `{ active, profiles }`. Each profile has `id`, `label`, `summary`, and hardware weights |
-| `/api/scheduling` | POST | admin key when auth is on | Body `{ "profile": "vram-conservation" }`. Unknown names are 400. The choice is stored and used on the next start |
-| `/telemetry` | WS | first text frame `{"api_key":"<gateway key>"}` when auth is on | `{ node_id, timestamp, hardware, link?, inference? }` |
-| `/api/node/identity` | GET | signed beacon, no key | Beacon manual peers and mDNS verify |
-| `/api/node/trust` | GET | signed node request | Whether this node trusts the caller |
-| `/api/node/status` | GET | signed node request | Loaded models and VRAM on this node |
-| `/api/node/models` | GET | signed node request | Model ids and sizes from local `lms` |
-| `/api/node/models/load` | POST | signed node request | Load a model, evicting only idle residents |
-| `/api/node/models/unload` | POST | signed node request | Unload a model that is not serving |
-
-With auth enabled, `/v1` and `/telemetry` accept the gateway key. `/api/nodes`, `/api/roles`, and `/api/scheduling` accept only the admin key. `/health` stays open.
-
-`model` may be a model id, or `swarm/<role>` after `POST /api/roles` tags a model with that role. A `.gguf` path is served by llama.cpp only when `llama.enabled` is true, the file is inside `llama.model_dir`, and `llama-server` is installed. Otherwise the request stays on LM Studio. A second model restarts `llama-server` instead of reusing the first process.
-
-There is no patch-bay UI. A normal chat completion forwards a client `tools` array to LM Studio and does not run those calls. The daemon runs tools only on the agent path (`"agent": true`, `POST /v1/agent/completions`, or an orchestrated role with tools enabled). It does not advertise a tool-calling or vision capability flag.
+| `/health` | `GET` | none | Node health, `node_id`, and local CPU/GPU thermals |
+| `/v1/models` | `GET` | gateway key | Merged local + trusted peer model inventory |
+| `/v1/chat/completions` | `POST` | gateway key | Routed chat completion (streaming SSE, tool harness, or orchestration) |
+| `/v1/agent/completions` | `POST` | gateway key | Server-side sandboxed agent tool loop |
+| `/v1/workspace/{name}` | `GET` | gateway key | Generated workspace PNG artifact (`qr-<hex>.png`) |
+| `/v1/embeddings` | `POST` | gateway key | Proxied embeddings with connect-phase failover |
+| `/orchestrator/status` | `GET` | gateway key | Active workflows, agents, consensus, GPU admission, circuit breakers |
+| `/orchestrator/tasks` | `POST` / `GET` | gateway key | Submit or inspect multi-agent DAG workflows |
+| `/api/nodes` | `GET` | admin key | Logical peers with `availability`, `active_endpoint`, `link_quality`, `endpoints`, GPUs, and models |
+| `/api/nodes/add` | `POST` | admin key | Add a peer manually via `{"address": "ip:port"}` |
+| `/api/nodes/{id}` | `GET` / `DELETE` | admin key | Inspect or remove a peer and its persisted endpoints |
+| `/api/nodes/{id}/trust` | `POST` | admin key | Set `{"trust": "trusted" \| "revoked"}` (plus optional `accept_move`) |
+| `/api/nodes/{id}/connect` | `POST` | admin key | Trust (if needed) and probe peer immediately |
+| `/api/nodes/{id}/disconnect` | `POST` | admin key | Suspend routing to peer without revoking trust |
+| `/api/nodes/{id}/reconnect` | `POST` | admin key | Resume peer, verify pending move, and re-probe |
+| `/api/nodes/{id}/endpoints` | `POST` | admin key | Verify and attach an additional multi-path endpoint to an existing peer |
+| `/api/nodes/{id}/workloads` | `POST` | admin key | Toggle `{"accepting_workloads": true \| false}` |
+| `/api/network/diagnostics` | `GET` | admin key | Local adapters, UDP/multicast/IPv6/mDNS diagnostics, ARP cache, and peer path summary |
+| `/api/roles` / `/api/roles/{role}` | `POST` / `DELETE` | admin key | Persist `swarm/<role>` model assignments |
+| `/api/scheduling` | `GET` / `POST` | admin key | Read or switch active scheduling profile |
+| `/telemetry` | `WS` | first-frame `{"api_key":...}` | Real-time hardware + link-quality telemetry stream |
+| `/api/node/identity` | `GET` | signed payload | Unauthenticated signed beacon for manual/mDNS verification |
+| `/api/node/probe` | `POST` | rate-limited sink | 1 MiB bandwidth probe sink (`2 rps/IP`) |
+| `/api/node/{trust,status,models,models/load,models/unload}` | `GET` / `POST` | Ed25519 node sig | Signed peer-to-peer trust, status, and VRAM lifecycle routes |
 
 ---
 
-## Scheduling and VRAM
+## Testing & Verification
 
-The scheduler scores: model already loaded, free VRAM, whether the model fits, queue depth, GPU utilization, historical tokens/sec, health, measured latency, bandwidth, CPU, temperature, and manual priority. A node at `concurrency_limit_per_node` is left out. Latency is left out of the score until a probe has measured it. The console shows every profile. VRAM conservation is always listed beside the hardware weights of the active profile. `POST /api/scheduling` switches the live profile and stores it, so a restart keeps that choice ahead of the `scheduling.profile` default.
+```bash
+# Run full Rust unit + integration test suite (247 tests)
+cargo test --no-fail-fast
 
-| Profile | Bias |
-|---|---|
-| `performance-first` | Throughput, then free VRAM and GPU use |
-| `lowest-latency` | Measured link latency, and a model that is already loaded |
-| `balanced` | Throughput, latency, health, and the hardware samples |
-| `vram-conservation` | Free VRAM and a model that fits, ahead of speed |
-| `model-affinity` | Keep a model on the node that already has it loaded |
-| `manual` | Operator priorities in `manual_priorities` |
+# Build release daemon
+cargo build --release
 
-Queue depth is the number of in-flight requests the VRAM broker is tracking on that node. Peer latency and bandwidth come from the link probe after the first successful measurement. Local hardware samples and health are filled in by the sampler. A trusted or paired peer keeps the address stored when it was approved. A beacon from a new address waits until the operator accepts it.
-
-Before a request is proxied, the target node's broker estimates model size, keeps `vram.safety_margin_bytes` free, and may `lms unload` an idle model before `lms load`. A model with active requests is left loaded. A model LM Studio already has loaded is admitted on that card without reserving its weights again. If an unloaded model cannot fit on the freest single card, and system RAM was measured, and the overflow fits above `vram.ram_reserve_bytes`, the broker loads it with `lms load --gpu` set to an offload ratio. That ratio is not a device index. The daemon does not choose which layers stay on the GPU, and it does not add the two cards into one pool. Unknown RAM does not authorize a spill. If the model cannot fit and RAM cannot hold the overflow, the request is refused.
-
----
-
-## Discovery and trust
-
-- UDP broadcast on `discovery.broadcast_port`. Set `discovery.enabled = false` to run without beacons.
-- `discovery.manual_peers` lists `ip:port` gateway addresses for peers UDP cannot reach (Tailscale, other subnets). The port is the peer's gateway port, default 8080, not 9100. Listing an address does not trust it. A peer that is down logs a warning and does not stop the daemon.
-- `discovery.mdns = true` also browses `_lm-swarm._tcp`. A service with no observed address is skipped.
-- Each beacon carries the public key, display name, gateway port, model ids, and a VRAM summary. Peers ignore any address inside the payload and use the address they actually observed.
-- Trust values that routing accepts are `trusted` and `paired`. New peers are stored as `unknown`. `revoked` peers are dropped and their later beacons are ignored.
-- Approve a peer with `POST /api/nodes/<id>/trust` or the frontend. `auth.trusted_nodes` lists node ids that count as trusted without that call.
-- `paired` is set only after this node trusts the peer and the peer's signed `/api/node/trust` says it trusts us. If the peer stops, the state returns to `trusted`. Discovery never creates `paired`.
-- The link probe runs when a peer is first seen and when its address changes. Later beacons from the same address keep the measurement.
-
----
-
-## Security
-
-- Gateway key and admin key (`auth.enabled`). A new config turns auth on and refuses to start if either key is empty. The gateway key opens `/v1` and `/telemetry`. The admin key opens `/api/nodes`, `/api/roles`, and `/api/scheduling`.
-- Operator routes and the inference routes are separate. Node lifecycle routes require a signed request from a trusted peer, not either API key.
-- Request bodies are capped by `gateway.max_request_body_bytes`. `/api/node/probe` is capped at 1 MiB and 2 requests per second per address.
-- `gateway.rate_limit_rps` limits `/v1` per client IP. `0` leaves that limiter off. Over the limit returns 429, before any LM Studio call. `/health` is not limited.
-- `gateway.tls_cert` and `gateway.tls_key` together serve HTTPS. Either one alone, or a missing file, refuses to start. A non-loopback bind without TLS also refuses to start unless `gateway.allow_plaintext_lan` is true.
-- The daemon does not expose a shell, and it does not phone home.
-
----
-
-## Not in this build
-
-- Splitting one LM Studio request across nodes or across the two GPUs. llama.cpp RPC can offload a `.gguf` only when that backend is enabled, the binaries exist, and the peer is trusted. LM Studio's own API does not do this. Parallel requests are separate completions, not one completion made faster.
-- Treating system RAM as VRAM. A spill uses LM Studio's offload ratio only when RAM was measured and the overflow fits above the reserve.
-- Speculative decoding until a draft file exists and a measured tokens/sec benefit is positive. No measurement is invented.
-- Tool-calling and vision capability flags. Those fields are forwarded on a normal chat completion, not advertised. The agent loop is a separate path.
-- A patch-bay or command-drawer UI.
-
----
-
-## Known limitations
-
-- `lms load` flags are probed against the installed LM Studio. Unsupported flags fall back, and the error from `lms` is returned as-is. `--gpu` is an offload ratio (`off`, `max`, or `0` to `1`) when the installed help text says so. It is not a device index.
-- The orchestrator admits each job on one GPU. A loaded model is not charged for its weights again. Two cards are never summed. A spill into system RAM happens only when RAM was measured and the overflow fits above `vram.ram_reserve_bytes`.
-- CPU fan RPM is reported only when a hwmon label names the CPU fan. NVIDIA fan speed is a percent of the card's intended speed, not RPM. AMD and Intel temperature and utilization depend on vendor tools. Missing readings stay unset.
-- Apple Silicon memory is one pool. The scheduler treats unified and discrete VRAM differently when the probe reports which it is.
-- A Windows build needs the Windows SDK `.lib` files, or `lld-link` from the Rust toolchain plus those libraries. See `.cargo/config.toml`.
-
----
-
-## Directory structure
-
+# Build frontend bundle
+cd frontend && npm run build
 ```
+
+The automated test suite includes [daemon/tests/network_resilience.rs](daemon/tests/network_resilience.rs) covering multi-node UDP/mDNS discovery, peer-table scalability bounds, UDP port-conflict supervisor recovery, UDP timeouts with healthy TCP heartbeats, DHCP address transitions, simultaneous Wi-Fi + Ethernet endpoints, live primary-to-backup failover, data-plane connect-only failover without duplicate execution, link-quality scoring tiers & hysteresis, circuit-breaker tripping/recovery, IPv6 `[::1]` formatting & endpoints, and flood/oversize/invalid-signature security filtering.
+
+---
+
+## Directory Structure
+
+```text
 Temu_Borg/
 ├── Cargo.toml
 ├── Cargo.lock
 ├── .cargo/config.toml
 ├── AGENTS.md
 ├── README.md
+├── launch.sh
+├── assets/
+│   ├── temu-borg.png
+│   └── temu-borg.svg
 ├── daemon/
 │   ├── Cargo.toml
+│   ├── tests/
+│   │   ├── network_resilience.rs   # Multi-path, failover, discovery & security suite
+│   │   ├── qr.rs
+│   │   └── shutdown.rs
 │   └── src/
-│       ├── lib.rs              # assembly and shutdown
-│       ├── main.rs             # --config, --init-config, --data-dir
-│       ├── config.rs
-│       ├── identity.rs         # Ed25519 node id and trust
-│       ├── auth/               # signed node requests
-│       ├── store.rs
-│       ├── schema.sql
-│       ├── registry.rs
-│       ├── hardware/
-│       ├── lms/
-│       ├── discovery/          # UDP beacon, optional mDNS
-│       ├── link/               # gateway link probe
-│       ├── llama.rs            # optional llama.cpp planner
-│       ├── telemetry.rs        # WebSocket fan-out
-│       ├── control/            # swarm, scheduler, VRAM broker
-│       ├── tools/              # agent loop, sandbox, QR, MCP calls
-│       ├── mcp/
-│       ├── orchestrator/       # plan, per-GPU admission, judges
-│       └── data/               # gateway, router, streaming proxy, rate limit
-├── frontend/
+│       ├── lib.rs                  # Daemon wiring, supervisors & graceful shutdown
+│       ├── main.rs                 # CLI (--config, --init-config, --data-dir)
+│       ├── config.rs               # TOML config & startup validation
+│       ├── identity.rs             # Ed25519 NodeId & TrustState
+│       ├── auth/                   # Signed node request verification & nonce cache
+│       ├── store.rs / schema.sql   # SQLite WAL persistence (nodes, peer_endpoints, kv)
+│       ├── registry.rs             # Model inventory & role mapping
+│       ├── hardware/               # sysinfo / hwmon / nvidia-smi adapters
+│       ├── lms/                    # LM Studio CLI + REST adapters
+│       ├── discovery/              # interfaces.rs, beacon.rs (broadcast/multicast/IPv6), mdns.rs
+│       ├── link/                   # probe.rs, quality.rs, multipath.rs
+│       ├── llama.rs                # Optional llama.cpp + RPC planner
+│       ├── telemetry.rs            # Non-blocking WebSocket broadcast hub
+│       ├── control/                # swarm.rs, scheduler.rs, vram_broker.rs, heartbeat_monitor.rs
+│       ├── tools/                  # Sandboxed agent loop, harness, QR, filesystem/exec tools
+│       ├── mcp/                    # Stdio & HTTP MCP client
+│       ├── orchestrator/           # DAG planner, per-GPU admission, judges, circuit breakers
+│       ├── ide/                    # Jailed workspace FS + PTY terminal WebSocket
+│       └── data/                   # gateway.rs, routing.rs, streaming.rs, limit.rs, orchestrate.rs
+├── frontend/                       # Vite + React + Tailwind operator console
 ├── services/
-│   ├── install.sh
-│   ├── linux/lm-swarm.service
-│   ├── linux/lm-swarm.user.service
-│   ├── windows/install-lm-swarm.ps1
-│   └── macos/io.lmswarm.node.plist
+│   ├── install.sh                  # Linux (systemd user/system) & macOS (launchd) installer
+│   ├── linux/
+│   ├── macos/
+│   └── windows/
 └── docs/
-    ├── ARCHITECTURE.md
     ├── API.md
+    ├── ARCHITECTURE.md
     ├── CONFIG.md
+    ├── INTEGRATION.md
     ├── LIMITATIONS.md
     ├── ORCHESTRATOR.md
-    ├── TOOLS.md
     ├── PAIRING.md
     ├── SECURITY.md
-    └── images/
+    ├── TOOLS.md
+    ├── TOOL_CALLING.md
+    └── images/                     # Console screenshots & SVG architecture/discovery diagrams
 ```
 
-`docs/` matches this daemon. `lm-swarm.toml` on a running machine is gitignored because it can hold API keys.
+---
+
+## Known Limitations
+
+- **Multi-Machine Physical LAN Testing**: Multi-node discovery, multicast, IPv6, DHCP transitions, and Wi-Fi/Ethernet failover have been verified via automated integration tests on a single Linux host; end-to-end physical multi-machine LAN validation across separate hardware NICs, switches/APs, and Windows/macOS hosts requires a physical multi-node testbed.
+- **No Cross-Node Tensor Splitting for LM Studio**: LM Studio's REST API does not split a single inference pass across machines. Parallel requests scale across nodes; `.gguf` RPC offloading requires `llama.enabled = true`, local `llama-server`/`rpc-server` binaries, and trusted RPC peers.
+- **Per-Card VRAM**: Two GPUs on one host are admitted independently and never summed into one pool. RAM spill uses LM Studio's `--gpu` ratio only when system RAM is measured and headroom exceeds `vram.ram_reserve_bytes`.
+- **Sensor Availability**: CPU fan RPM requires an `hwmon` CPU fan label; NVIDIA fan speed is reported as a percentage. Unread sensors remain `null`.
+- **Windows Builds**: Require MSVC linker + Windows SDK `.lib` files (or `lld-link` + SDK) and `winsw.exe` for the service wrapper.
 
 ---
 
@@ -372,15 +411,16 @@ Temu_Borg/
 
 | Phase | Feature | Status |
 |---|---|---|
-| 1 | Daemon, LM Studio detection, signed UDP discovery, optional mDNS, manual peers, trust, config | In this build |
-| 2 | OpenAI chat and embeddings gateway, routing, streaming, role assignment | In this build |
-| 3 | VRAM broker, safe unload/load, signed remote lifecycle, link probe | In this build |
-| 4 | llama.cpp speculative decoding and RPC offload | Optional, and only with real binaries and a real measurement. Not LM Studio native |
-| 5 | Operator UI | Chat, models, trust, per-GPU VRAM, measured RAM, link class, roles, scheduling profiles, CPU and GPU temperature and fan speed, run modes, agent tools, QR images in the chat |
-| 6 | Orchestrator and tools | Workflows behind the existing gateway. Direct and tool-capable roles share one tool loop. A required QR or file is complete only after a verified tool result |
+| 1 | Daemon, LM Studio detection, Ed25519 identity, trust store, TOML config | Implemented |
+| 2 | Multi-protocol LAN discovery (directed broadcast, IPv4/IPv6 multicast, mDNS, manual, ARP diag) | Implemented |
+| 3 | Continuous link-quality scoring, multi-path endpoints, hysteresis routing & connect failover | Implemented |
+| 4 | OpenAI-compatible gateway, streaming SSE, VRAM broker, signed remote model lifecycle | Implemented |
+| 5 | Multi-agent orchestrator, per-GPU admission, judge consensus, circuit breakers, sandboxed tools & MCP | Implemented |
+| 6 | Operator UI + jailed IDE & PTY terminal console | Implemented |
+| 7 | Optional llama.cpp `.gguf` + RPC peer offloading (requires configured local binaries) | Optional |
 
 ---
 
 ## License
 
-MIT. See `LICENSE`.
+MIT. See [`LICENSE`](LICENSE).

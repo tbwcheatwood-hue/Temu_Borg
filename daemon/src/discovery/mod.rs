@@ -1,9 +1,16 @@
-//! Network discovery: UDP beacons, optional mDNS, and manual peers.
+//! Network discovery: UDP beacons, multicast, mDNS, interface enumeration, and manual peers.
 
 pub mod beacon;
+pub mod interfaces;
 pub mod mdns;
 
 pub use beacon::{
-    peer_from_verified_beacon, Beacon, BeaconFactory, DiscoveryEvent, PeerInfo, UdpDiscovery, build_own_beacon,
+    build_own_beacon, peer_from_verified_beacon, Beacon, BeaconFactory, DiscoveryDiagnostics,
+    DiscoveryEvent, DiscoveryState, PeerInfo, UdpDiscovery,
+};
+pub use interfaces::{
+    broadcast_targets, classify_remote_ip, enumerate_interfaces, format_http_origin,
+    multicast_v4_interfaces, multicast_v6_interfaces, parse_cidr, read_arp_neighbors, ArpNeighbor,
+    Cidr, LocalInterface, NetworkType, SubnetFilter,
 };
 pub use mdns::{peer_from_txt, SERVICE_TYPE};

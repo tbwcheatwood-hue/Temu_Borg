@@ -14,6 +14,9 @@ pub struct ModelCand {
     pub quant: String,
     pub tokens_per_sec: Option<f64>,
     pub healthy: bool,
+    pub link_quality_score: Option<f32>,
+    pub latency_ms: Option<f32>,
+    pub network_degraded: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -101,6 +104,17 @@ fn score(model: &ModelCand, role: &str, resource_saver: bool) -> i64 {
     } else if let Some(tps) = model.tokens_per_sec {
         score += tps as i64;
     }
+    if let Some(lq) = model.link_quality_score {
+        score += (lq.clamp(0.0, 1.0) * 150.0) as i64;
+    }
+    if let Some(lat) = model.latency_ms
+        && lat > 25.0
+    {
+        score -= ((lat - 25.0).min(200.0)) as i64;
+    }
+    if model.network_degraded {
+        score -= 250;
+    }
     score
 }
 
@@ -151,6 +165,9 @@ mod tests {
             quant: id.to_string(),
             tokens_per_sec: Some(10.0),
             healthy: true,
+            link_quality_score: None,
+            latency_ms: None,
+            network_degraded: false,
         }
     }
 

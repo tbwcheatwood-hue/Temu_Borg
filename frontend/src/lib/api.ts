@@ -148,6 +148,9 @@ export interface NodeInfo {
   arch?: string;
   trust: string;
   connection_state: string;
+  availability?: string;
+  accepting_workloads?: boolean;
+  active_endpoint?: string | null;
   suspended?: boolean;
   online: boolean;
   healthy: boolean;
@@ -163,6 +166,24 @@ export interface NodeInfo {
   capabilities?: string[];
   inference_url?: string | null;
   link_class: string | null;
+  link_quality?: {
+    rtt_ms?: number | null;
+    jitter_ms?: number | null;
+    packet_loss_ratio?: number;
+    throughput_mbps?: number | null;
+    quality_score?: number;
+    quality_tier?: string;
+    availability_ratio?: number;
+  } | null;
+  endpoints?: {
+    address: string;
+    api_port: number;
+    interface?: string | null;
+    network_type?: string;
+    source?: string;
+    trust?: string;
+    active?: boolean;
+  }[];
   last_seen?: number;
   last_heartbeat?: number;
   last_error?: string;

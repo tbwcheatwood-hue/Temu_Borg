@@ -41,6 +41,10 @@ pub struct NodeCandidate {
     pub historical_tokens_per_sec: Option<f64>,
     pub latency_ms: Option<f32>,
     pub bandwidth_mbps: Option<f32>,
+    pub jitter_ms: Option<f32>,
+    pub packet_loss_ratio: Option<f32>,
+    pub link_quality_score: Option<f32>,
+    pub network_degraded: bool,
     pub health_score: f32,
     pub manual_priority: i32,
 }
@@ -322,9 +326,35 @@ impl SchedulingEngine {
             add(&w, &mut weighted_sum, &mut total_weight, lat_score, w.network_latency, "network_latency", &mut reasons);
         }
 
-        // Network throughput (normalize against 1000 Mbps).
-        let bw_score = cand.bandwidth_mbps.map_or(0.5, |b| (b as f64 / 1000.0).clamp(0.0, 1.0));
-        add(&w, &mut weighted_sum, &mut total_weight, bw_score, w.network_throughput, "network_throughput", &mut reasons);
+        // Network throughput (normalize against 1000 Mbps); omitted until measured.
+        if let Some(bw) = cand.bandwidth_mbps
+            && bw > 0.0
+        {
+            let bw_score = (bw as f64 / 1000.0).clamp(0.0, 1.0);
+            add(&w, &mut weighted_sum, &mut total_weight, bw_score, w.network_throughput, "network_throughput", &mut reasons);
+        }
+
+        // Composite link quality score (0..1) when observed.
+        if let Some(lq) = cand.link_quality_score {
+            let lq_weight = ((w.network_latency + w.network_throughput) * 0.5).max(1.0);
+            add(&w, &mut weighted_sum, &mut total_weight, clamp01(lq as f64), lq_weight, "link_quality", &mut reasons);
+        }
+
+        // Packet loss penalty when observed above zero.
+        if let Some(loss) = cand.packet_loss_ratio
+            && loss > 0.0
+        {
+            let loss_score = (1.0 - (loss as f64 * 2.5)).clamp(0.0, 1.0);
+            add(&w, &mut weighted_sum, &mut total_weight, loss_score, w.network_latency.max(4.0), "packet_loss", &mut reasons);
+        }
+
+        // Jitter penalty when observed.
+        if let Some(jitter) = cand.jitter_ms
+            && jitter > 0.0
+        {
+            let jit_score = (1.0 - (jitter as f64 / 40.0)).clamp(0.0, 1.0);
+            add(&w, &mut weighted_sum, &mut total_weight, jit_score, (w.network_latency * 0.5).max(1.0), "network_jitter", &mut reasons);
+        }
 
         // CPU utilization (lower better).
         let cpu_score = cand.cpu_utilization.map_or(0.5, |u| 1.0 - (u as f64 / 100.0).clamp(0.0, 1.0));
@@ -341,11 +371,15 @@ impl SchedulingEngine {
         let mp_score = ((mp + 10).clamp(0, 20) as f64) / 20.0;
         add(&w, &mut weighted_sum, &mut total_weight, mp_score, w.manual_priority, "manual_priority", &mut reasons);
 
-        let score = if total_weight > 0.0 {
+        let mut score = if total_weight > 0.0 {
             weighted_sum / total_weight
         } else {
             0.0
         };
+        if cand.network_degraded {
+            score *= 0.85;
+            reasons.push("network_degraded".into());
+        }
 
         NodeScore {
             node_id: cand.node_id,

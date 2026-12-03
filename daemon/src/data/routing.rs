@@ -10,7 +10,10 @@
 
 use crate::control::SwarmControl;
 use crate::control::scheduler::{NodeCandidate, SchedulingEngine};
+use crate::config::SchedulingProfile;
+use crate::discovery::format_http_origin;
 use crate::identity::NodeId;
+use crate::link::{LinkQualityTier, RoutePreference};
 use crate::registry::LoadState;
 use anyhow::Result;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -29,9 +32,15 @@ pub enum RoutingMode {
 /// Result of a routing decision.
 pub struct RouteTarget {
     pub node_id: NodeId,
-    pub inference_addr: String, // e.g. "http://10.0.0.5:1234"
+    pub inference_addr: String, // e.g. "http://10.0.0.5:1234" or "http://[fd00::1]:1234"
     /// Where the node's signed lifecycle API is reached (this node: loopback).
     pub api_addr: SocketAddr,
+    /// Ordered backup inference origins (connection-phase failover only).
+    pub backup_inference_addrs: Vec<String>,
+    /// Ordered backup API socket addresses.
+    pub backup_api_addrs: Vec<SocketAddr>,
+    /// Primary selected endpoint for this route.
+    pub selected_endpoint: Option<SocketAddr>,
     pub model: String,
     pub mode: RoutingMode,
     pub score: f64,
@@ -65,6 +74,21 @@ impl Router {
     /// Select the best node to serve `model`. `None` when no node the
     /// operator trusts has the model.
     pub async fn route(&self, model: &str) -> Result<Option<RouteTarget>> {
+        let pref = match self.scheduling.profile() {
+            SchedulingProfile::LowestLatency => RoutePreference::LowLatency,
+            SchedulingProfile::PerformanceFirst => RoutePreference::HighThroughput,
+            _ => RoutePreference::Balanced,
+        };
+        self.route_with_preference(model, pref).await
+    }
+
+    /// Select the best node and multi-path endpoints for `model` using an
+    /// explicit route preference.
+    pub async fn route_with_preference(
+        &self,
+        model: &str,
+        pref: RoutePreference,
+    ) -> Result<Option<RouteTarget>> {
         let mode = *self.mode.read().unwrap();
         let limit = self.scheduling.concurrency_limit();
         let mut candidates = self.candidate_nodes(model).await?;
@@ -98,35 +122,62 @@ impl Router {
             return Ok(None);
         };
         let is_local = cand.node_id == self.swarm.identity();
-        // Local inference uses this node's configured LM Studio port. A peer
-        // uses the port from its signed beacon, or 1234 when that field is 0.
-        let inference_port = if is_local {
+        if is_local {
             let port = self.swarm.config().node.inference_port;
-            if port == 0 { LMS_PORT } else { port }
-        } else if info.inference_port == 0 {
-            LMS_PORT
-        } else {
-            info.inference_port
-        };
-        let (lms_ip, api_addr) = if is_local {
-            (
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), info.api_port),
-            )
-        } else {
-            (
-                info.address,
-                SocketAddr::new(info.address, info.api_port),
-            )
-        };
-        if info.api_port == 0 {
-            // Peer is still on a beacon format without the API port.
+            let inference_port = if port == 0 { LMS_PORT } else { port };
+            if info.api_port == 0 {
+                return Ok(None);
+            }
+            let api_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), info.api_port);
+            return Ok(Some(RouteTarget {
+                node_id: cand.node_id,
+                inference_addr: format_http_origin(IpAddr::V4(Ipv4Addr::LOCALHOST), inference_port),
+                api_addr,
+                backup_inference_addrs: Vec::new(),
+                backup_api_addrs: Vec::new(),
+                selected_endpoint: Some(api_addr),
+                model: model.to_string(),
+                mode,
+                score: score.score,
+                reason: score.reasons.join(", "),
+            }));
+        }
+
+        let ordered_eps = self.swarm.select_endpoints_for(&cand.node_id, pref);
+        let (primary_ip, primary_api_port, primary_inf_port, backups) =
+            if let Some(first) = ordered_eps.first() {
+                let inf = if first.inference_port == 0 {
+                    if info.inference_port == 0 { LMS_PORT } else { info.inference_port }
+                } else {
+                    first.inference_port
+                };
+                let rest: Vec<(String, SocketAddr)> = ordered_eps
+                    .iter()
+                    .skip(1)
+                    .map(|ep| {
+                        let b_inf = if ep.inference_port == 0 { inf } else { ep.inference_port };
+                        (format_http_origin(ep.address, b_inf), ep.socket_addr())
+                    })
+                    .collect();
+                (first.address, first.api_port, inf, rest)
+            } else {
+                let inf = if info.inference_port == 0 { LMS_PORT } else { info.inference_port };
+                (info.address, info.api_port, inf, Vec::new())
+            };
+
+        if primary_api_port == 0 {
             return Ok(None);
         }
+        let api_addr = SocketAddr::new(primary_ip, primary_api_port);
+        let backup_inference_addrs = backups.iter().map(|(u, _)| u.clone()).collect();
+        let backup_api_addrs = backups.into_iter().map(|(_, sa)| sa).collect();
         Ok(Some(RouteTarget {
             node_id: cand.node_id,
-            inference_addr: format!("http://{lms_ip}:{inference_port}"),
+            inference_addr: format_http_origin(primary_ip, primary_inf_port),
             api_addr,
+            backup_inference_addrs,
+            backup_api_addrs,
+            selected_endpoint: Some(api_addr),
             model: model.to_string(),
             mode,
             score: score.score,
@@ -204,6 +255,10 @@ impl Router {
             historical_tokens_per_sec: model_entry.as_ref().and_then(|m| m.historical_tokens_per_sec),
             latency_ms: None,
             bandwidth_mbps: None,
+            jitter_ms: None,
+            packet_loss_ratio: None,
+            link_quality_score: None,
+            network_degraded: false,
             health_score: 1.0,
             manual_priority: self.scheduling.manual_priority(&node_id),
         }
@@ -221,6 +276,29 @@ impl Router {
         let model_mem = model_entry.as_ref().and_then(|m| m.memory_requirement_bytes);
         let fits = model_mem.is_none_or(|m| m <= available);
 
+        let active_metrics = peer.active_link_metrics();
+        let latency_ms = active_metrics
+            .and_then(|m| m.rtt_ms)
+            .or_else(|| peer.link.as_ref().map(|l| l.latency_ms));
+        let bandwidth_mbps = active_metrics
+            .and_then(|m| m.throughput_mbps)
+            .or_else(|| peer.link.as_ref().map(|l| l.bandwidth_mbps).filter(|b| *b > 0.0));
+        let jitter_ms = active_metrics
+            .and_then(|m| m.jitter_ms)
+            .or_else(|| peer.link.as_ref().and_then(|l| l.jitter_ms));
+        let packet_loss_ratio = active_metrics
+            .filter(|m| m.sample_count > 0)
+            .map(|m| m.packet_loss_ratio)
+            .or_else(|| peer.link.as_ref().and_then(|l| l.packet_loss_ratio));
+        let link_quality_score = active_metrics
+            .filter(|m| m.sample_count > 0)
+            .map(|m| m.quality_score)
+            .or_else(|| peer.link.as_ref().and_then(|l| l.quality_score));
+        let network_degraded = active_metrics.is_some_and(|m| {
+            m.sample_count > 0
+                && (m.quality_tier == LinkQualityTier::Poor || m.packet_loss_ratio > 0.05)
+        });
+
         Ok(NodeCandidate {
             node_id: peer.node_id,
             model_loaded: loaded,
@@ -233,8 +311,12 @@ impl Router {
             cpu_utilization: hw.cpu_utilization_percent,
             gpu_temperature: hw.gpus.first().and_then(|g| g.temperature_c),
             historical_tokens_per_sec: model_entry.as_ref().and_then(|m| m.historical_tokens_per_sec),
-            latency_ms: peer.link.as_ref().map(|l| l.latency_ms),
-            bandwidth_mbps: peer.link.as_ref().map(|l| l.bandwidth_mbps),
+            latency_ms,
+            bandwidth_mbps,
+            jitter_ms,
+            packet_loss_ratio,
+            link_quality_score,
+            network_degraded,
             health_score: peer.health_score,
             manual_priority: self.scheduling.manual_priority(&peer.node_id),
         })
@@ -345,6 +427,9 @@ mod tests {
             inference_port: 2234,
             sig: "remote-beacon".into(),
             last_seen: std::time::Instant::now(),
+            source: crate::link::DiscoverySource::UdpBroadcast,
+            interface: None,
+            network_type: crate::discovery::NetworkType::Ethernet,
         }));
         swarm.set_trust(peer_id, crate::identity::TrustState::Trusted);
         swarm.set_connection_state(peer_id, crate::control::ConnectionState::Connected);

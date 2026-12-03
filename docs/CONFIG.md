@@ -25,6 +25,18 @@ peer_timeout_secs = 30
 probe_timeout_ms = 3000
 mdns = false
 manual_peers = []                       # ["10.0.0.5:8080"] gateway ip:port
+multicast = true                        # IPv4/IPv6 multicast alongside subnet broadcasts
+multicast_v4_addr = "239.255.91.1"      # IPv4 multicast group when multicast = true
+multicast_v6_addr = "ff02::9101"        # IPv6 link-local multicast group
+ipv6 = true                             # IPv6 discovery and endpoint support
+allowed_interfaces = []                 # empty allows all non-virtual LAN interfaces
+allowed_subnets = []                    # empty allows private/link-local/loopback only
+allow_non_private = false               # allow non-private IPs when allowed_subnets is empty
+max_packets_per_sec_per_ip = 20         # discovery UDP rate limit per source IP (0 = off)
+link_probe_interval_secs = 60           # interval between active TCP link quality probes
+route_switch_cooldown_secs = 15         # minimum cooldown between healthy route switches
+route_hysteresis_margin = 0.12          # minimum score gain to switch healthy routes
+enable_arp_awareness = false            # read-only local ARP awareness in diagnostics
 
 [scheduling]
 profile = "balanced"                    # performance-first | lowest-latency | balanced

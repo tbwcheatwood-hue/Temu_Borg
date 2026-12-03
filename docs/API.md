@@ -97,7 +97,7 @@ Same API key and `swarm/<role>` resolution as chat. The body is proxied to the s
 
 Admin key. `{ nodes: [ { node_id, name, address, api_port, trust, online, healthy, vram_total_bytes, vram_used_bytes, link_class, rpc_port } ] }`
 
-`vram_*` and `link_class` are null until a real sample or probe exists. Each node also includes `hostname`, `connection_state` (`unknown`, `connecting`, `connected`, `disconnected`, `unavailable`), `execution_ready`, `cpu_cores`, `ram_total_bytes`, `ram_available_bytes`, `gpus`, `models`, `capabilities`, `inference_url`, `last_seen`, `last_heartbeat`, and `last_error`. `execution_ready` is true only for this node, or for a trusted peer whose last signed probe succeeded. A discovered peer is listed before it is trusted. Trust is still required before it can receive work.
+`vram_*` and `link_class` are null until a real sample or probe exists. Each node also includes `hostname`, `connection_state` (`unknown`, `connecting`, `connected`, `disconnected`, `unavailable`), `availability` (`healthy`, `degraded`, `failover_active`, `temporarily_unreachable`, `unavailable`, `not_accepting_workloads`, `unknown`), `accepting_workloads`, `active_endpoint`, `link_quality`, `endpoints`, `execution_ready`, `cpu_cores`, `ram_total_bytes`, `ram_available_bytes`, `gpus`, `models`, `capabilities`, `inference_url`, `last_seen`, `last_heartbeat`, and `last_error`. `execution_ready` is true only for this node, or for a trusted peer whose last signed probe succeeded and `accepting_workloads` is true. A discovered peer is listed before it is trusted. Trust is still required before it can receive work.
 
 ## GET /api/nodes/{node_id}
 
@@ -126,6 +126,18 @@ Admin key. Drops the peer from memory and clears its saved trust and address. A 
 ## POST /api/nodes/{node_id}/trust
 
 Admin key. Body `{ "trust": "trusted" }` or `"revoked"`.
+
+## POST /api/nodes/{node_id}/endpoints
+
+Admin key. Body `{ "address": "ip:port" }`. Fetches `/api/node/identity` from that endpoint, verifies its Ed25519 signature matches `node_id` and passes the configured subnet filter, probes link quality, and registers it as a verified multi-path endpoint on the same logical peer.
+
+## POST /api/nodes/{node_id}/workloads
+
+Admin key. Body `{ "accepting_workloads": true|false }`. Marks whether a connected node accepts new routed workloads without disconnecting it.
+
+## GET /api/network/diagnostics
+
+Admin key. Returns `{ interfaces, discovery, arp_neighbors, peers }` with enumerated local adapters, live UDP/multicast/IPv6/mDNS diagnostics counters, read-only ARP entries (when `discovery.enable_arp_awareness = true`), and per-peer active-endpoint summaries.
 
 ## POST /api/roles
 

@@ -1,0 +1,137 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 560" width="1120" height="560" role="img" aria-label="Multi-Protocol Discovery and Multi-Path Failover">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#141b26"/>
+    </linearGradient>
+    <marker id="arrB" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff"/>
+    </marker>
+    <marker id="arrG" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#3fb950"/>
+    </marker>
+    <marker id="arrR" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f85149"/>
+    </marker>
+  </defs>
+
+  <rect width="1120" height="560" rx="14" fill="url(#bg2)"/>
+  <text x="560" y="38" text-anchor="middle" fill="#f0f6fc" font-family="ui-sans-serif, system-ui, sans-serif" font-size="20" font-weight="700">Multi-Protocol LAN Discovery &amp; Multi-Path Endpoint Pipeline</text>
+  <text x="560" y="60" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13">Resilient Exponential-Backoff Supervisors · Pre-Parse Flood &amp; Subnet Security · Single Logical Peer Identity</text>
+
+  <!-- Stage 1: Interface Enumeration -->
+  <rect x="28" y="92" width="215" height="390" rx="10" fill="#161b22" stroke="#58a6ff" stroke-width="1.5"/>
+  <text x="135" y="118" text-anchor="middle" fill="#58a6ff" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.5" font-weight="700">1. Adapters &amp; Protocols</text>
+
+  <rect x="44" y="135" width="183" height="58" rx="6" fill="#0d1117" stroke="#30363d"/>
+  <text x="135" y="154" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" font-weight="600">Interface Enumeration</text>
+  <text x="135" y="170" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="10">getifaddrs + sysfs speed</text>
+  <text x="135" y="184" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Ethernet · Wi-Fi · Virtual</text>
+
+  <rect x="44" y="204" width="183" height="56" rx="6" fill="#0d1117" stroke="#30363d"/>
+  <text x="135" y="223" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" font-weight="600">Directed Subnet Broadcast</text>
+  <text x="135" y="239" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="10">eth0/wlan0 bcast + :9101</text>
+  <text x="135" y="252" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Skips loopback/virtual NICs</text>
+
+  <rect x="44" y="271" width="183" height="62" rx="6" fill="#0d1117" stroke="#30363d"/>
+  <text x="135" y="290" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" font-weight="600">IPv4 &amp; IPv6 Multicast</text>
+  <text x="135" y="306" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="10">239.255.91.1 (IP_MULTICAST_IF)</text>
+  <text x="135" y="321" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="10">ff02::9101 (per ifindex)</text>
+
+  <rect x="44" y="344" width="183" height="58" rx="6" fill="#0d1117" stroke="#30363d"/>
+  <text x="135" y="363" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" font-weight="600">mDNS / DNS-SD</text>
+  <text x="135" y="379" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="10">_lm-swarm._tcp.local.</text>
+  <text x="135" y="393" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">45s refresh · fetch=1 fallback</text>
+
+  <rect x="44" y="413" width="183" height="54" rx="6" fill="#0d1117" stroke="#30363d"/>
+  <text x="135" y="432" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" font-weight="600">Manual TCP &amp; ARP Diag</text>
+  <text x="135" y="448" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="10">GET /api/node/identity</text>
+  <text x="135" y="460" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5">Read-only /proc/net/arp</text>
+
+  <!-- Stage 2: Pre-parse Security Gate -->
+  <rect x="285" y="92" width="240" height="390" rx="10" fill="#161b22" stroke="#f85149" stroke-width="1.5"/>
+  <text x="405" y="118" text-anchor="middle" fill="#ff7b72" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.5" font-weight="700">2. Pre-Parse Security Gate</text>
+
+  <rect x="302" y="140" width="206" height="48" rx="6" fill="#0d1117" stroke="#30363d"/>
+  <text x="405" y="160" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" font-weight="600">Size &amp; Bounds Check</text>
+  <text x="405" y="176" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="10">Max 16 KiB · Name &lt;= 128</text>
+
+  <rect x="302" y="199" width="206" height="48" rx="6" fill="#0d1117" stroke="#30363d"/>
+  <text x="405" y="219" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" font-weight="600">Subnet &amp; Interface Filter</text>
+  <text x="405" y="235" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">CIDR allow-list · No public/Teredo</text>
+
+  <rect x="302" y="258" width="206" height="48" rx="6" fill="#0d1117" stroke="#30363d"/>
+  <text x="405" y="278" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" font-weight="600">Per-IP Flood Rate Limiter</text>
+  <text x="405" y="294" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="10">20 pkt/s/IP token bucket</text>
+
+  <rect x="302" y="317" width="206" height="62" rx="6" fill="#0d1117" stroke="#30363d"/>
+  <text x="405" y="337" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" font-weight="600">Ed25519 + Replay Window</text>
+  <text x="405" y="353" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">NodeId == SHA-256(pub_key)</text>
+  <text x="405" y="368" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Timestamp &lt;= 120s · Sig cache</text>
+
+  <rect x="302" y="392" width="206" height="72" rx="6" fill="#211618" stroke="#da3633"/>
+  <text x="405" y="413" text-anchor="middle" fill="#ff7b72" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" font-weight="700">Discovery != Trust</text>
+  <text x="405" y="430" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Packet source IP wins</text>
+  <text x="405" y="445" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Unverified moves held as Candidate</text>
+  <text x="405" y="458" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Secrets never broadcast</text>
+
+  <!-- Stage 3: Single Logical Peer + Multi-Path Endpoints -->
+  <rect x="567" y="92" width="250" height="390" rx="10" fill="#161b22" stroke="#3fb950" stroke-width="1.5"/>
+  <text x="692" y="118" text-anchor="middle" fill="#3fb950" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.5" font-weight="700">3. Logical Peer &amp; Endpoints</text>
+
+  <rect x="584" y="140" width="216" height="58" rx="6" fill="#0d1117" stroke="#238636"/>
+  <text x="692" y="160" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700">1 NodeInfo per NodeId</text>
+  <text x="692" y="177" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">No duplicate nodes across NICs</text>
+  <text x="692" y="191" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="9.5">Bounded: 256 peers · 8 paths/peer</text>
+
+  <rect x="584" y="214" width="216" height="72" rx="6" fill="#0d1117" stroke="#238636"/>
+  <text x="692" y="234" text-anchor="middle" fill="#3fb950" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" font-weight="700">Endpoint A · Verified (Primary)</text>
+  <text x="692" y="250" text-anchor="middle" fill="#e6edf3" font-family="ui-monospace, monospace" font-size="10">eth0 · 10.0.1.5:8080 (IPv4)</text>
+  <text x="692" y="266" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Tier: Excellent · RTT 0.9 ms · 1GbE</text>
+
+  <rect x="584" y="298" width="216" height="72" rx="6" fill="#0d1117" stroke="#1f6feb"/>
+  <text x="692" y="318" text-anchor="middle" fill="#58a6ff" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" font-weight="700">Endpoint B · Verified (Backup)</text>
+  <text x="692" y="334" text-anchor="middle" fill="#e6edf3" font-family="ui-monospace, monospace" font-size="10">wlan0 · 192.168.1.22:8080</text>
+  <text x="692" y="350" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Tier: Good · RTT 11.4 ms · Wi-Fi</text>
+
+  <rect x="584" y="382" width="216" height="82" rx="6" fill="#0d1117" stroke="#d29922"/>
+  <text x="692" y="402" text-anchor="middle" fill="#d29922" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" font-weight="700">Endpoint C · Candidate (DHCP)</text>
+  <text x="692" y="418" text-anchor="middle" fill="#e6edf3" font-family="ui-monospace, monospace" font-size="10">[fe80::2a]:8080 / new lease</text>
+  <text x="692" y="434" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Verified by signed /api/node/status</text>
+  <text x="692" y="450" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">or operator POST .../endpoints</text>
+
+  <!-- Stage 4: Route Selection & Failover -->
+  <rect x="859" y="92" width="233" height="390" rx="10" fill="#161b22" stroke="#d29922" stroke-width="1.5"/>
+  <text x="975" y="118" text-anchor="middle" fill="#d29922" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.5" font-weight="700">4. Route Selection &amp; Failover</text>
+
+  <rect x="875" y="140" width="201" height="74" rx="6" fill="#0d1117" stroke="#30363d"/>
+  <text x="975" y="160" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" font-weight="600">Workload-Aware Ranking</text>
+  <text x="975" y="177" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Balanced · LowLatency</text>
+  <text x="975" y="192" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">HighThroughput · HighReliability</text>
+  <text x="975" y="206" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Wired cost bonus over Wi-Fi</text>
+
+  <rect x="875" y="226" width="201" height="74" rx="6" fill="#0d1117" stroke="#30363d"/>
+  <text x="975" y="246" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" font-weight="600">Anti-Flap Hysteresis</text>
+  <text x="975" y="263" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">15s cooldown between switches</text>
+  <text x="975" y="278" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">+0.12 score margin required</text>
+  <text x="975" y="292" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">5s–60s exponential backoff</text>
+
+  <rect x="875" y="312" width="201" height="72" rx="6" fill="#0d1117" stroke="#238636"/>
+  <text x="975" y="332" text-anchor="middle" fill="#3fb950" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" font-weight="700">Emergency Failover</text>
+  <text x="975" y="349" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Bypasses cooldown if primary</text>
+  <text x="975" y="364" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">fails 2 probes or drops &lt; 0.25</text>
+
+  <rect x="875" y="396" width="201" height="68" rx="6" fill="#0d1117" stroke="#1f6feb"/>
+  <text x="975" y="416" text-anchor="middle" fill="#58a6ff" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" font-weight="700">Safe Proxy Failover</text>
+  <text x="975" y="433" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Retries backup ONLY on</text>
+  <text x="975" y="448" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="10">e.is_connect() (0 bytes sent)</text>
+
+  <!-- Supervisor footer -->
+  <rect x="28" y="498" width="1064" height="42" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="560" y="524" text-anchor="middle" fill="#c9d1d9" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">Self-Healing Supervisors: UDP &amp; mDNS tasks recover automatically from port conflicts / adapter resets with bounded backoff (1s -&gt; 2s -&gt; 4s -&gt; 8s -&gt; 16s -&gt; 30s)</text>
+
+  <!-- Arrows -->
+  <line x1="243" y1="285" x2="283" y2="285" stroke="#58a6ff" stroke-width="2" marker-end="url(#arrB)"/>
+  <line x1="525" y1="285" x2="565" y2="285" stroke="#3fb950" stroke-width="2" marker-end="url(#arrG)"/>
+  <line x1="817" y1="285" x2="857" y2="285" stroke="#3fb950" stroke-width="2" marker-end="url(#arrG)"/>
+</svg>

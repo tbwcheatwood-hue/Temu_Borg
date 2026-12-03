@@ -2,6 +2,7 @@
 
 pub use crate::hardware::traits::LinkClass;
 use crate::identity::NodeId;
+use crate::link::quality::LinkQualityTier;
 use std::net::SocketAddr;
 
 /// Result of probing a peer link.
@@ -13,6 +14,12 @@ pub struct LinkProbeResult {
     pub class: LinkClass,
     pub error: Option<String>,
     pub measured_at: i64,
+    pub endpoint: Option<SocketAddr>,
+    pub jitter_ms: Option<f32>,
+    pub packet_loss_ratio: Option<f32>,
+    pub connect_time_ms: Option<f32>,
+    pub quality_score: Option<f32>,
+    pub quality_tier: Option<LinkQualityTier>,
 }
 
 #[async_trait::async_trait]

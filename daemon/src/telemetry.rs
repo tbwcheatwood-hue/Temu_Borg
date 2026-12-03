@@ -64,6 +64,11 @@ pub fn hardware_sample(
             latency_ms: l.latency_ms,
             bandwidth_mbps: l.bandwidth_mbps,
             class: l.class,
+            jitter_ms: l.jitter_ms,
+            packet_loss_ratio: l.packet_loss_ratio,
+            quality_score: l.quality_score,
+            quality_tier: l.quality_tier.map(|t| t.to_string()),
+            endpoint: l.endpoint.map(|e| e.to_string()),
         }),
         inference: None::<InferenceSample>,
     }

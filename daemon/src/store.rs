@@ -23,6 +23,20 @@ pub struct PinnedPeer {
     pub inference_port: u16,
 }
 
+/// A persisted peer endpoint restored from SQLite.
+#[derive(Debug, Clone)]
+pub struct StoredEndpoint {
+    pub node_id: NodeId,
+    pub address: std::net::IpAddr,
+    pub api_port: u16,
+    pub inference_port: u16,
+    pub rpc_port: u16,
+    pub interface_name: Option<String>,
+    pub network_type: crate::discovery::interfaces::NetworkType,
+    pub verified: bool,
+    pub last_seen: i64,
+}
+
 fn ensure_node_columns(conn: &Connection) -> Result<()> {
     let mut stmt = conn.prepare("PRAGMA table_info(nodes)")?;
     let names: Vec<String> = stmt
@@ -152,6 +166,122 @@ impl Store {
             params![id.to_hex()],
         )?;
         Ok(())
+    }
+
+    /// Persist or update one of a peer's multi-path endpoints.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_peer_endpoint(
+        &self,
+        node_id: &NodeId,
+        address: std::net::IpAddr,
+        api_port: u16,
+        inference_port: u16,
+        rpc_port: u16,
+        interface_name: Option<&str>,
+        network_type: crate::discovery::interfaces::NetworkType,
+        verified: bool,
+    ) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO peer_endpoints (
+                 node_id, address, api_port, inference_port, rpc_port,
+                 interface_name, network_type, verified, last_seen
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(node_id, address, api_port) DO UPDATE SET
+                 inference_port = excluded.inference_port,
+                 rpc_port = excluded.rpc_port,
+                 interface_name = COALESCE(excluded.interface_name, peer_endpoints.interface_name),
+                 network_type = excluded.network_type,
+                 verified = MAX(peer_endpoints.verified, excluded.verified),
+                 last_seen = excluded.last_seen",
+            params![
+                node_id.to_hex(),
+                address.to_string(),
+                api_port as i64,
+                inference_port as i64,
+                rpc_port as i64,
+                interface_name,
+                network_type.to_string(),
+                if verified { 1i64 } else { 0i64 },
+                Utc::now().timestamp(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_peer_endpoint(
+        &self,
+        node_id: &NodeId,
+        address: std::net::IpAddr,
+        api_port: u16,
+    ) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM peer_endpoints WHERE node_id=?1 AND address=?2 AND api_port=?3",
+            params![node_id.to_hex(), address.to_string(), api_port as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_peer_endpoints(&self, node_id: &NodeId) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM peer_endpoints WHERE node_id=?1",
+            params![node_id.to_hex()],
+        )?;
+        Ok(())
+    }
+
+    pub fn peer_endpoints(&self, node_id: &NodeId) -> Result<Vec<StoredEndpoint>> {
+        use crate::discovery::interfaces::NetworkType;
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT address, api_port, inference_port, rpc_port, interface_name, network_type, verified, last_seen
+             FROM peer_endpoints WHERE node_id=?1 ORDER BY verified DESC, last_seen DESC",
+        )?;
+        let rows = stmt.query_map(params![node_id.to_hex()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (addr_str, api_port, inf_port, rpc_port, iface, net_str, verified, last_seen) = row?;
+            let Ok(address) = addr_str.parse() else { continue };
+            let Ok(api_port) = u16::try_from(api_port) else { continue };
+            if api_port == 0 {
+                continue;
+            }
+            let inference_port = u16::try_from(inf_port).unwrap_or(1234);
+            let rpc_port = u16::try_from(rpc_port).unwrap_or(0);
+            let network_type = match net_str.as_str() {
+                "ethernet" => NetworkType::Ethernet,
+                "wifi" => NetworkType::Wifi,
+                "loopback" => NetworkType::Loopback,
+                "virtual" => NetworkType::Virtual,
+                "routed_lan" => NetworkType::RoutedLan,
+                _ => NetworkType::Unknown,
+            };
+            out.push(StoredEndpoint {
+                node_id: *node_id,
+                address,
+                api_port,
+                inference_port,
+                rpc_port,
+                interface_name: iface,
+                network_type,
+                verified: verified != 0,
+                last_seen,
+            });
+        }
+        Ok(out)
     }
 
     /// Trusted and paired peers that have a stored address. Loaded before discovery
@@ -485,5 +615,47 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM routing_log", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn peer_endpoints_round_trip_and_clear() {
+        use crate::discovery::interfaces::NetworkType;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store.db")).unwrap();
+        let id = NodeId::from_bytes([9u8; 32]);
+        store
+            .upsert_peer_endpoint(
+                &id,
+                "10.0.0.9".parse().unwrap(),
+                8080,
+                1234,
+                0,
+                Some("eth0"),
+                NetworkType::Ethernet,
+                true,
+            )
+            .unwrap();
+        store
+            .upsert_peer_endpoint(
+                &id,
+                "192.168.1.9".parse().unwrap(),
+                8080,
+                1234,
+                0,
+                Some("wlan0"),
+                NetworkType::Wifi,
+                false,
+            )
+            .unwrap();
+        let eps = store.peer_endpoints(&id).unwrap();
+        assert_eq!(eps.len(), 2);
+        assert!(eps[0].verified);
+        assert_eq!(eps[0].network_type, NetworkType::Ethernet);
+        store
+            .remove_peer_endpoint(&id, "192.168.1.9".parse().unwrap(), 8080)
+            .unwrap();
+        assert_eq!(store.peer_endpoints(&id).unwrap().len(), 1);
+        store.clear_peer_endpoints(&id).unwrap();
+        assert!(store.peer_endpoints(&id).unwrap().is_empty());
     }
 }
