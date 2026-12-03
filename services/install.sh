@@ -6,7 +6,7 @@
 # Linux, --user:   systemd user unit running as the current user, so the daemon
 #                  can reach that user's `lms` CLI. Binary copied to
 #                  ~/.local/bin, config stays where it is (--config).
-# macOS:           launchd daemon (needs sudo).
+# macOS:           launchd daemon as the unprivileged lm-swarm user (needs sudo).
 #
 # Usage: install.sh [--user] [--config FILE] [BINARY]
 #   BINARY defaults to ./target/release/lm-swarm.
@@ -113,11 +113,28 @@ case "$(uname -s)" in
     ;;
   Darwin*)
     CONFIG="${CONFIG:-/etc/lm-swarm/lm-swarm.toml}"
-    echo "[lm-swarm-install] creating directories"
+    echo "[lm-swarm-install] creating user and directories"
+    if ! id lm-swarm >/dev/null 2>&1; then
+      uid=450
+      while id "$uid" >/dev/null 2>&1; do
+        uid=$((uid + 1))
+      done
+      sudo dscl . -create /Users/lm-swarm
+      sudo dscl . -create /Users/lm-swarm UserShell /usr/bin/false
+      sudo dscl . -create /Users/lm-swarm RealName "LM Swarm"
+      sudo dscl . -create /Users/lm-swarm UniqueID "$uid"
+      sudo dscl . -create /Users/lm-swarm PrimaryGroupID 20
+      sudo dscl . -create /Users/lm-swarm NFSHomeDirectory /var/lib/lm-swarm
+    fi
     sudo mkdir -p /etc/lm-swarm /var/lib/lm-swarm /opt/lm-swarm /Library/LaunchDaemons
+    sudo chown lm-swarm:staff /var/lib/lm-swarm
     sudo install -o root -g wheel -m 755 "$BINARY" /opt/lm-swarm/lm-swarm
     echo "[lm-swarm-install] writing default config"
     init_config_if_missing "$BINARY" "$CONFIG"
+    sudo chown lm-swarm:staff "$CONFIG"
+    sudo chmod 600 "$CONFIG"
+    sudo touch /var/log/lm-swarm.log /var/log/lm-swarm.err.log
+    sudo chown lm-swarm:staff /var/log/lm-swarm.log /var/log/lm-swarm.err.log
     echo "[lm-swarm-install] installing launchd service"
     sudo cp "$ROOT/services/macos/io.lmswarm.node.plist" /Library/LaunchDaemons/io.lmswarm.node.plist
     sudo chown root:wheel /Library/LaunchDaemons/io.lmswarm.node.plist

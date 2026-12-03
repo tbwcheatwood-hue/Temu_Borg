@@ -12,14 +12,16 @@
     <string>io.lmswarm.node</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/opt/lm-swarm/target/release/lm-swarm</string>
+        <string>/opt/lm-swarm/lm-swarm</string>
         <string>--config</string>
         <string>/etc/lm-swarm/lm-swarm.toml</string>
         <string>--data-dir</string>
         <string>/var/lib/lm-swarm</string>
     </array>
+    <key>UserName</key>
+    <string>lm-swarm</string>
     <key>WorkingDirectory</key>
-    <string>/opt/lm-swarm</string>
+    <string>/var/lib/lm-swarm</string>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
