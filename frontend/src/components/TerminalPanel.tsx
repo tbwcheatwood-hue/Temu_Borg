@@ -11,53 +11,109 @@ import { terminalUrl, getAdminKey } from "../lib/api";
 interface TerminalTabProps {
   session: ReturnType<typeof useWorkspace>["terminalSessions"][number];
   active: boolean;
-  onSelect: (id: string) => void;
-  onClose: (id: string) => void;
-  onSetSize: (cols: number, rows: number) => void;
+  onSetSize: (id: string, cols: number, rows: number) => void;
 }
 
-function TerminalTab({ session, active, onSelect, onClose, onSetSize }: TerminalTabProps) {
-  const ref = useRef<HTMLDivElement>(null);
-  const termRef = useRef<Terminal | null>(null);
-  const wsRef = useRef<WebSocket | null>(null);
-  const [connected, setConnected] = useState(false);
+type ConnectionState = "connecting" | "connected" | "disconnected";
 
+function TerminalTab({ session, active, onSetSize }: TerminalTabProps) {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
+  const webglRef = useRef<WebglAddon | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const onSetSizeRef = useRef(onSetSize);
+  onSetSizeRef.current = onSetSize;
+
+  const [connState, setConnState] = useState<ConnectionState>("connecting");
+  const [reconnectSeq, setReconnectSeq] = useState(0);
+
+  const triggerReconnect = useCallback(() => {
+    setReconnectSeq((n) => n + 1);
+  }, []);
+
+  // Mount Terminal once per session so switching tabs preserves the PTY and scrollback.
   useEffect(() => {
-    if (!active) {
-      termRef.current?.blur?.();
-      return;
-    }
-    const container = ref.current;
+    const container = hostRef.current;
     if (!container) return;
-    if (termRef.current) {
-      container.appendChild(termRef.current.element);
-      termRef.current.focus();
-      return;
-    }
+
     const term = new Terminal({
       cursorBlink: true,
       fontSize: 13,
       fontFamily: '"Menlo", "Consolas", monospace',
       theme: { background: "#09090b" },
     });
-    term.loadAddon(new FitAddon());
-    term.loadAddon(new WebglAddon());
+    const fitAddon = new FitAddon();
+    term.loadAddon(fitAddon);
     term.open(container);
+
     termRef.current = term;
+    fitRef.current = fitAddon;
+
+    const dataDisposable = term.onData((data: string) => {
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(data);
+    });
+
+    const resizeDisposable = term.onResize(({ cols, rows }) => {
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "resize", cols, rows }));
+      }
+      onSetSizeRef.current(session.id, cols, rows);
+    });
+
+    const observer = new ResizeObserver(() => {
+      if (container.clientWidth > 0 && container.clientHeight > 0) {
+        try {
+          fitAddon.fit();
+        } catch {
+          // ignore layout transitions while hidden
+        }
+      }
+    });
+    observer.observe(container);
+
+    return () => {
+      observer.disconnect();
+      dataDisposable.dispose();
+      resizeDisposable.dispose();
+      webglRef.current?.dispose();
+      webglRef.current = null;
+      fitRef.current = null;
+      term.dispose();
+      termRef.current = null;
+    };
+  }, [session.id]);
+
+  // Manage the PTY WebSocket independently of tab visibility, with manual/auto reconnect.
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+
+    let cancelled = false;
+    setConnState("connecting");
 
     const ws = new WebSocket(terminalUrl());
-    let initialized = false;
+    wsRef.current = ws;
+
     ws.onopen = () => {
-      if (getAdminKey()) ws.send(JSON.stringify({ api_key: getAdminKey() }));
+      if (cancelled) return;
+      const key = getAdminKey();
+      if (key) ws.send(JSON.stringify({ api_key: key }));
+      // Sync current terminal dimensions once the socket opens.
+      ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
     };
     ws.onmessage = (event) => {
+      if (cancelled) return;
       try {
         const msg = JSON.parse(event.data);
         if (msg.type === "output") {
           term.write(msg.text);
-          setConnected(true);
+          setConnState("connected");
         } else if (msg.type === "exit") {
           term.write(`\r\n[process exited code ${msg.code ?? "unknown"}]\r\n`);
+          setConnState("disconnected");
         } else if (msg.type === "error") {
           term.write(`\r\n[error: ${msg.message}]\r\n`);
         }
@@ -65,52 +121,84 @@ function TerminalTab({ session, active, onSelect, onClose, onSetSize }: Terminal
         // ignore malformed frames
       }
     };
-    ws.onerror = () => setConnected(false);
-    ws.onclose = () => {
-      setConnected(false);
-      wsRef.current = null;
+    ws.onerror = () => {
+      if (!cancelled) setConnState("disconnected");
     };
-    wsRef.current = ws;
+    ws.onclose = () => {
+      if (wsRef.current === ws) wsRef.current = null;
+      if (!cancelled) setConnState("disconnected");
+    };
 
-    term.onData((data: string) => {
-      if (!initialized) {
-        initialized = true;
-        // wait until the admin key round trip is done before sending input
+    return () => {
+      cancelled = true;
+      ws.close();
+      if (wsRef.current === ws) wsRef.current = null;
+    };
+  }, [session.id, reconnectSeq]);
+
+  // Attach WebGL only to the active tab and fall back cleanly on context loss.
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+
+    if (!active) {
+      term.blur();
+      webglRef.current?.dispose();
+      webglRef.current = null;
+      return;
+    }
+
+    try {
+      const webgl = new WebglAddon();
+      webgl.onContextLoss(() => {
+        webgl.dispose();
+        if (webglRef.current === webgl) webglRef.current = null;
+      });
+      term.loadAddon(webgl);
+      webglRef.current = webgl;
+    } catch {
+      // Fall back to xterm's default DOM renderer when WebGL2 is unavailable.
+      webglRef.current = null;
+    }
+
+    requestAnimationFrame(() => {
+      try {
+        fitRef.current?.fit();
+      } catch {
+        // ignore if unmounted before frame
       }
-      if (ws.readyState === WebSocket.OPEN) ws.send(data);
-    });
-    term.onResize(({ cols, rows }) => {
-      if (ws.readyState === WebSocket.OPEN)
-        ws.send(JSON.stringify({ type: "resize", cols, rows }));
-      onSetSize(cols, rows);
+      term.focus();
     });
 
     return () => {
-      term.dispose();
-      ws.close();
-      termRef.current = null;
-      wsRef.current = null;
+      webglRef.current?.dispose();
+      webglRef.current = null;
     };
-  }, [active, session.id, onSetSize]);
-
-  // When the admin key changes, re-auth. (Simplified: reconnect handled by remount.)
-  const write = useCallback((data: string) => {
-    termRef.current?.write(data);
-  }, []);
+  }, [active]);
 
   return (
-    <div
-      className={`ide-terminal-wrap ${active ? "" : "hidden"} border-t border-border`}
-      ref={ref}
-    >
-      {!connected && active && <div className="px-2 py-1 text-[10px] text-muted">connecting to terminal…</div>}
+    <div className={`ide-terminal-wrap relative h-full w-full ${active ? "" : "hidden"} border-t border-border`}>
+      <div className="h-full w-full" ref={hostRef} />
+      {active && connState !== "connected" && (
+        <div className="absolute top-1 right-2 z-10 flex items-center gap-2 rounded border border-border bg-raised/90 px-2 py-1 text-[10px] text-muted">
+          <span>{connState === "connecting" ? "connecting to terminal…" : "terminal disconnected"}</span>
+          {connState === "disconnected" && (
+            <button
+              type="button"
+              onClick={triggerReconnect}
+              className="rounded border border-border px-1.5 py-0.5 text-foreground hover:bg-surface"
+            >
+              Reconnect
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }
 
 export function TerminalPanel() {
   const { terminalSessions, activeTerminalId, setActiveTerminal, addTerminal, removeTerminal, setTerminalSize } = useWorkspace();
-  const containers = useRef<Map<string, HTMLDivElement>>(new Map());
 
   return (
     <div className="ide-terminal-panel flex flex-col border-t border-border bg-surface">
@@ -120,7 +208,7 @@ export function TerminalPanel() {
           {terminalSessions.map((s) => (
             <div
               key={s.id}
-              className={`inline-flex items-center gap-1.5 px-2 py-1 text-xs border border-transparent rounded-t-lg ${s.id === activeTerminalId ? "border-accent text-foreground bg-raised/50" : "text-muted hover:text-foreground hover:border-border"}`}
+              className={`group inline-flex items-center gap-1.5 px-2 py-1 text-xs border border-transparent rounded-t-lg cursor-pointer ${s.id === activeTerminalId ? "border-accent text-foreground bg-raised/50" : "text-muted hover:text-foreground hover:border-border"}`}
               onClick={() => setActiveTerminal(s.id)}
             >
               {s.name}
@@ -129,7 +217,7 @@ export function TerminalPanel() {
                   e.stopPropagation();
                   removeTerminal(s.id);
                 }}
-                className="ml-1 opacity-0 group-hover:opacity-100 p-0.5 text-[10px] text-muted"
+                className="ml-1 opacity-0 group-hover:opacity-100 p-0.5 text-[10px] text-muted hover:text-foreground"
               >
                 ×
               </button>
@@ -150,8 +238,6 @@ export function TerminalPanel() {
             key={s.id}
             session={s}
             active={s.id === activeTerminalId}
-            onSelect={setActiveTerminal}
-            onClose={removeTerminal}
             onSetSize={setTerminalSize}
           />
         ))}
