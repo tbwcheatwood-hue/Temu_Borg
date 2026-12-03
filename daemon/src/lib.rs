@@ -428,7 +428,7 @@ pub async fn run(config: Config) -> Result<()> {
         }));
     }
 
-    let manual_peers: Vec<SocketAddr> = config
+    let manual_peers: Vec<crate::config::PeerAddress> = config
         .discovery
         .manual_peers
         .iter()
@@ -670,50 +670,60 @@ fn spawn_probe(swarm: Arc<SwarmControl>, node: crate::identity::NodeId, addr: So
 
 async fn refresh_manual_peers(
     client: &reqwest::Client,
-    peers: &[SocketAddr],
+    peers: &[crate::config::PeerAddress],
     swarm: Arc<SwarmControl>,
     subnet_filter: &SubnetFilter,
     probe_timeout: Duration,
 ) {
-    for &addr in peers {
-        if !subnet_filter.allows_ip(addr.ip()) {
-            warn!(%addr, "skipping manual peer outside allowed subnets");
-            continue;
-        }
-        let url = format!("{}/api/node/identity", format_http_origin(addr.ip(), addr.port()));
-        let response = match client.get(&url).send().await {
-            Ok(response) => response,
+    for peer_addr in peers {
+        let resolved = match peer_addr.resolve().await {
+            Ok(addrs) => addrs,
             Err(e) => {
-                warn!(%addr, error = %e, "manual peer unreachable");
+                warn!(peer = %peer_addr, error = %e, "could not resolve manual peer");
                 continue;
             }
         };
-        if !response.status().is_success() {
-            warn!(%addr, status = %response.status(), "manual peer identity request failed");
-            continue;
-        }
-        let beacon = match response.json::<Beacon>().await {
-            Ok(beacon) => beacon,
-            Err(e) => {
-                warn!(%addr, error = %e, "manual peer identity was not a signed beacon");
+        for addr in resolved {
+            if !subnet_filter.allows_ip(addr.ip()) {
+                warn!(%addr, peer = %peer_addr, "skipping manual peer outside allowed subnets");
                 continue;
             }
-        };
-        let Some(mut peer) = peer_from_verified_beacon(&beacon, addr.ip()) else {
-            warn!(%addr, "manual peer beacon failed verification");
-            continue;
-        };
-        peer.api_port = addr.port();
-        peer.source = crate::link::DiscoverySource::Manual;
-        let swarm_probe = Arc::clone(&swarm);
-        let probe = tokio::task::spawn_blocking(move || {
-            swarm_probe.handle_discovery_event(crate::discovery::DiscoveryEvent::PeerDiscovered(peer))
-        })
-        .await
-        .ok()
-        .flatten();
-        if let Some((id, probe_addr)) = probe {
-            spawn_probe(Arc::clone(&swarm), id, probe_addr, probe_timeout);
+            let url = format!("{}/api/node/identity", format_http_origin(addr.ip(), addr.port()));
+            let response = match client.get(&url).send().await {
+                Ok(response) => response,
+                Err(e) => {
+                    warn!(%addr, peer = %peer_addr, error = %e, "manual peer unreachable");
+                    continue;
+                }
+            };
+            if !response.status().is_success() {
+                warn!(%addr, status = %response.status(), "manual peer identity request failed");
+                continue;
+            }
+            let beacon = match response.json::<Beacon>().await {
+                Ok(beacon) => beacon,
+                Err(e) => {
+                    warn!(%addr, error = %e, "manual peer identity was not a signed beacon");
+                    continue;
+                }
+            };
+            let Some(mut peer) = peer_from_verified_beacon(&beacon, addr.ip()) else {
+                warn!(%addr, "manual peer beacon failed verification");
+                continue;
+            };
+            peer.api_port = addr.port();
+            peer.source = crate::link::DiscoverySource::Manual;
+            let swarm_probe = Arc::clone(&swarm);
+            let probe = tokio::task::spawn_blocking(move || {
+                swarm_probe.handle_discovery_event(crate::discovery::DiscoveryEvent::PeerDiscovered(peer))
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some((id, probe_addr)) = probe {
+                spawn_probe(Arc::clone(&swarm), id, probe_addr, probe_timeout);
+            }
+            break;
         }
     }
 }

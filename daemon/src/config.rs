@@ -995,19 +995,130 @@ fn restrict_config_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `ip:port` where the port is the peer's gateway port.
-pub fn parse_manual_peer(value: &str) -> Result<SocketAddr> {
-    let addr: SocketAddr = value
-        .parse()
-        .with_context(|| format!("expected ip:port, got '{value}'"))?;
-    if addr.ip().is_unspecified() {
-        anyhow::bail!("manual peer address must be a specific ip, not {addr}");
+/// Parsed peer gateway target: either a literal socket address or a hostname + port (e.g. MagicDNS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerAddress {
+    Socket(SocketAddr),
+    HostPort { host: String, port: u16 },
+}
+
+impl std::fmt::Display for PeerAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PeerAddress::Socket(addr) => write!(f, "{addr}"),
+            PeerAddress::HostPort { host, port } => write!(f, "{host}:{port}"),
+        }
     }
-    if addr.port() == 0 {
+}
+
+impl PeerAddress {
+    /// Resolve into concrete socket addresses (IPv4 sorted before IPv6, deduplicated).
+    pub async fn resolve(&self) -> Result<Vec<SocketAddr>> {
+        match self {
+            PeerAddress::Socket(sa) => Ok(vec![*sa]),
+            PeerAddress::HostPort { host, port } => {
+                let resolved = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    tokio::net::lookup_host((host.as_str(), *port)),
+                )
+                .await
+                .with_context(|| format!("DNS lookup timed out for '{host}:{port}'"))?
+                .with_context(|| format!("could not resolve hostname '{host}'"))?;
+
+                let mut addrs: Vec<SocketAddr> = resolved
+                    .filter(|sa| !sa.ip().is_unspecified() && !sa.ip().is_multicast())
+                    .collect();
+                addrs.sort_by_key(|sa| (sa.is_ipv6(), sa.ip().to_string(), sa.port()));
+                addrs.dedup();
+                if addrs.is_empty() {
+                    anyhow::bail!("hostname '{host}' resolved to no usable addresses");
+                }
+                Ok(addrs)
+            }
+        }
+    }
+}
+
+/// Trim whitespace, strip accidental `http://` / `https://` prefixes, and drop trailing slashes.
+pub fn normalize_peer_input(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_scheme = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        &trimmed[8..]
+    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
+    without_scheme.trim_end_matches('/').trim().to_string()
+}
+
+fn is_valid_rfc1123_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.contains(':') {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.iter().all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_digit())) {
+        return false;
+    }
+    labels.iter().all(|label| {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+/// `ip:port` or `host:port` (such as MagicDNS) where the port is the peer's gateway port.
+pub fn parse_manual_peer(value: &str) -> Result<PeerAddress> {
+    let cleaned = normalize_peer_input(value);
+    if cleaned.is_empty()
+        || cleaned.contains('/')
+        || cleaned.contains('?')
+        || cleaned.contains('#')
+        || cleaned.contains('@')
+        || cleaned.chars().any(char::is_whitespace)
+    {
+        anyhow::bail!("expected host:port or ip:port, got '{value}'");
+    }
+
+    if let Ok(addr) = cleaned.parse::<SocketAddr>() {
+        if addr.ip().is_unspecified() {
+            anyhow::bail!("manual peer address must be a specific ip, not {addr}");
+        }
+        if addr.port() == 0 {
+            anyhow::bail!("manual peer port must not be 0");
+        }
+        return Ok(PeerAddress::Socket(addr));
+    }
+
+    if cleaned.starts_with('[') {
+        anyhow::bail!("expected [ipv6]:port, got '{value}'");
+    }
+
+    let Some((raw_host, port_str)) = cleaned.rsplit_once(':') else {
+        anyhow::bail!("expected host:port or ip:port, got '{value}'");
+    };
+    let port: u16 = port_str
+        .parse()
+        .with_context(|| format!("invalid port in '{value}'"))?;
+    if port == 0 {
         anyhow::bail!("manual peer port must not be 0");
     }
-    Ok(addr)
+
+    let host = raw_host.trim_end_matches('.');
+    if !is_valid_rfc1123_hostname(host) {
+        anyhow::bail!("invalid hostname or ip in '{value}'");
+    }
+    Ok(PeerAddress::HostPort {
+        host: host.to_ascii_lowercase(),
+        port,
+    })
 }
+
+pub use parse_manual_peer as parse_peer_address;
 
 /// Both TLS paths empty means plaintext. One path, or a missing file, refuses to start.
 pub fn validate_tls(cert: Option<&str>, key: Option<&str>) -> Result<()> {
@@ -1213,11 +1324,62 @@ telemetry_interval_ms = 1000
     }
 
     #[test]
-    fn manual_peer_requires_an_ip_and_port() {
-        assert!(parse_manual_peer("10.1.2.3:8080").is_ok());
-        assert!(parse_manual_peer("10.1.2.3:9100").is_ok());
-        assert!(parse_manual_peer("peer.local:8080").is_err());
+    fn manual_peer_requires_an_ip_or_hostname_and_port() {
+        assert_eq!(
+            parse_manual_peer("10.1.2.3:8080").unwrap(),
+            PeerAddress::Socket("10.1.2.3:8080".parse().unwrap())
+        );
+        assert_eq!(
+            parse_manual_peer("[fd7a:115c:a1e0::1]:9100").unwrap(),
+            PeerAddress::Socket("[fd7a:115c:a1e0::1]:9100".parse().unwrap())
+        );
+        assert_eq!(
+            parse_manual_peer("livingroom-ms-7e51:8080").unwrap(),
+            PeerAddress::HostPort {
+                host: "livingroom-ms-7e51".into(),
+                port: 8080,
+            }
+        );
+        assert_eq!(
+            parse_manual_peer("gamingpc.tail1234.ts.net:8080").unwrap(),
+            PeerAddress::HostPort {
+                host: "gamingpc.tail1234.ts.net".into(),
+                port: 8080,
+            }
+        );
+        assert_eq!(
+            parse_manual_peer("GamingPC.tail1234.ts.net.:8080").unwrap(),
+            PeerAddress::HostPort {
+                host: "gamingpc.tail1234.ts.net".into(),
+                port: 8080,
+            }
+        );
+        assert_eq!(
+            parse_manual_peer("http://livingroom-ms-7e51:8080/").unwrap(),
+            PeerAddress::HostPort {
+                host: "livingroom-ms-7e51".into(),
+                port: 8080,
+            }
+        );
+        assert_eq!(
+            parse_manual_peer("https://10.1.2.3:8080///").unwrap(),
+            PeerAddress::Socket("10.1.2.3:8080".parse().unwrap())
+        );
+
         assert!(parse_manual_peer("0.0.0.0:8080").is_err());
         assert!(parse_manual_peer("10.1.2.3:0").is_err());
+        assert!(parse_manual_peer("999.999.999.999:8080").is_err());
+        assert!(parse_manual_peer("livingroom-ms-7e51").is_err());
+        assert!(parse_manual_peer("http://host:8080/path").is_err());
+        assert!(parse_manual_peer("").is_err());
+        assert!(parse_manual_peer("-badhost:8080").is_err());
+    }
+
+    #[tokio::test]
+    async fn localhost_peer_address_resolves() {
+        let parsed = parse_manual_peer("http://localhost:8080/").unwrap();
+        let addrs = parsed.resolve().await.unwrap();
+        assert!(!addrs.is_empty());
+        assert!(addrs.iter().all(|a| a.port() == 8080));
     }
 }

@@ -12,6 +12,7 @@ import {
   getAdminKey,
   getApiKey,
   listNodes,
+  normalizePeerAddress,
   reconnectNode,
   removeNode,
   setTrust,
@@ -249,7 +250,7 @@ export function NodeManagement() {
     setAddError("");
     setAdding(true);
     try {
-      await addNode(addAddress.trim());
+      await addNode(normalizePeerAddress(addAddress));
       setAddAddress("");
       await refresh();
     } catch (e) {
@@ -291,7 +292,7 @@ export function NodeManagement() {
               type="text"
               value={addAddress}
               onChange={(e) => setAddAddress(e.target.value)}
-              placeholder="ip:port (e.g. 10.0.0.5:8080)"
+              placeholder="host:port or ip:port (e.g. gamingpc:8080)"
               className="field flex-1 px-2 py-1 text-xs"
               disabled={adding}
             />
@@ -307,7 +308,7 @@ export function NodeManagement() {
         </div>
         {nodes ? (
           nodes.length === 0 ? (
-            <div className="text-xs text-muted">No nodes observed. Add a peer by gateway address above.</div>
+            <div className="text-xs text-muted">No nodes observed. Add a peer by hostname or ip:port above.</div>
           ) : (
             <ul className="space-y-2 text-xs">
               {nodes.map((n) => (

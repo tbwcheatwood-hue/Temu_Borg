@@ -340,6 +340,33 @@ async fn udp_beacons_are_discovered_in_both_directions_and_expiry_marks_them_los
     let _ = beta_stop.send(true);
 }
 
+#[tokio::test]
+async fn add_node_accepts_hostname_with_scheme_and_trailing_slash() {
+    let root = tempfile::tempdir().unwrap();
+    let a_dir = root.path().join("a");
+    let b_dir = root.path().join("b");
+    std::fs::create_dir_all(&a_dir).unwrap();
+    std::fs::create_dir_all(&b_dir).unwrap();
+    let a_store = Arc::new(Store::open(&a_dir.join("swarm.db")).unwrap());
+    let b_store = Arc::new(Store::open(&b_dir.join("swarm.db")).unwrap());
+    let a_ident = NodeIdentity::generate("alpha".into()).unwrap();
+    let b_ident = NodeIdentity::generate("beta".into()).unwrap();
+    let b_id = b_ident.id().to_hex();
+    let a = serve_node(a_ident, a_store, a_dir, 1234, Vec::new(), false).await;
+    let b = serve_node(b_ident, b_store, b_dir, 1234, Vec::new(), false).await;
+
+    let added = authed(
+        reqwest::Method::POST,
+        &format!("http://{}/api/nodes/add", a.addr),
+        true,
+        Some(serde_json::json!({ "address": format!("http://localhost:{}/", b.addr.port()) })),
+    )
+    .await;
+    assert_eq!(added.status(), 200, "{}", added.text().await.unwrap());
+    let body: serde_json::Value = added.json().await.unwrap();
+    assert_eq!(body["node_id"], b_id);
+}
+
 fn signed_beacon(ident: &NodeIdentity, api_port: u16) -> Beacon {
     build_own_beacon(
         ident.id(),

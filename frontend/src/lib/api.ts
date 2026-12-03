@@ -197,14 +197,23 @@ export async function listNodes(): Promise<NodeInfo[]> {
   return (body.nodes ?? []) as NodeInfo[];
 }
 
-/** Manually add a peer by `ip:port`. Needs the admin API key. */
+/** Strip accidental http(s):// prefixes, trailing slashes, and whitespace. */
+export function normalizePeerAddress(address: string): string {
+  return address
+    .trim()
+    .replace(/^https?:\/\//i, "")
+    .replace(/\/+$/, "")
+    .trim();
+}
+
+/** Manually add a peer by `host:port` or `ip:port` (e.g. MagicDNS). Needs the admin API key. */
 export async function addNode(address: string): Promise<void> {
   await request(
     "/api/nodes/add",
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ address }),
+      body: JSON.stringify({ address: normalizePeerAddress(address) }),
     },
     "admin",
   );

@@ -757,7 +757,7 @@ async fn set_node_trust(
     .into_response()
 }
 
-/// Manually add a peer by its gateway address (`ip:port`). The gateway calls
+/// Manually add a peer by its gateway address (`host:port` or `ip:port`). The gateway calls
 /// `GET /api/node/identity` on the target to obtain its signed beacon, then
 /// registers it through the same discovery path used by UDP beacons. Trust is
 /// not granted automatically: the peer appears with `unknown` trust until an
@@ -767,16 +767,16 @@ async fn add_node(
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> Response {
     let address = match body.get("address").and_then(|a| a.as_str()) {
-        Some(a) if !a.is_empty() => a.trim(),
+        Some(a) if !a.trim().is_empty() => a.trim(),
         _ => {
             return api_error(
                 StatusCode::BAD_REQUEST,
-                "body must be {\"address\": \"ip:port\"}",
+                "body must be {\"address\": \"host:port\"}",
             )
         }
     };
-    let addr: SocketAddr = match address.parse() {
-        Ok(a) => a,
+    let parsed = match crate::config::parse_manual_peer(address) {
+        Ok(p) => p,
         Err(e) => {
             return api_error(
                 StatusCode::BAD_REQUEST,
@@ -784,17 +784,51 @@ async fn add_node(
             )
         }
     };
-    let beacon = match state.node_client.identity_beacon(addr).await {
-        Ok(beacon) => beacon,
+    let resolved = match parsed.resolve().await {
+        Ok(addrs) => addrs,
         Err(e) => {
-            return api_error(StatusCode::BAD_GATEWAY, format!("could not reach peer at {address}: {e}"))
+            return api_error(
+                StatusCode::BAD_GATEWAY,
+                format!("could not resolve peer '{address}': {e}"),
+            )
         }
+    };
+    let allowed: Vec<SocketAddr> = resolved
+        .into_iter()
+        .filter(|sa| state.swarm.subnet_filter().allows_ip(sa.ip()))
+        .collect();
+    if allowed.is_empty() {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "peer address is outside authorized local subnets",
+        );
+    }
+
+    let mut chosen: Option<(SocketAddr, Beacon)> = None;
+    let mut last_err = String::new();
+    for candidate in allowed {
+        match state.node_client.identity_beacon(candidate).await {
+            Ok(beacon) => {
+                chosen = Some((candidate, beacon));
+                break;
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+    let Some((addr, beacon)) = chosen else {
+        return api_error(
+            StatusCode::BAD_GATEWAY,
+            format!("could not reach peer at {address}: {last_err}"),
+        );
     };
     let Some(mut peer) = peer_from_verified_beacon(&beacon, addr.ip()) else {
         return api_error(StatusCode::UNAUTHORIZED, "peer identity failed signature verification");
     };
     // The port we connected to is the gateway, even if the beacon names another one.
     peer.api_port = addr.port();
+    peer.source = crate::link::DiscoverySource::Manual;
     if peer.node_id == state.swarm.identity() {
         return api_error(StatusCode::BAD_REQUEST, "cannot add this node itself");
     }
@@ -834,18 +868,44 @@ async fn add_node_endpoint(
     }
     let address = match body.get("address").and_then(|a| a.as_str()) {
         Some(a) if !a.trim().is_empty() => a.trim(),
-        _ => return api_error(StatusCode::BAD_REQUEST, "body must be {\"address\": \"ip:port\"}"),
+        _ => return api_error(StatusCode::BAD_REQUEST, "body must be {\"address\": \"host:port\"}"),
     };
-    let addr: SocketAddr = match address.parse() {
-        Ok(a) => a,
+    let parsed = match crate::config::parse_manual_peer(address) {
+        Ok(p) => p,
         Err(e) => return api_error(StatusCode::BAD_REQUEST, format!("invalid address '{address}': {e}")),
     };
-    if !state.swarm.subnet_filter().allows_ip(addr.ip()) {
+    let resolved = match parsed.resolve().await {
+        Ok(addrs) => addrs,
+        Err(e) => {
+            return api_error(
+                StatusCode::BAD_GATEWAY,
+                format!("could not resolve endpoint '{address}': {e}"),
+            )
+        }
+    };
+    let allowed: Vec<SocketAddr> = resolved
+        .into_iter()
+        .filter(|sa| state.swarm.subnet_filter().allows_ip(sa.ip()))
+        .collect();
+    if allowed.is_empty() {
         return api_error(StatusCode::FORBIDDEN, "endpoint address is outside authorized local subnets");
     }
-    let beacon = match state.node_client.identity_beacon(addr).await {
-        Ok(beacon) => beacon,
-        Err(e) => return api_error(StatusCode::BAD_GATEWAY, format!("could not reach endpoint {addr}: {e}")),
+    let mut chosen: Option<(SocketAddr, Beacon)> = None;
+    let mut last_err = String::new();
+    for candidate in allowed {
+        match state.node_client.identity_beacon(candidate).await {
+            Ok(beacon) => {
+                chosen = Some((candidate, beacon));
+                break;
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    let Some((addr, beacon)) = chosen else {
+        return api_error(
+            StatusCode::BAD_GATEWAY,
+            format!("could not reach endpoint {address}: {last_err}"),
+        );
     };
     let Some(verified) = peer_from_verified_beacon(&beacon, addr.ip()) else {
         return api_error(StatusCode::UNAUTHORIZED, "endpoint identity failed signature verification");
