@@ -1,26 +1,35 @@
 // Real code editor backed by CodeMirror 6. Syntax highlighting, line numbers,
 // language modes, undo history, and keybindings all come from CodeMirror
 // running in the browser; nothing is simulated.
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useEffect, useRef } from "react";
 import { EditorView, basicSetup } from "codemirror";
-import { keymap, lineNumbers, highlightActiveLineGutter } from "@codemirror/view";
-import { EditorState } from "@codemirror/state";
-import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
-import { searchKeymap, highlightSelectionMatches } from "@codemirror/search";
-import { indentOnInput, bracketMatching, foldGutter, foldKeymap } from "@codemirror/language";
+import { Compartment, EditorState, type Extension } from "@codemirror/state";
 import { oneDark } from "@codemirror/theme-one-dark";
 import { javascript } from "@codemirror/lang-javascript";
 import { json } from "@codemirror/lang-json";
 import { python } from "@codemirror/lang-python";
 
-const langByName: Record<string, unknown> = {
-  javascript: javascript(),
-  typescript: javascript(),
-  js: javascript(),
-  ts: javascript(),
-  json: json(),
-  python: python(),
-};
+function languageExtension(language: string): Extension {
+  switch (language) {
+    case "javascript":
+    case "js":
+      return javascript();
+    case "jsx":
+      return javascript({ jsx: true });
+    case "typescript":
+    case "ts":
+      return javascript({ typescript: true });
+    case "tsx":
+      return javascript({ typescript: true, jsx: true });
+    case "json":
+      return json();
+    case "python":
+    case "py":
+      return python();
+    default:
+      return [];
+  }
+}
 
 interface CodeEditorProps {
   value: string;
@@ -33,40 +42,33 @@ export function CodeEditor({ value, language, onChange, readOnly = false }: Code
   const ref = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const onChangeRef = useRef(onChange);
-  onChangeRef.current = onChange;
+  const langCompartment = useRef(new Compartment());
+  const readOnlyCompartment = useRef(new Compartment());
 
-  // Extensions only change when language/readOnly change. onChange is read
-  // through a ref so a new callback prop does not recreate the editor state
-  // (which would destroy the cursor on every keystroke).
-  const extensions = useMemo(() => {
-    const lang = langByName[language] || undefined;
-    return [
-      basicSetup,
-      lineNumbers(),
-      highlightActiveLineGutter(),
-      highlightSelectionMatches(),
-      keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap, ...foldKeymap]),
-      history(),
-      indentOnInput(),
-      bracketMatching(),
-      foldGutter(),
-      oneDark,
-      EditorView.updateListener.of((update) => {
-        if (update.docChanged) {
-          onChangeRef.current(update.state.doc.toString());
-        }
-      }),
-      EditorView.editable.of(!readOnly),
-      lang ? [lang] : [],
-    ];
-  }, [language, readOnly]);
+  useEffect(() => {
+    onChangeRef.current = onChange;
+  }, [onChange]);
 
   useEffect(() => {
     if (!ref.current) return;
-    const view = new EditorView({
-      state: EditorState.create({ doc: value, extensions }),
-      parent: ref.current,
+    const state = EditorState.create({
+      doc: value,
+      extensions: [
+        basicSetup,
+        oneDark,
+        langCompartment.current.of(languageExtension(language)),
+        readOnlyCompartment.current.of([
+          EditorView.editable.of(!readOnly),
+          EditorState.readOnly.of(readOnly),
+        ]),
+        EditorView.updateListener.of((update) => {
+          if (update.docChanged) {
+            onChangeRef.current(update.state.doc.toString());
+          }
+        }),
+      ],
     });
+    const view = new EditorView({ state, parent: ref.current });
     viewRef.current = view;
     return () => {
       view.destroy();
@@ -75,15 +77,25 @@ export function CodeEditor({ value, language, onChange, readOnly = false }: Code
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Recreate state only when extensions actually change (language/readOnly),
-  // preserving the current document text.
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
-    view.setState(EditorState.create({ doc: view.state.doc.toString(), extensions }));
-  }, [extensions]);
+    view.dispatch({
+      effects: langCompartment.current.reconfigure(languageExtension(language)),
+    });
+  }, [language]);
 
-  // Update the doc from an external value change without touching cursor/selection.
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: readOnlyCompartment.current.reconfigure([
+        EditorView.editable.of(!readOnly),
+        EditorState.readOnly.of(readOnly),
+      ]),
+    });
+  }, [readOnly]);
+
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;

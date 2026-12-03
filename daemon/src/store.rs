@@ -10,7 +10,7 @@ use chrono::Utc;
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// A trusted or paired peer restored from disk, including the address it was pinned to.
 #[derive(Debug, Clone)]
@@ -47,12 +47,32 @@ impl Store {
             std::fs::create_dir_all(parent).context("creating store directory")?;
         }
         let conn = Connection::open(path).context("opening sqlite database")?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;",
+        )
+        .context("configuring sqlite pragmas")?;
         conn.execute_batch(include_str!("schema.sql"))
             .context("applying schema")?;
         ensure_node_columns(&conn).context("extending node table")?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    /// Run a blocking store operation on Tokio's blocking thread pool so
+    /// SQLite I/O never stalls async HTTP/SSE worker threads.
+    pub async fn run_blocking<F, T>(self: &Arc<Self>, f: F) -> Result<T>
+    where
+        F: FnOnce(&Store) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || f(&store))
+            .await
+            .context("sqlite blocking task panicked")?
     }
 
     pub fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -195,8 +215,14 @@ impl Store {
     /// Keep only the newest `keep` routing-log rows so the table cannot grow forever.
     pub fn prune_routing_log(&self, keep: usize) -> Result<()> {
         let conn = self.conn();
+        if keep == 0 {
+            conn.execute("DELETE FROM routing_log", [])?;
+            return Ok(());
+        }
         conn.execute(
-            "DELETE FROM routing_log WHERE id NOT IN (SELECT id FROM routing_log ORDER BY id DESC LIMIT ?1)",
+            "DELETE FROM routing_log WHERE id <= (
+                 SELECT id FROM routing_log ORDER BY id DESC LIMIT 1 OFFSET ?1
+             )",
             params![keep as i64],
         )?;
         Ok(())
@@ -226,18 +252,12 @@ impl Store {
     /// Kept in `kv` so a restart does not silently drop them.
     pub fn model_roles(&self) -> Result<HashMap<String, String>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT v FROM kv WHERE k='model_roles'")?;
-        let row = stmt.query_row([], |r| r.get::<_, String>(0));
-        let raw = match row {
-            Ok(raw) => raw,
-            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(HashMap::new()),
-            Err(e) => return Err(e.into()),
-        };
-        Ok(serde_json::from_str(&raw).unwrap_or_default())
+        read_model_roles(&conn)
     }
 
     pub fn set_model_role(&self, role: &str, model: Option<&str>) -> Result<()> {
-        let mut roles = self.model_roles()?;
+        let conn = self.conn();
+        let mut roles = read_model_roles(&conn)?;
         match model {
             Some(model) => {
                 roles.insert(role.to_string(), model.to_string());
@@ -246,7 +266,6 @@ impl Store {
                 roles.remove(role);
             }
         }
-        let conn = self.conn();
         conn.execute(
             "INSERT OR REPLACE INTO kv (k, v) VALUES ('model_roles', ?1)",
             params![serde_json::to_string(&roles)?],
@@ -286,7 +305,7 @@ impl Store {
 
     pub fn set_scheduling_profile(&self, profile: SchedulingProfile) -> Result<()> {
         let conn = self.conn();
-        let ser = serde_json::to_string(&profile).unwrap();
+        let ser = serde_json::to_string(&profile)?;
         conn.execute(
             "INSERT OR REPLACE INTO kv (k, v) VALUES ('scheduling_profile', ?1)",
             params![ser],
@@ -379,10 +398,32 @@ impl Store {
     }
 }
 
+fn read_model_roles(conn: &Connection) -> Result<HashMap<String, String>> {
+    let mut stmt = conn.prepare("SELECT v FROM kv WHERE k='model_roles'")?;
+    let row = stmt.query_row([], |r| r.get::<_, String>(0));
+    let raw = match row {
+        Ok(raw) => raw,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(HashMap::new()),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(serde_json::from_str(&raw).unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::SystemTime;
+
+    #[test]
+    fn store_enables_wal_and_pragmas() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let store = Store::open(&path).unwrap();
+        let conn = store.conn();
+        let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        let fk: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode.to_lowercase(), "wal");
+        assert_eq!(fk, 1);
+    }
 
     #[test]
     fn store_node_and_trust() {
@@ -395,6 +436,7 @@ mod tests {
             .unwrap();
         store.set_node_trust(&id, TrustState::Trusted).unwrap();
         store.touch_node(&id).unwrap();
+        assert_eq!(store.node_trust(&id).unwrap(), Some(TrustState::Trusted));
     }
 
     #[test]
@@ -408,6 +450,11 @@ mod tests {
             .unwrap();
         store.upsert_role("swarm/coder", Some("coding tasks")).unwrap();
         store.assign_role(&id, "swarm/coder").unwrap();
+        store.set_model_role("coder", Some("qwen-2.5-coder")).unwrap();
+        assert_eq!(
+            store.model_roles().unwrap().get("coder").map(String::as_str),
+            Some("qwen-2.5-coder")
+        );
         store
             .set_scheduling_profile(SchedulingProfile::ModelAffinity)
             .unwrap();
@@ -416,7 +463,7 @@ mod tests {
     }
 
     #[test]
-    fn record_metrics() {
+    fn record_metrics_and_prune() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("store.db");
         let store = Store::open(&path).unwrap();
@@ -427,13 +474,16 @@ mod tests {
         store
             .record_metric(&id, "tokens_per_sec", 42.5, Utc::now().timestamp())
             .unwrap();
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        store
-            .record_routing_decision("req-1", "llama-3.1-8b", &id, 0.92, "affinity")
+        for i in 0..5 {
+            store
+                .record_routing_decision(&format!("req-{i}"), "llama-3.1-8b", &id, 0.92, "affinity")
+                .unwrap();
+        }
+        store.prune_routing_log(2).unwrap();
+        let count: i64 = store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM routing_log", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(now, now);
+        assert_eq!(count, 2);
     }
 }

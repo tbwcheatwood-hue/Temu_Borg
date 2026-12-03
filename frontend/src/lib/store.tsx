@@ -5,10 +5,10 @@ import {
   useCallback,
   useContext,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
-import type { ChatMessage } from "../lib/api";
 
 export interface OpenFile {
   id: string;
@@ -58,9 +58,48 @@ interface WorkspaceState {
 const Context = createContext<WorkspaceState | null>(null);
 
 export function useWorkspace(): WorkspaceState {
-    const store = useContext(Context);
+  const store = useContext(Context);
   if (!store) throw new Error("useWorkspace must be used inside a WorkspaceProvider");
   return store;
+}
+
+function languageFor(path: string): string {
+  const name = path.split("/").pop() || path;
+  const dot = name.lastIndexOf(".");
+  if (dot <= 0) return "plaintext";
+  const ext = name.slice(dot).toLowerCase();
+  switch (ext) {
+    case ".tsx":
+      return "tsx";
+    case ".ts":
+      return "typescript";
+    case ".jsx":
+      return "jsx";
+    case ".js":
+      return "javascript";
+    case ".py":
+      return "python";
+    case ".rs":
+      return "rust";
+    case ".go":
+      return "go";
+    case ".toml":
+      return "toml";
+    case ".json":
+      return "json";
+    case ".md":
+      return "markdown";
+    case ".css":
+      return "css";
+    case ".html":
+      return "html";
+    case ".sql":
+      return "sql";
+    case ".sh":
+      return "shell";
+    default:
+      return "plaintext";
+  }
 }
 
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
@@ -74,53 +113,30 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [assistantVisible, setAssistantVisible] = useState(true);
   const [activeActivity, setActiveActivity] = useState<"explorer" | "nodes">("explorer");
   const [nodeGridVisible, setNodeGridVisible] = useState(true);
+  const openFilesRef = useRef(openFiles);
+  openFilesRef.current = openFiles;
+  const terminalSessionsRef = useRef(terminalSessions);
+  terminalSessionsRef.current = terminalSessions;
+  const nextTerminalNumberRef = useRef(1);
 
-  const languageFor = (path: string): string => {
-    const ext = path.slice(path.lastIndexOf(".")).toLowerCase();
-    switch (ext) {
-      case ".ts":
-      case ".tsx":
-        return "typescript";
-      case ".js":
-      case ".jsx":
-        return "javascript";
-      case ".py":
-        return "python";
-      case ".rs":
-        return "rust";
-      case ".go":
-        return "go";
-      case ".toml":
-        return "toml";
-      case ".json":
-        return "json";
-      case ".md":
-        return "markdown";
-      case ".css":
-        return "css";
-      case ".html":
-        return "html";
-      case ".sh":
-        return "shell";
-      default:
-        return "plaintext";
+  const openFile = useCallback((path: string) => {
+    const existing = openFilesRef.current.find((f) => f.path === path);
+    if (existing) {
+      setActiveFileId(existing.id);
+      return;
     }
-  };
-
-  const openFile = useCallback(
-    (path: string) => {
-      const existing = openFiles.find((f) => f.path === path);
-      if (existing) {
-        setActiveFileId(existing.id);
-        return;
-      }
-      const id = crypto.randomUUID();
-      const file: OpenFile = { id, path, name: path.split("/").pop() || path, language: languageFor(path), content: "", dirty: false };
-      setOpenFiles((prev) => [...prev, file]);
-      setActiveFileId(id);
-    },
-    [openFiles],
-  );
+    const id = crypto.randomUUID();
+    const file: OpenFile = {
+      id,
+      path,
+      name: path.split("/").pop() || path,
+      language: languageFor(path),
+      content: "",
+      dirty: false,
+    };
+    setOpenFiles((prev) => [...prev, file]);
+    setActiveFileId(id);
+  }, []);
 
   const updateFileContent = useCallback((id: string, content: string, dirty = true) => {
     setOpenFiles((prev) =>
@@ -133,8 +149,15 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const closeFile = useCallback((id: string) => {
-    setOpenFiles((prev) => prev.filter((f) => f.id !== id));
-    setActiveFileId((current) => (current === id ? null : current));
+    const currentFiles = openFilesRef.current;
+    const idx = currentFiles.findIndex((f) => f.id === id);
+    const remaining = currentFiles.filter((f) => f.id !== id);
+    setOpenFiles(remaining);
+    setActiveFileId((current) => {
+      if (current !== id) return current;
+      if (remaining.length === 0) return null;
+      return remaining[Math.min(idx, remaining.length - 1)].id;
+    });
   }, []);
 
   const closeOthers = useCallback((id: string) => {
@@ -148,14 +171,22 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const addTerminal = useCallback(() => {
     const id = crypto.randomUUID();
-    const session: TerminalSession = { id, name: `Terminal ${terminalSessions.length + 1}`, cols: 80, rows: 24 };
+    const num = nextTerminalNumberRef.current++;
+    const session: TerminalSession = { id, name: `Terminal ${num}`, cols: 80, rows: 24 };
     setTerminalSessions((prev) => [...prev, session]);
     setActiveTerminalId(id);
-  }, [terminalSessions.length]);
+  }, []);
 
   const removeTerminal = useCallback((id: string) => {
-    setTerminalSessions((prev) => prev.filter((t) => t.id !== id));
-    setActiveTerminalId((current) => (current === id ? null : current));
+    const currentSessions = terminalSessionsRef.current;
+    const idx = currentSessions.findIndex((t) => t.id === id);
+    const remaining = currentSessions.filter((t) => t.id !== id);
+    setTerminalSessions(remaining);
+    setActiveTerminalId((current) => {
+      if (current !== id) return current;
+      if (remaining.length === 0) return null;
+      return remaining[Math.min(idx, remaining.length - 1)].id;
+    });
   }, []);
 
   const setActiveTerminal = useCallback((id: string | null) => {
@@ -226,7 +257,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     ],
   );
 
-    return (
-      <Context.Provider value={value}>{children}</Context.Provider>
-    );
+  return (
+    <Context.Provider value={value}>{children}</Context.Provider>
+  );
 }
