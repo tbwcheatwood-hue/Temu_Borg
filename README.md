@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  Discover authorized machines automatically across Ethernet, Wi-Fi, IPv4, IPv6, and mDNS — monitor real link quality in real time, broker per-GPU VRAM safely, and route OpenAI-compatible inference and multi-agent workflows across your LAN without cloud dependencies.
+  Discover authorized machines automatically across Ethernet, Wi-Fi, IPv4, IPv6, mDNS, and Tailscale — monitor real link quality in real time, broker per-GPU VRAM safely, and route OpenAI-compatible inference and multi-agent workflows across your LAN without cloud dependencies.
 </p>
 
 ---
@@ -84,7 +84,7 @@ Temu Borg cleanly separates four cooperating planes inside `lm-swarm-daemon`:
 
 ![Multi-Protocol LAN Discovery and Multi-Path Failover](docs/images/multipath-discovery.svg)
 
-Temu Borg treats each physical computer as **one logical `NodeId`** (`SHA-256(Ed25519 public key)`) capable of advertising and maintaining **multiple independently monitored network endpoints** (Ethernet, Wi-Fi, IPv4, IPv6, routed LAN).
+Temu Borg treats each physical computer as **one logical `NodeId`** (`SHA-256(Ed25519 public key)`) capable of advertising and maintaining **multiple independently monitored network endpoints** (Ethernet, Wi-Fi, IPv4, IPv6, routed LAN, and Tailscale).
 
 ### Discovery Protocols
 
@@ -98,8 +98,8 @@ Temu Borg treats each physical computer as **one logical `NodeId`** (`SHA-256(Ed
 | **ARP Neighbor Awareness** | [`discovery/interfaces.rs`](daemon/src/discovery/interfaces.rs) | Optional read-only `/proc/net/arp` awareness (`discovery.enable_arp_awareness = true`) exposed in `GET /api/network/diagnostics`, strictly filtered by `SubnetFilter`. Never implies authorization. |
 
 ### Resilient Supervisors & Multi-Path Mechanics
-- **Automatic Recovery**: `run_udp_supervisor` and `run_mdns_supervisor` wrap discovery loops with bounded exponential backoff (`1s -> 2s -> 4s -> 8s -> 16s -> 30s`) so port conflicts or transient interface outages never crash the daemon.
-- **No Duplicate Nodes**: Discovering the same peer simultaneously over Ethernet, Wi-Fi, IPv4, IPv6, or mDNS updates endpoints under one `NodeInfo` (`MAX_PEERS = 256`, `MAX_ENDPOINTS_PER_PEER = 8`) and persists verified paths in SQLite (`peer_endpoints`).
+- **Automatic Recovery**: `run_udp_supervisor`, `run_mdns_supervisor`, and `run_tailscale_supervisor` wrap discovery loops with bounded exponential backoff so port conflicts, transient interface outages, or an absent/stopped `tailscale` daemon never crash the daemon.
+- **No Duplicate Nodes**: Discovering the same peer simultaneously over Ethernet, Wi-Fi, IPv4, IPv6, mDNS, or Tailscale updates endpoints under one `NodeInfo` (`MAX_PEERS = 256`, `MAX_ENDPOINTS_PER_PEER = 8`) and persists verified paths in SQLite (`peer_endpoints`).
 - **UDP Timeout Tolerance**: If UDP beacons temporarily drop while TCP `/api/node/status` heartbeats remain healthy, the peer stays `Connected` and schedulable.
 - **DHCP & New-Interface Transitions**: Unverified address changes on trusted peers are held as `Candidate` (`pending_address`) until verified cryptographically via signed `/api/node/status` or explicit operator acceptance (`reconnect` / `POST /api/nodes/{id}/endpoints`).
 - **Hysteresis & Safe Failover**: `select_best_route` ([`link/multipath.rs`](daemon/src/link/multipath.rs)) enforces a configurable cooldown (`route_switch_cooldown_secs`, default `15s`) and score margin (`route_hysteresis_margin`, default `0.12`) to prevent flapping, while immediately triggering emergency failover if the active path fails 2 probes or drops below threshold. Data-plane proxying retries backup endpoints **strictly on TCP connect failure** (`e.is_connect()`), guaranteeing zero duplicate request execution once any request connects.
@@ -144,7 +144,7 @@ The scheduler ([`control/scheduler.rs`](daemon/src/control/scheduler.rs)) scores
 
 ## Security Model
 
-- **Discovery != Trust**: Receiving a valid signed UDP/mDNS beacon never authorizes a peer to execute workloads or call node lifecycle routes. Peers stay `unknown` until explicitly approved via `POST /api/nodes/{id}/trust`, `POST /api/nodes/{id}/connect`, or `auth.trusted_nodes`. `revoked` peers are dropped and ignored across restarts.
+- **Discovery != Trust**: Receiving a valid signed UDP/mDNS/Tailscale beacon never authorizes a peer to execute workloads or call node lifecycle routes. Peers stay `unknown` until explicitly approved via `POST /api/nodes/{id}/trust`, `POST /api/nodes/{id}/connect`, or `auth.trusted_nodes`. `revoked` peers are dropped and ignored across restarts.
 - **Cryptographic Identity**: Every node owns an Ed25519 keypair (`NodeId = SHA-256(pub_key)`). Beacons carry a signature and timestamp (`<= 120s` skew, replay-cached). Node-to-node API requests carry Ed25519 signatures over method, path, SHA-256 body hash, timestamp (`<= 60s`), and nonce.
 - **Observed Address Wins**: Beacons contain no IP field; peers always record the packet/socket source IP and ignore unverified IP changes on trusted nodes until verified.
 - **Pre-Parse Flood & Boundary Guards**: UDP discovery drops packets `> 16 KiB`, unauthorized subnets (`SubnetFilter`, blocking public/Teredo/6to4 IPs unless explicitly configured), and per-IP floods (`max_packets_per_sec_per_ip`) **before** JSON parsing or signature verification. API keys and secrets are never emitted in discovery beacons.
@@ -329,11 +329,11 @@ See [`docs/API.md`](docs/API.md) for full request/response schemas.
 | `/api/nodes/{id}/reconnect` | `POST` | admin key | Resume peer, verify pending move, and re-probe |
 | `/api/nodes/{id}/endpoints` | `POST` | admin key | Verify and attach an additional multi-path endpoint to an existing peer |
 | `/api/nodes/{id}/workloads` | `POST` | admin key | Toggle `{"accepting_workloads": true \| false}` |
-| `/api/network/diagnostics` | `GET` | admin key | Local adapters, UDP/multicast/IPv6/mDNS diagnostics, ARP cache, and peer path summary |
+| `/api/network/diagnostics` | `GET` | admin key | Local adapters, UDP/multicast/IPv6/mDNS/Tailscale diagnostics, ARP cache, and peer path summary |
 | `/api/roles` / `/api/roles/{role}` | `POST` / `DELETE` | admin key | Persist `swarm/<role>` model assignments |
 | `/api/scheduling` | `GET` / `POST` | admin key | Read or switch active scheduling profile |
 | `/telemetry` | `WS` | first-frame `{"api_key":...}` | Real-time hardware + link-quality telemetry stream |
-| `/api/node/identity` | `GET` | signed payload | Unauthenticated signed beacon for manual/mDNS verification |
+| `/api/node/identity` | `GET` | signed payload | Unauthenticated signed beacon for manual/mDNS/Tailscale verification |
 | `/api/node/probe` | `POST` | rate-limited sink | 1 MiB bandwidth probe sink (`2 rps/IP`) |
 | `/api/node/{trust,status,models,models/load,models/unload}` | `GET` / `POST` | Ed25519 node sig | Signed peer-to-peer trust, status, and VRAM lifecycle routes |
 
@@ -342,7 +342,7 @@ See [`docs/API.md`](docs/API.md) for full request/response schemas.
 ## Testing & Verification
 
 ```bash
-# Run full Rust unit + integration test suite (247 tests)
+# Run full Rust unit + integration test suite (254 tests)
 cargo test --no-fail-fast
 
 # Build release daemon
@@ -352,7 +352,7 @@ cargo build --release
 cd frontend && npm run build
 ```
 
-The automated test suite includes [daemon/tests/network_resilience.rs](daemon/tests/network_resilience.rs) covering multi-node UDP/mDNS discovery, peer-table scalability bounds, UDP port-conflict supervisor recovery, UDP timeouts with healthy TCP heartbeats, DHCP address transitions, simultaneous Wi-Fi + Ethernet endpoints, live primary-to-backup failover, data-plane connect-only failover without duplicate execution, link-quality scoring tiers & hysteresis, circuit-breaker tripping/recovery, IPv6 `[::1]` formatting & endpoints, and flood/oversize/invalid-signature security filtering.
+The automated test suite (`254` tests across unit suites, [daemon/tests/network_resilience.rs](daemon/tests/network_resilience.rs), [daemon/src/discovery/tailscale.rs](daemon/src/discovery/tailscale.rs), [daemon/src/node_pair_test.rs](daemon/src/node_pair_test.rs), and `daemon/tests/{qr,shutdown}.rs`) covers multi-node UDP/mDNS discovery, Tailscale `status --json` parsing and signed `/api/node/identity` probing, MagicDNS hostname parsing, peer-table scalability bounds, UDP port-conflict supervisor recovery, UDP timeouts with healthy TCP heartbeats, DHCP address transitions, simultaneous Wi-Fi + Ethernet endpoints, live primary-to-backup failover, data-plane connect-only failover without duplicate execution, link-quality scoring tiers & hysteresis, circuit-breaker tripping/recovery, IPv6 `[::1]` formatting & endpoints, and flood/oversize/invalid-signature security filtering.
 
 ---
 
@@ -385,7 +385,7 @@ Temu_Borg/
 │       ├── registry.rs             # Model inventory & role mapping
 │       ├── hardware/               # sysinfo / hwmon / nvidia-smi adapters
 │       ├── lms/                    # LM Studio CLI + REST adapters
-│       ├── discovery/              # interfaces.rs, beacon.rs (broadcast/multicast/IPv6), mdns.rs
+│       ├── discovery/              # interfaces.rs, beacon.rs (broadcast/multicast/IPv6), mdns.rs, tailscale.rs
 │       ├── link/                   # probe.rs, quality.rs, multipath.rs
 │       ├── llama.rs                # Optional llama.cpp + RPC planner
 │       ├── telemetry.rs            # Non-blocking WebSocket broadcast hub
@@ -432,7 +432,7 @@ Temu_Borg/
 | Phase | Feature | Status |
 |---|---|---|
 | 1 | Daemon, LM Studio detection, Ed25519 identity, trust store, TOML config | Implemented |
-| 2 | Multi-protocol LAN discovery (directed broadcast, IPv4/IPv6 multicast, mDNS, manual, ARP diag) | Implemented |
+| 2 | Multi-protocol LAN discovery (directed broadcast, IPv4/IPv6 multicast, mDNS, Tailscale, MagicDNS, manual, ARP diag) | Implemented |
 | 3 | Continuous link-quality scoring, multi-path endpoints, hysteresis routing & connect failover | Implemented |
 | 4 | OpenAI-compatible gateway, streaming SSE, VRAM broker, signed remote model lifecycle | Implemented |
 | 5 | Multi-agent orchestrator, per-GPU admission, judge consensus, circuit breakers, sandboxed tools & MCP | Implemented |
