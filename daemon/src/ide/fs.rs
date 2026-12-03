@@ -245,10 +245,22 @@ async fn write_file_inner(root: &Path, user_path: &str, content: &str) -> Result
         return Err(format!("content exceeds {MAX_WRITE} bytes"));
     }
     let path = sandbox::resolve(root, user_path)?;
+    place_file(root, &path, user_path, content).await
+}
+
+/// Rechecks the parent after creating it. `resolve` can only see the tree
+/// that existed when it ran, so a parent swapped for a symlink in between
+/// must not receive the write.
+async fn place_file(root: &Path, path: &Path, user_path: &str, content: &str) -> Result<String, String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
+        let parent_real = fs::canonicalize(parent).await.map_err(|e| e.to_string())?;
+        let root_real = fs::canonicalize(root).await.map_err(|e| e.to_string())?;
+        if parent_real != root_real && !parent_real.starts_with(&root_real) {
+            return Err("path escapes the workspace".into());
+        }
     }
-    fs::write(&path, content).await.map_err(|e| e.to_string())?;
+    fs::write(path, content).await.map_err(|e| e.to_string())?;
     Ok(format!("wrote {} ({} bytes)", user_path, content.len()))
 }
 
@@ -399,6 +411,20 @@ mod tests {
 
         sync_fs::remove_file(&target).ok();
         sync_fs::remove_file(&link).ok();
+    }
+
+    #[tokio::test]
+    async fn a_parent_swapped_for_a_symlink_does_not_receive_the_write() {
+        let (_dir, root) = make_root();
+        let outside = tempfile::tempdir().unwrap();
+        let parent = root.join("swap");
+        sync_fs::create_dir(&parent).unwrap();
+        let path = parent.join("secret.txt");
+        sync_fs::remove_dir(&parent).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &parent).unwrap();
+        let err = place_file(&root, &path, "swap/secret.txt", "nope").await.unwrap_err();
+        assert!(err.contains("escapes"), "{err}");
+        assert!(!outside.path().join("secret.txt").exists());
     }
 
     #[tokio::test]
