@@ -8,6 +8,7 @@
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 #[derive(Clone, Debug)]
 pub struct SandboxPolicy {
@@ -235,35 +236,39 @@ pub async fn run_command(policy: &SandboxPolicy, command: &str) -> Result<String
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     cmd.kill_on_drop(true);
-    let collected = tokio::time::timeout(policy.command_timeout, cmd.output()).await;
-    let output = match collected {
-        Ok(Ok(output)) => output,
-        Ok(Err(e)) => return Err(format!("failed to start command: {e}")),
+    let started = cmd.spawn().map_err(|e| format!("failed to start command: {e}"));
+    let mut child = match started {
+        Ok(child) => child,
+        Err(e) => return Err(e),
+    };
+    let collect = async {
+        let mut stdout = child.stdout.take();
+        let mut stderr = child.stderr.take();
+        let (bytes, truncated) = drain_capped(&mut stdout, &mut stderr, policy.max_output).await;
+        if truncated {
+            let _ = child.kill().await;
+        }
+        let status = child.wait().await.map_err(|e| format!("waiting for command: {e}"))?;
+        Ok::<_, String>((status, bytes, truncated))
+    };
+    let (status, bytes, truncated) = match tokio::time::timeout(policy.command_timeout, collect).await {
+        Ok(Ok(collected)) => collected,
+        Ok(Err(e)) => return Err(e),
         Err(_) => return Err(format!("command timed out after {}s", policy.command_timeout.as_secs())),
     };
-    let mut text = String::new();
-    text.push_str(&String::from_utf8_lossy(&output.stdout));
-    if !output.stderr.is_empty() {
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&String::from_utf8_lossy(&output.stderr));
-    }
-    let truncated = if text.len() > policy.max_output {
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if text.len() > policy.max_output {
         let mut end = policy.max_output;
         while !text.is_char_boundary(end) && end > 0 {
             end -= 1;
         }
         text.truncate(end);
-        true
-    } else {
-        false
-    };
-    let code = output.status.code().unwrap_or(-1);
+    }
+    let code = status.code().unwrap_or(-1);
     if truncated {
         text.push_str("\n[truncated]");
     }
-    if output.status.success() {
+    if status.success() {
         if text.is_empty() {
             Ok(format!("exit {code}"))
         } else {
@@ -272,6 +277,62 @@ pub async fn run_command(policy: &SandboxPolicy, command: &str) -> Result<String
     } else {
         Err(format!("exit {code}\n{text}"))
     }
+}
+
+/// Read stdout and stderr together until both close or `max` bytes have arrived.
+///
+/// A stream that stays open without data must not hold the other stream open
+/// until the command timeout. Hitting the cap returns immediately so the
+/// caller can kill the child.
+async fn drain_capped(
+    stdout: &mut Option<tokio::process::ChildStdout>,
+    stderr: &mut Option<tokio::process::ChildStderr>,
+    max: usize,
+) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut out_buf = [0u8; 8192];
+    let mut err_buf = [0u8; 8192];
+    let mut out_done = stdout.is_none() || max == 0;
+    let mut err_done = stderr.is_none() || max == 0;
+    while !out_done || !err_done {
+        if out.len().saturating_add(err.len()) >= max {
+            return (combine_capped(&out, &err, max), true);
+        }
+        tokio::select! {
+            biased;
+            result = read_ready(stdout, &mut out_buf), if !out_done => {
+                match result {
+                    Ok(0) | Err(_) => out_done = true,
+                    Ok(n) => out.extend_from_slice(&out_buf[..n]),
+                }
+            }
+            result = read_ready(stderr, &mut err_buf), if !err_done => {
+                match result {
+                    Ok(0) | Err(_) => err_done = true,
+                    Ok(n) => err.extend_from_slice(&err_buf[..n]),
+                }
+            }
+        }
+    }
+    let truncated = out.len().saturating_add(err.len()) > max;
+    (combine_capped(&out, &err, max), truncated)
+}
+
+async fn read_ready(pipe: &mut Option<impl AsyncRead + Unpin>, buf: &mut [u8]) -> std::io::Result<usize> {
+    match pipe.as_mut() {
+        Some(pipe) => pipe.read(buf).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn combine_capped(stdout: &[u8], stderr: &[u8], max: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let room = max.min(stdout.len());
+    bytes.extend_from_slice(&stdout[..room]);
+    let room = max.saturating_sub(bytes.len());
+    bytes.extend_from_slice(&stderr[..room.min(stderr.len())]);
+    bytes
 }
 
 fn which_bwrap() -> bool {
@@ -484,6 +545,28 @@ mod tests {
         assert!(!out.contains("Failed to create stream fd"), "{out}");
         assert!(command_allowed("sudo reboot").is_err());
         assert!(!BWRAP_LEAD.windows(2).any(|pair| pair == ["--dev", "/dev"]));
+    }
+
+    #[tokio::test]
+    async fn command_output_stops_at_the_cap_instead_of_the_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = SandboxPolicy {
+            root: dir.path().to_path_buf(),
+            denied: vec![],
+            command_timeout: Duration::from_secs(20),
+            max_output: 4096,
+            max_write: 1024,
+            bwrap: false,
+            allow_host_shell: true,
+        };
+        let started = std::time::Instant::now();
+        let result = run_command(&policy, "yes").await;
+        assert!(started.elapsed() < Duration::from_secs(5), "elapsed {:?}", started.elapsed());
+        let text = match result {
+            Ok(text) | Err(text) => text,
+        };
+        assert!(text.contains("[truncated]"), "{text}");
+        assert!(text.len() < 20_000, "kept {} bytes", text.len());
     }
 
     fn policy(root: &Path, bwrap: bool, allow_host_shell: bool) -> SandboxPolicy {
