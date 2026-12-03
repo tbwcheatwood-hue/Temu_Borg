@@ -664,12 +664,32 @@ impl Config {
         cfg.auth.admin_api_key = Some(random_api_key());
         let text = toml::to_string_pretty(&cfg)
             .context("serializing default config")?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).context("creating config directory")?;
+        let directory = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                fs::create_dir_all(parent).context("creating config directory")?;
+                parent.to_path_buf()
+            }
+            _ => PathBuf::from("."),
+        };
+        let file_name = path
+            .file_name()
+            .unwrap_or(std::ffi::OsStr::new("lm-swarm.toml"));
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".{}.tmp", std::process::id()));
+        let tmp = directory.join(tmp_name);
+        let wrote = (|| -> Result<()> {
+            let mut file = create_private_file(&tmp)?;
+            std::io::Write::write_all(&mut file, text.as_bytes()).context("writing config file")?;
+            file.sync_all().context("flushing config file")?;
+            drop(file);
+            fs::rename(&tmp, path).context("replacing config file")?;
+            Ok(())
+        })();
+        if wrote.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
-        fs::write(path, text).context("writing config file")?;
-        restrict_config_file(path)?;
-        Ok(())
+        wrote
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -755,6 +775,32 @@ fn random_api_key() -> String {
     hex::encode(bytes)
 }
 
+/// Creates an empty file that is owner-readable before any key material is written.
+fn create_private_file(path: &Path) -> Result<fs::File> {
+    use std::fs::OpenOptions;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        return OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("creating private config {}", path.display()));
+    }
+    #[cfg(not(unix))]
+    {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .with_context(|| format!("creating private config {}", path.display()))?;
+        restrict_config_file(path)?;
+        Ok(file)
+    }
+}
+
+#[cfg_attr(unix, allow(dead_code))]
 fn restrict_config_file(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -866,6 +912,23 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name != "lm-swarm.toml")
+            .collect();
+        assert!(leftovers.is_empty(), "left {leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_file_is_private_before_the_keys_are_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.toml");
+        let file = create_private_file(&path).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(file.metadata().unwrap().len(), 0);
     }
 
     #[test]
