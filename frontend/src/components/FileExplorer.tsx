@@ -26,18 +26,18 @@ export function FileExplorer() {
     }
   }, []);
 
-  const toggleDir = async (entry: FsEntry) => {
+  const toggleDir = async (full: string) => {
     setOpenDirs((prev) => {
       const next = new Set(prev);
-      if (next.has(entry.path)) next.delete(entry.path);
-      else next.add(entry.path);
+      if (next.has(full)) next.delete(full);
+      else next.add(full);
       return next;
     });
-    if (openDirs.has(entry.path)) return; // was just opened? handled below
-    if (!tree.has(entry.path)) {
+    if (openDirs.has(full)) return;
+    if (!tree.has(full)) {
       try {
-        const { entries: children } = await fsList(entry.path);
-        setTree((prev) => new Map(prev).set(entry.path, children));
+        const { entries: children } = await fsList(full);
+        setTree((prev) => new Map(prev).set(full, children));
       } catch {}
     }
   };
@@ -56,10 +56,10 @@ export function FileExplorer() {
     }
   };
 
-  const handleDelete = async (entry: FsEntry) => {
+  const handleDelete = async (full: string, entry: FsEntry) => {
     if (!confirm(`Delete ${entry.name}?`)) return;
     try {
-      await fsDelete(entry.path, entry.type === "dir");
+      await fsDelete(full, entry.type === "dir");
       void load(path);
     } catch (e) {
       alert(`Failed to delete: ${e instanceof Error ? e.message : e}`);
@@ -99,7 +99,7 @@ export function FileExplorer() {
         {entries.length === 0 && (
           <div className="px-2 py-1 text-[11px] text-muted">{(path ? "(empty)" : "no workspace")}</div>
         )}
-        {renderEntries(entries, 0)}
+        {renderEntries(entries, path, 0)}
         {creating && (
           <div className="px-2 py-1 flex gap-1">
             <input
@@ -133,27 +133,28 @@ export function FileExplorer() {
     </div>
   );
 
-  function renderEntries(list: FsEntry[], depth: number) {
+  function renderEntries(list: FsEntry[], dir: string, depth: number) {
     return list.map((entry) => {
-      const expanded = openDirs.has(entry.path);
-      const children = tree.get(entry.path);
+      const full = dir ? `${dir}/${entry.name}` : entry.name;
+      const expanded = openDirs.has(full);
+      const children = tree.get(full);
       const hasChildren = entry.type === "dir" && (expanded ? children?.length ?? 0 > 0 : true);
       return (
-        <div key={entry.path} className="flex items-center gap-1.5 px-1.5 py-1 rounded text-xs select-none">
+        <div key={full} className="flex items-center gap-1.5 px-1.5 py-1 rounded text-xs select-none">
           <button
             onClick={() => {
-              if (entry.type === "dir") toggleDir(entry);
-              else openFile(entry.path);
+              if (entry.type === "dir") void toggleDir(full);
+              else openFile(full);
             }}
             className="flex items-center gap-1.5 w-full text-left"
           >
             {entry.type === "dir" ? (expanded ? "▾" : "▸") : "•"}
-            <span className={`truncate ml-1 ${entry.type === "dir" ? "text-muted" : "text-foreground"}`} title={entry.path}>
+            <span className={`truncate ml-1 ${entry.type === "dir" ? "text-muted" : "text-foreground"}`} title={full}>
               {entry.name}
             </span>
           </button>
           {entry.type === "dir" && expanded && children && (
-            <div className={`ml-${depth + 4}`}>{renderEntries(children, depth + 2)}</div>
+            <div className={`ml-${depth + 4}`}>{renderEntries(children, full, depth + 2)}</div>
           )}
           <div className="ml-auto opacity-0 group-hover:opacity-100 flex gap-1">
             <button
@@ -169,7 +170,7 @@ export function FileExplorer() {
             <button
               onClick={(e) => {
                 e.stopPropagation();
-                handleDelete(entry);
+                void handleDelete(full, entry);
               }}
               className="p-1 text-[10px] text-muted hover:text-red-400"
               title="delete"
