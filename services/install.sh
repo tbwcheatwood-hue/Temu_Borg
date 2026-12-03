@@ -18,6 +18,18 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UNIT_SOURCE="$ROOT/services/linux/lm-swarm.service"
 USER_UNIT_SOURCE="$ROOT/services/linux/lm-swarm.user.service"
 
+# Write the user unit with the binary and config filled in. The values are
+# inserted as text, so a path containing $(...) or backticks is not executed.
+render_unit() {
+  local src="$1" dst="$2" binary="$3" config="$4" line
+  : > "$dst"
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line//@BIN@/$binary}"
+    line="${line//@CONFIG@/$config}"
+    printf '%s\n' "$line" >> "$dst"
+  done < "$src"
+}
+
 MODE="system"
 BINARY=""
 CONFIG=""
@@ -73,8 +85,7 @@ case "$(uname -s)" in
       install -m 755 "$BINARY" "$BIN_DIR/lm-swarm"
       init_config_if_missing "$BIN_DIR/lm-swarm" "$CONFIG"
       CONFIG="$(cd "$(dirname "$CONFIG")" && pwd)/$(basename "$CONFIG")"
-      sed -e "s|@BIN@|$BIN_DIR/lm-swarm|g" -e "s|@CONFIG@|$CONFIG|g" \
-        "$USER_UNIT_SOURCE" > "$UNIT_DIR/lm-swarm.service"
+      render_unit "$USER_UNIT_SOURCE" "$UNIT_DIR/lm-swarm.service" "$BIN_DIR/lm-swarm" "$CONFIG"
       systemctl --user daemon-reload
       # Restart rather than `enable --now`: an already-running unit would keep the old binary.
       systemctl --user enable lm-swarm.service
