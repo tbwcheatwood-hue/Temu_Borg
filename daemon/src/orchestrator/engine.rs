@@ -552,7 +552,10 @@ impl Orchestrator {
 
     async fn run_node(&self, id: &str, node_id: String, mut choice: ModelChoice, assignment: Assignment, specs: &[NodeSpec], catalog: &[ModelCand], completer: &dyn Completer, max_tokens: u32) {
         let spec = specs.iter().find(|spec| spec.id == node_id).cloned();
-        let Some(spec) = spec else { return };
+        let Some(spec) = spec else {
+            self.release(&assignment);
+            return;
+        };
         let cancel = self.cancel_flag(id);
         if cancel.load(Ordering::SeqCst) {
             self.fail_node(id, &node_id, "cancelled");
@@ -1046,6 +1049,69 @@ mod tests {
         cfg.max_retries = 1;
         cfg.breaker_cooldown_secs = 0;
         Orchestrator::new(cfg, None)
+    }
+
+    #[tokio::test]
+    async fn a_missing_node_spec_releases_the_gpu_reservation() {
+        let mut cfg = OrchestratorConfig::default();
+        cfg.vram_safety_margin_bytes = 512;
+        cfg.kv_bytes_per_token = 2;
+        let orch = Orchestrator::new(cfg, None);
+        orch.observe_gpus(vec![GpuDevice {
+            index: 0,
+            uuid: None,
+            name: "card".into(),
+            vram_total: Some(8_000),
+            vram_used: Some(0),
+            utilization: Some(0.0),
+            temperature_c: Some(40.0),
+            power_watts: None,
+            power_limit_watts: None,
+            node_id: "local".into(),
+        }]);
+        let job = Job {
+            model: "coder".into(),
+            model_bytes: Some(7_000),
+            context_tokens: 10,
+            prefer: None,
+            allow_multi: false,
+            resident: false,
+            node_id: String::new(),
+        };
+        let assignment = {
+            let mut inner = orch.inner.lock().expect("orchestrator");
+            let placed = inner.gpus.allocate(std::slice::from_ref(&job)).expect("the card fits one model");
+            assert!(
+                inner.gpus.allocate(std::slice::from_ref(&job)).is_none(),
+                "the reservation should keep a second copy off the card"
+            );
+            placed.into_iter().next().unwrap()
+        };
+        assert!(assignment.gpu_index.is_some());
+        assert!(assignment.reserved_bytes > 0);
+        orch.run_node(
+            "wf",
+            "missing-node".into(),
+            ModelChoice {
+                id: "coder".into(),
+                node_id: "local".into(),
+                gpu: Some(0),
+                memory: Some(7_000),
+                loaded: false,
+                substituted_from: None,
+            },
+            assignment,
+            &[],
+            &[],
+            &Scripted { fail_first: AtomicBool::new(false), security_fail: false },
+            32,
+        )
+        .await;
+        let mut inner = orch.inner.lock().expect("orchestrator");
+        assert!(
+            inner.gpus.allocate(std::slice::from_ref(&job)).is_some(),
+            "a missing node spec left the GPU reservation held"
+        );
     }
 
     #[tokio::test]
