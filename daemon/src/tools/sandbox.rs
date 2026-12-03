@@ -313,36 +313,107 @@ fn program_on_path(name: &str) -> Option<String> {
 
 const BWRAP_LEAD: &[&str] = &["--die-with-parent", "--unshare-pid", "--proc", "/proc"];
 
-fn bubblewrap(root: &Path, command: &str) -> Result<tokio::process::Command, String> {
-    let bwrap = if Path::new("/usr/bin/bwrap").exists() {
-        "/usr/bin/bwrap"
+fn bwrap_program() -> String {
+    if Path::new("/usr/bin/bwrap").exists() {
+        "/usr/bin/bwrap".to_string()
     } else {
-        "/bin/bwrap"
-    };
-    let mut cmd = tokio::process::Command::new(bwrap);
-    for flag in BWRAP_LEAD {
-        cmd.arg(flag);
+        "/bin/bwrap".to_string()
     }
+}
+
+/// Bubblewrap argv up to, but not including, the `--` command.
+///
+/// `clear_env` inserts `--clearenv` before the `--setenv` pairs so the
+/// sandboxed process does not inherit the daemon environment.
+fn bwrap_arguments(root: &Path, clear_env: bool) -> Vec<String> {
+    let mut args: Vec<String> = BWRAP_LEAD.iter().map(|flag| (*flag).to_string()).collect();
     for path in ["/usr", "/lib", "/lib64", "/bin", "/etc", "/opt", "/nix"] {
         if Path::new(path).exists() {
-            cmd.arg("--ro-bind").arg(path).arg(path);
+            args.push("--ro-bind".into());
+            args.push(path.into());
+            args.push(path.into());
         }
     }
-    cmd.arg("--tmpfs").arg("/tmp");
-    mount_host_resolver(&mut cmd);
-    cmd.arg("--bind").arg(root).arg("/work");
-    cmd.arg("--chdir").arg("/work");
-    cmd.arg("--setenv").arg("HOME").arg("/work");
-    cmd.arg("--setenv").arg("PATH").arg("/usr/local/bin:/usr/bin:/bin");
-    cmd.arg("--setenv").arg("LANG").arg("C.UTF-8");
-    cmd.arg("--setenv").arg("LC_ALL").arg("C.UTF-8");
-    cmd.arg("--setenv").arg("TMPDIR").arg("/work/.tmp");
-    cmd.arg("--setenv").arg("PYTHONUNBUFFERED").arg("1");
-    cmd.arg("--setenv").arg("PIP_DISABLE_PIP_VERSION_CHECK").arg("1");
+    args.push("--tmpfs".into());
+    args.push("/tmp".into());
+    let mut probe = tokio::process::Command::new(bwrap_program());
+    mount_host_resolver(&mut probe);
+    args.extend(probe_args(&probe));
+    args.push("--bind".into());
+    args.push(root.display().to_string());
+    args.push("/work".into());
+    args.push("--chdir".into());
+    args.push("/work".into());
+    if clear_env {
+        args.push("--clearenv".into());
+    }
+    for (key, value) in [
+        ("HOME", "/work"),
+        ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        ("LANG", "C.UTF-8"),
+        ("LC_ALL", "C.UTF-8"),
+        ("TMPDIR", "/work/.tmp"),
+        ("PYTHONUNBUFFERED", "1"),
+        ("PIP_DISABLE_PIP_VERSION_CHECK", "1"),
+        ("TERM", "xterm-256color"),
+    ] {
+        args.push("--setenv".into());
+        args.push(key.into());
+        args.push(value.into());
+    }
+    args
+}
+
+fn probe_args(cmd: &tokio::process::Command) -> Vec<String> {
+    let std_cmd = cmd.as_std();
+    std_cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect()
+}
+
+fn bubblewrap(root: &Path, command: &str) -> Result<tokio::process::Command, String> {
+    let mut cmd = tokio::process::Command::new(bwrap_program());
+    cmd.args(bwrap_arguments(root, false));
     // Non-login shell: `bash -l` runs host profile scripts that expect sockets
     // outside the sandbox and bury the command's own output.
     cmd.arg("--").arg(bash()).arg("-c").arg(command);
     Ok(cmd)
+}
+
+/// Program and arguments for an interactive IDE shell.
+///
+/// The host shell stays off unless `allow_host_shell` is set. Bubblewrap, when
+/// used, sees only the workspace as writable and starts from a cleared environment.
+#[derive(Debug)]
+pub struct InteractiveShell {
+    pub program: String,
+    pub args: Vec<String>,
+    /// Applied after `env_clear`. Empty when bubblewrap carries `--setenv` itself.
+    pub env: Vec<(String, String)>,
+}
+
+pub fn prepare_interactive_shell(policy: &SandboxPolicy) -> Result<InteractiveShell, String> {
+    let root = std::fs::canonicalize(&policy.root).map_err(|e| format!("workspace unavailable: {e}"))?;
+    let tmp = root.join(".tmp");
+    std::fs::create_dir_all(&tmp).map_err(|e| format!("workspace temp dir: {e}"))?;
+    let sandboxed = policy.bwrap && which_bwrap();
+    if !sandboxed && !policy.allow_host_shell {
+        return Err("host shell is disabled; install bubblewrap or set tools.allow_host_shell".into());
+    }
+    if sandboxed {
+        let mut args = bwrap_arguments(&root, true);
+        args.push("--".into());
+        args.push(bash());
+        return Ok(InteractiveShell { program: bwrap_program(), args, env: Vec::new() });
+    }
+    Ok(InteractiveShell {
+        program: bash(),
+        args: Vec::new(),
+        env: vec![
+            ("TERM".into(), "xterm-256color".into()),
+            ("HOME".into(), root.display().to_string()),
+            ("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into()),
+            ("TMPDIR".into(), tmp.display().to_string()),
+        ],
+    })
 }
 
 /// Make `/etc/resolv.conf` resolvable inside the sandbox. On systemd hosts it is
@@ -413,5 +484,36 @@ mod tests {
         assert!(!out.contains("Failed to create stream fd"), "{out}");
         assert!(command_allowed("sudo reboot").is_err());
         assert!(!BWRAP_LEAD.windows(2).any(|pair| pair == ["--dev", "/dev"]));
+    }
+
+    fn policy(root: &Path, bwrap: bool, allow_host_shell: bool) -> SandboxPolicy {
+        SandboxPolicy {
+            root: root.to_path_buf(),
+            denied: vec![],
+            command_timeout: Duration::from_secs(5),
+            max_output: 1024,
+            max_write: 1024,
+            bwrap,
+            allow_host_shell,
+        }
+    }
+
+    #[test]
+    fn interactive_shell_stays_off_the_host_until_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let refused = prepare_interactive_shell(&policy(dir.path(), false, false)).unwrap_err();
+        assert!(refused.contains("host shell is disabled"), "{refused}");
+        let host = prepare_interactive_shell(&policy(dir.path(), false, true)).unwrap();
+        assert!(host.env.iter().all(|(key, _)| key != "CARGO_MANIFEST_DIR"));
+        assert!(host.env.iter().any(|(key, _)| key == "HOME"));
+        if which_bwrap() {
+            let confined = prepare_interactive_shell(&policy(dir.path(), true, false)).unwrap();
+            assert!(confined.args.iter().any(|arg| arg == "--clearenv"));
+            let root = dir.path().canonicalize().unwrap();
+            assert!(confined.args.windows(3).any(|part| {
+                part[0] == "--bind" && part[1] == root.display().to_string() && part[2] == "/work"
+            }));
+            assert!(!confined.args.iter().any(|arg| arg.contains("CARGO_MANIFEST_DIR")));
+        }
     }
 }

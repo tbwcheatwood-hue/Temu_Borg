@@ -107,6 +107,10 @@ impl ToolService {
         self.config.enabled
     }
 
+    pub fn sandbox_policy(&self) -> SandboxPolicy {
+        self.policy.clone()
+    }
+
     pub fn list(&self) -> Vec<Tool> {
         self.registry.list()
     }

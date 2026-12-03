@@ -2,8 +2,10 @@
 //!
 //! Each WebSocket connection spawns one shell session inside a real PTY, so
 //! interactive shells, line editing, and output streaming work as they would
-//! in a local terminal. Sessions are gated by the admin key and run inside
-//! the IDE workspace sandbox.
+//! in a local terminal. Sessions are gated by the admin key. The shell uses
+//! the same confinement as tool commands: bubblewrap when it is installed,
+//! and the host only when `tools.allow_host_shell` is set. The daemon
+//! environment is not passed through.
 
 use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -13,7 +15,6 @@ use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::os::unix::process::CommandExt;
 use std::sync::{Arc, Mutex};
@@ -22,6 +23,7 @@ use tokio::sync::mpsc;
 
 use crate::data::gateway::{api_error, GatewayState};
 use crate::data::orchestrate::origin_allowed;
+use crate::tools::sandbox::{self, SandboxPolicy};
 
 pub fn router() -> axum::Router<GatewayState> {
     axum::Router::new().route("/api/terminal", axum::routing::get(terminal_ws))
@@ -63,7 +65,8 @@ async fn terminal_ws(
         return api_error(StatusCode::FORBIDDEN, "websocket origin is not local");
     }
     let auth = Arc::clone(&state.auth);
-    let workspace = state.ide_workspace.clone();
+    let mut policy = state.tools.sandbox_policy();
+    policy.root = state.ide_workspace.clone();
     ws.on_upgrade(move |socket| async move {
         let mut socket = socket;
         if auth.enabled {
@@ -83,7 +86,7 @@ async fn terminal_ws(
 
         let (mut sink, mut stream) = socket.split();
 
-        let (master, mut child) = match spawn_session(&workspace) {
+        let (master, mut child) = match spawn_session(&policy) {
             Ok(session) => session,
             Err(e) => {
                 let _ = sink.send(Message::Text(utf8(&format!("failed to start terminal: {e}")))).await;
@@ -271,22 +274,25 @@ fn utf8(s: impl AsRef<str>) -> axum::extract::ws::Utf8Bytes {
     axum::extract::ws::Utf8Bytes::from(s.as_ref().to_string())
 }
 
-fn spawn_session(workspace: &PathBuf) -> Result<(OwnedFd, std::process::Child), String> {
+fn spawn_session(policy: &SandboxPolicy) -> Result<(OwnedFd, std::process::Child), String> {
+    let shell = sandbox::prepare_interactive_shell(policy)?;
     let pty = nix::pty::openpty(None::<&nix::pty::Winsize>, None::<&nix::sys::termios::Termios>)
         .map_err(|e| format!("opening pty: {e}"))?;
     let (master, slave) = (pty.master, pty.slave);
     let slave_fd = slave.as_raw_fd();
-    let shell = shell_command();
     let stdin = unsafe { Stdio::from_raw_fd(dup_fd(slave_fd)?) };
     let stdout = unsafe { Stdio::from_raw_fd(dup_fd(slave_fd)?) };
     let stderr = unsafe { Stdio::from_raw_fd(dup_fd(slave_fd)?) };
-    let mut cmd = Command::new(&shell);
-    cmd.current_dir(workspace)
-        .env("TERM", "xterm-256color")
-        .env("HOME", workspace)
+    let mut cmd = Command::new(&shell.program);
+    cmd.args(&shell.args)
+        .env_clear()
+        .current_dir(&policy.root)
         .stdin(stdin)
         .stdout(stdout)
         .stderr(stderr);
+    for (key, value) in &shell.env {
+        cmd.env(key, value);
+    }
     unsafe {
         cmd.pre_exec(move || {
             let _ = libc::setsid();
@@ -305,17 +311,6 @@ fn dup_fd(fd: RawFd) -> Result<RawFd, String> {
         return Err(format!("duplicating pty slave fd: {}", std::io::Error::last_os_error()));
     }
     Ok(dup)
-}
-
-fn shell_command() -> String {
-    #[cfg(windows)]
-    {
-        "cmd.exe".to_string()
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var("SHELL").unwrap_or_else(|_| "sh".to_string())
-    }
 }
 
 fn set_winsize(fd: RawFd, cols: u16, rows: u16) -> std::io::Result<()> {
@@ -357,7 +352,7 @@ mod tests {
     #[test]
     fn disconnect_kills_the_shell_while_a_reader_still_holds_the_master() {
         let dir = tempfile::tempdir().unwrap();
-        let (master, mut child) = spawn_session(&dir.path().to_path_buf()).unwrap();
+        let (master, mut child) = spawn_session(&host_shell_policy(dir.path())).unwrap();
         let pid = child.id();
         let reader_fd = dup_fd(master.as_raw_fd()).unwrap();
         let reader = std::thread::spawn(move || {
@@ -382,5 +377,35 @@ mod tests {
         assert!(join_within(waiter, Duration::from_secs(2)), "shell was not reaped");
         assert!(!process_alive(pid), "shell still running");
         drop(master);
+    }
+
+    fn host_shell_policy(root: &std::path::Path) -> SandboxPolicy {
+        SandboxPolicy {
+            root: root.to_path_buf(),
+            denied: vec![],
+            command_timeout: Duration::from_secs(5),
+            max_output: 1024,
+            max_write: 1024,
+            bwrap: false,
+            allow_host_shell: true,
+        }
+    }
+
+    #[test]
+    fn a_host_shell_does_not_inherit_the_daemon_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| "CARGO_MANIFEST_DIR".into());
+        let refused = SandboxPolicy { bwrap: false, allow_host_shell: false, ..host_shell_policy(dir.path()) };
+        let err = spawn_session(&refused).unwrap_err();
+        assert!(err.contains("host shell is disabled"), "{err}");
+        let (master, mut child) = spawn_session(&host_shell_policy(dir.path())).unwrap();
+        let pid = child.id();
+        let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+        let text = String::from_utf8_lossy(&environ);
+        end_session(pid);
+        let _ = child.wait();
+        drop(master);
+        assert!(!text.contains(&marker), "{text}");
+        assert!(text.contains("HOME="), "{text}");
     }
 }
