@@ -1,6 +1,6 @@
 // Integrated terminal. Each tab is a real PTY session backed by the daemon's
 // /api/terminal WebSocket; shell sessions persist across panel navigation.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Terminal } from "xterm";
 import "xterm/css/xterm.css";
 import { FitAddon } from "@xterm/addon-fit";
@@ -19,36 +19,55 @@ interface TerminalTabProps {
 function TerminalTab({ session, active, onSelect, onClose, onSetSize }: TerminalTabProps) {
   const ref = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const onSetSizeRef = useRef(onSetSize);
+  onSetSizeRef.current = onSetSize;
   const [connected, setConnected] = useState(false);
 
+  // The socket stays up for the life of the tab. Switching the active tab only
+  // hides this pane; closing the tab is what disconnects the shell.
   useEffect(() => {
-    if (!active) {
-      termRef.current?.blur?.();
-      return;
-    }
     const container = ref.current;
     if (!container) return;
-    if (termRef.current) {
-      container.appendChild(termRef.current.element);
-      termRef.current.focus();
-      return;
-    }
     const term = new Terminal({
       cursorBlink: true,
       fontSize: 13,
       fontFamily: '"Menlo", "Consolas", monospace',
       theme: { background: "#09090b" },
     });
-    term.loadAddon(new FitAddon());
+    const fit = new FitAddon();
+    fitRef.current = fit;
+    term.loadAddon(fit);
     term.loadAddon(new WebglAddon());
     term.open(container);
     termRef.current = term;
 
     const ws = new WebSocket(terminalUrl());
-    let initialized = false;
+    wsRef.current = ws;
+    let accepted = false;
+    const queued: string[] = [];
+    let pendingSize: { cols: number; rows: number } | null = null;
+    const sendInput = (text: string) => {
+      if (!accepted || ws.readyState !== WebSocket.OPEN) {
+        queued.push(text);
+        return;
+      }
+      ws.send(JSON.stringify({ type: "input", text }));
+    };
+    const sendSize = () => {
+      if (!pendingSize || !accepted || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: "resize", cols: pendingSize.cols, rows: pendingSize.rows }));
+    };
+
     ws.onopen = () => {
-      if (getAdminKey()) ws.send(JSON.stringify({ api_key: getAdminKey() }));
+      const key = getAdminKey();
+      if (key) ws.send(JSON.stringify({ api_key: key }));
+      accepted = true;
+      for (const text of queued.splice(0, queued.length)) {
+        ws.send(JSON.stringify({ type: "input", text }));
+      }
+      sendSize();
     };
     ws.onmessage = (event) => {
       try {
@@ -70,33 +89,36 @@ function TerminalTab({ session, active, onSelect, onClose, onSetSize }: Terminal
       setConnected(false);
       wsRef.current = null;
     };
-    wsRef.current = ws;
 
-    term.onData((data: string) => {
-      if (!initialized) {
-        initialized = true;
-        // wait until the admin key round trip is done before sending input
-      }
-      if (ws.readyState === WebSocket.OPEN) ws.send(data);
-    });
+    term.onData((data: string) => sendInput(data));
     term.onResize(({ cols, rows }) => {
-      if (ws.readyState === WebSocket.OPEN)
-        ws.send(JSON.stringify({ type: "resize", cols, rows }));
-      onSetSize(cols, rows);
+      onSetSizeRef.current(cols, rows);
+      pendingSize = { cols, rows };
+      sendSize();
     });
 
     return () => {
-      term.dispose();
+      accepted = false;
       ws.close();
+      term.dispose();
       termRef.current = null;
+      fitRef.current = null;
       wsRef.current = null;
     };
-  }, [active, session.id, onSetSize, getAdminKey()]);
+  }, [session.id]);
 
-  // When the admin key changes, re-auth. (Simplified: reconnect handled by remount.)
-  const write = useCallback((data: string) => {
-    termRef.current?.write(data);
-  }, []);
+  useEffect(() => {
+    if (!active) {
+      termRef.current?.blur();
+      return;
+    }
+    termRef.current?.focus();
+    try {
+      fitRef.current?.fit();
+    } catch {
+      // The pane can be hidden or not laid out yet.
+    }
+  }, [active]);
 
   return (
     <div
