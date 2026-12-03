@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ConversationPane } from "./ConversationPane";
 import { useConversations, type ConversationMeta } from "../lib/conversations";
+import { useTelemetrySocket } from "../lib/telemetrySocket";
 import {
   ApiError,
   agentCompletion,
@@ -24,7 +25,6 @@ import {
   setApiKey,
   setSchedulingProfile,
   setTrust,
-  telemetryUrl,
   type AgentEvent,
   type ModelInfo,
   type NodeInfo,
@@ -260,25 +260,20 @@ export function AssistantPanel() {
     void refreshModels();
     const healthTimer = setInterval(poll, 2_000);
     const modelTimer = setInterval(refreshModels, 5_000);
-    const ws = new WebSocket(telemetryUrl());
-    ws.onopen = () => {
-      const key = getApiKey();
-      if (key) ws.send(JSON.stringify({ api_key: key }));
-    };
-    ws.onmessage = (event) => {
-      try {
-        applyTelemetry(JSON.parse(event.data));
-      } catch {
-        // ignore a malformed sample
-      }
-    };
     return () => {
       cancelled = true;
       clearInterval(healthTimer);
       clearInterval(modelTimer);
-      ws.close();
     };
-  }, [refreshModels, apiKey, applyTelemetry]);
+  }, [refreshModels]);
+
+  useTelemetrySocket((raw) => {
+    try {
+      applyTelemetry(JSON.parse(raw));
+    } catch {
+      // ignore a malformed sample
+    }
+  }, apiKey);
 
   useEffect(() => {
     if (backend !== "ollama") return;

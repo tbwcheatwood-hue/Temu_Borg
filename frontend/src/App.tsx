@@ -13,7 +13,6 @@ import {
   setApiKey,
   setSchedulingProfile,
   getScheduling,
-  telemetryUrl,
   type Health,
   type ModelInfo,
   type OrchestratorStatus,
@@ -21,6 +20,7 @@ import {
   type TelemetrySample,
   type Thermal,
 } from "./lib/api";
+import { useTelemetrySocket } from "./lib/telemetrySocket";
 import { FileExplorer } from "./components/FileExplorer";
 import { NodeManagement } from "./components/NodeManagement";
 import { EditorArea } from "./components/EditorArea";
@@ -187,29 +187,24 @@ export default function App() {
     void refreshModels();
     const healthTimer = setInterval(poll, 2_000);
     const modelTimer = setInterval(refreshModels, 5_000);
-    const ws = new WebSocket(telemetryUrl());
-    ws.onopen = () => {
-      const key = getApiKey();
-      if (key) ws.send(JSON.stringify({ api_key: key }));
-    };
-    ws.onmessage = (event) => {
-      try {
-        const frame = JSON.parse(event.data) as TelemetrySample;
-        if (localId.current && frame.node_id === localId.current) {
-          const next = thermalFromSample(frame);
-          if (next) setThermal(next);
-        }
-      } catch {
-        // ignore a malformed sample
-      }
-    };
     return () => {
       cancelled = true;
       clearInterval(healthTimer);
       clearInterval(modelTimer);
-      ws.close();
     };
-  }, [refreshModels, apiKey]);
+  }, [refreshModels]);
+
+  useTelemetrySocket((raw) => {
+    try {
+      const frame = JSON.parse(raw) as TelemetrySample;
+      if (localId.current && frame.node_id === localId.current) {
+        const next = thermalFromSample(frame);
+        if (next) setThermal(next);
+      }
+    } catch {
+      // ignore a malformed sample
+    }
+  }, apiKey);
 
   const refreshScheduling = useCallback(async () => {
     if (!getAdminKey()) {

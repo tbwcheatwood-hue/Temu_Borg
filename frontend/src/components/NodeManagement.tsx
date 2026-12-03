@@ -3,6 +3,7 @@
 // and observed address adoption.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useWorkspace } from "../lib/store";
+import { useTelemetrySocket } from "../lib/telemetrySocket";
 import {
   addNode,
   connectNode,
@@ -14,7 +15,6 @@ import {
   reconnectNode,
   removeNode,
   setTrust,
-  telemetryUrl,
   type NodeInfo,
 } from "../lib/api";
 
@@ -200,22 +200,12 @@ export function NodeManagement() {
     };
   }, [refresh]);
 
-  useEffect(() => {
-    const ws = new WebSocket(telemetryUrl());
-    let pending = 0;
-    ws.onopen = () => {
-      const key = getApiKey();
-      if (key) ws.send(JSON.stringify({ api_key: key }));
-    };
-    ws.onmessage = () => {
-      window.clearTimeout(pending);
-      pending = window.setTimeout(() => void refresh(), 400);
-    };
-    return () => {
-      window.clearTimeout(pending);
-      ws.close();
-    };
-  }, [refresh]);
+  const refreshSoon = useRef(0);
+  useTelemetrySocket(() => {
+    window.clearTimeout(refreshSoon.current);
+    refreshSoon.current = window.setTimeout(() => void refresh(), 400);
+  }, getApiKey());
+  useEffect(() => () => window.clearTimeout(refreshSoon.current), []);
 
   const change = async (nodeId: string, trust: "trusted" | "revoked", acceptMove = false) => {
     try {
