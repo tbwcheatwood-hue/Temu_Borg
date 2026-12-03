@@ -137,6 +137,13 @@ impl StdioSession {
     ) -> Result<Self, String> {
         let mut cmd = Command::new(command);
         cmd.args(args).envs(env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        // A new process group so dropping the session can signal the server and
+        // anything it spawned, not only the direct child.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         let mut child = cmd.spawn().map_err(|e| format!("failed to start MCP server: {e}"))?;
         let stdin = child.stdin.take().ok_or_else(|| "MCP server stdin missing".to_string())?;
         let stdout = child.stdout.take().ok_or_else(|| "MCP server stdout missing".to_string())?;
@@ -171,10 +178,7 @@ impl StdioSession {
             self.pending.lock().unwrap().remove(&id);
             return Err(error);
         }
-        let message = tokio::time::timeout(Duration::from_secs(30), rx)
-            .await
-            .map_err(|_| "MCP request timed out".to_string())?
-            .map_err(|_| "MCP server closed the response".to_string())?;
+        let message = take_reply(&self.pending, id, rx, Duration::from_secs(30)).await?;
         if let Some(error) = message.get("error") {
             return Err(error.to_string());
         }
@@ -184,9 +188,54 @@ impl StdioSession {
 
 impl Drop for StdioSession {
     fn drop(&mut self) {
-        if let Some(child) = self.child.lock().unwrap().as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
+        let child = self.child.lock().unwrap().take();
+        if let Some(child) = child {
+            // Reaping stays off the caller. An async worker must not block in wait.
+            std::thread::spawn(move || reap_mcp_child(child));
+        }
+    }
+}
+
+fn take_reply(
+    pending: &Mutex<HashMap<i64, oneshot::Sender<Value>>>,
+    id: i64,
+    rx: oneshot::Receiver<Value>,
+    wait: Duration,
+) -> impl std::future::Future<Output = Result<Value, String>> + '_ {
+    async move {
+        match tokio::time::timeout(wait, rx).await {
+            Ok(Ok(message)) => Ok(message),
+            Ok(Err(_)) => {
+                pending.lock().unwrap().remove(&id);
+                Err("MCP server closed the response".into())
+            }
+            Err(_) => {
+                pending.lock().unwrap().remove(&id);
+                Err("MCP request timed out".into())
+            }
+        }
+    }
+}
+
+fn reap_mcp_child(mut child: Child) {
+    let pid = child.id();
+    #[cfg(unix)]
+    if let Ok(pid) = i32::try_from(pid) {
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
         }
     }
 }
@@ -457,6 +506,56 @@ fn clip(text: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn a_timed_out_mcp_call_drops_its_pending_reply() {
+        let pending = Mutex::new(HashMap::new());
+        let (tx, rx) = oneshot::channel();
+        pending.lock().unwrap().insert(7, tx);
+        let error = take_reply(&pending, 7, rx, Duration::from_millis(30))
+            .await
+            .unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_session_kills_the_whole_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("child.pid");
+        let code = format!(
+            "import os,time\npid=os.fork()\nif pid==0:\n    time.sleep(60)\nelse:\n    open({path:?},'w').write(str(pid))\n    time.sleep(60)\n",
+            path = pid_path
+        );
+        let session = StdioSession::spawn("python3", &["-c".into(), code], &HashMap::new(), || {}).unwrap();
+        let started = std::time::Instant::now();
+        let grandchild = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_path) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    if pid != 0 {
+                        break pid;
+                    }
+                }
+            }
+            assert!(started.elapsed() < Duration::from_secs(2), "child pid was not written");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        drop(session);
+        let started = std::time::Instant::now();
+        while process_alive(grandchild) {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "grandchild {grandchild} still alive"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    fn process_alive(pid: u32) -> bool {
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    }
 
     #[test]
     fn an_oversized_content_length_is_rejected_before_allocation() {
