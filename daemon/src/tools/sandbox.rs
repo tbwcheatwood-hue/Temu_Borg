@@ -86,7 +86,19 @@ pub fn read_file(root: &Path, user_path: &str, max_output: usize) -> Result<Stri
     if !path.is_file() {
         return Err(format!("{} is not a file", display_rel(root, &path)));
     }
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let mut file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let limit = max_output.saturating_add(1);
+    while bytes.len() < limit {
+        let room = (limit - bytes.len()).min(chunk.len());
+        match std::io::Read::read(&mut file, &mut chunk[..room]) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
     if bytes.len() > max_output {
         let text = String::from_utf8_lossy(&bytes[..max_output]);
         return Ok(format!("{text}\n[truncated at {max_output} bytes]"));
@@ -506,6 +518,32 @@ fn mount_host_resolver(cmd: &mut tokio::process::Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_file_stops_after_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.bin");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(32 * 1024 * 1024).unwrap();
+        let before = process_rchar();
+        let text = read_file(dir.path(), "big.bin", 64).unwrap();
+        let after = process_rchar();
+        assert!(text.contains("[truncated at 64 bytes]"), "{text}");
+        assert!(text.len() < 200, "kept {} bytes", text.len());
+        assert!(
+            after.saturating_sub(before) < 1_048_576,
+            "read {} bytes from a 32MiB file",
+            after.saturating_sub(before)
+        );
+    }
+
+    fn process_rchar() -> u64 {
+        let text = std::fs::read_to_string("/proc/self/io").unwrap_or_default();
+        text.lines()
+            .find_map(|line| line.strip_prefix("rchar:"))
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(0)
+    }
 
     #[test]
     fn rejects_paths_outside_the_workspace() {
