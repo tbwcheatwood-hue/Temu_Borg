@@ -353,11 +353,23 @@ export function telemetryUrl(): string {
   return `${proto}//${host}/telemetry`;
 }
 
+export interface ContextAttachmentSummary {
+  kind: "file" | "active" | "selection" | "terminal";
+  label: string;
+  path?: string;
+  lineRange?: string;
+  truncated?: boolean;
+  dirty?: boolean;
+  error?: string;
+  charCount: number;
+}
+
 export interface ChatMessage {
   role: string;
   content: string;
   images?: string[];
   thinkingDurationMs?: number;
+  attachments?: ContextAttachmentSummary[];
 }
 
 export interface ChatRequest {

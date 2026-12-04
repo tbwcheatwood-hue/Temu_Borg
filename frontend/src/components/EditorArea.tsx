@@ -15,6 +15,7 @@ export function EditorArea() {
     markFileLoaded,
     setFileDirty,
     closeFile,
+    setEditorSelection,
   } = useWorkspace();
   const file = openFiles.find((f) => f.id === activeFileId) ?? null;
   const [loading, setLoading] = useState(false);
@@ -38,7 +39,8 @@ export function EditorArea() {
 
   useEffect(() => {
     if (activeFileId) void loadFile(activeFileId);
-  }, [activeFileId, loadFile]);
+    else setEditorSelection(null);
+  }, [activeFileId, loadFile, setEditorSelection]);
 
   const handleChange = useCallback(
     (id: string, value: string) => {

@@ -9,6 +9,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { fsList, type FsEntry } from "./api";
 
 export interface OpenFile {
   id: string;
@@ -39,6 +40,38 @@ export interface TerminalSession {
   rows: number;
 }
 
+export interface EditorSelection {
+  filePath: string;
+  fileName: string;
+  language: string;
+  text: string;
+  startLine: number;
+  endLine: number;
+  cursorLine: number;
+  cursorCol: number;
+  hasSelection: boolean;
+}
+
+export interface TerminalContextSnapshot {
+  sessionId: string;
+  sessionName: string;
+  lines: string[];
+  status: "connecting" | "connected" | "disconnected";
+  exitCode?: number | null;
+  updatedAt: number;
+}
+
+export interface TerminalContextMeta {
+  sessionName: string;
+  lineCount: number;
+  status: "connecting" | "connected" | "disconnected";
+}
+
+export interface WorkspaceFileEntry {
+  path: string;
+  name: string;
+}
+
 interface WorkspaceState {
   openFiles: OpenFile[];
   activeFileId: string | null;
@@ -53,12 +86,22 @@ interface WorkspaceState {
   closeOthers: (id: string) => void;
   registerEditorBridge: (bridge: EditorBridge | null) => void;
   insertAtCursor: (text: string) => InsertAtCursorResult;
+  editorSelection: EditorSelection | null;
+  setEditorSelection: (sel: EditorSelection | null) => void;
   terminalSessions: TerminalSession[];
   activeTerminalId: string | null;
   addTerminal: () => void;
   removeTerminal: (id: string) => void;
   setActiveTerminal: (id: string | null) => void;
   setTerminalSize: (id: string, cols: number, rows: number) => void;
+  registerTerminalReader: (sessionId: string, reader: () => TerminalContextSnapshot) => void;
+  unregisterTerminalReader: (sessionId: string) => void;
+  getActiveTerminalContext: () => TerminalContextSnapshot | null;
+  terminalContexts: Record<string, TerminalContextMeta>;
+  updateTerminalMeta: (sessionId: string, meta: TerminalContextMeta) => void;
+  workspaceFiles: WorkspaceFileEntry[];
+  refreshWorkspaceFiles: (force?: boolean) => Promise<void>;
+  mergeWorkspaceEntries: (dir: string, entries: FsEntry[]) => void;
   sidebarWidth: number;
   setSidebarWidth: (v: number) => void;
   terminalHeight: number;
@@ -123,8 +166,11 @@ function languageFor(path: string): string {
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [openFiles, setOpenFiles] = useState<OpenFile[]>([]);
   const [activeFileId, setActiveFileId] = useState<string | null>(null);
+  const [editorSelection, setEditorSelectionState] = useState<EditorSelection | null>(null);
   const [terminalSessions, setTerminalSessions] = useState<TerminalSession[]>([]);
   const [activeTerminalId, setActiveTerminalId] = useState<string | null>(null);
+  const [terminalContexts, setTerminalContexts] = useState<Record<string, TerminalContextMeta>>({});
+  const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFileEntry[]>([]);
   const [sidebarWidth, setSidebarWidth] = useState(25);
   const [terminalHeight, setTerminalHeight] = useState(30);
   const [assistantWidth, setAssistantWidth] = useState(25);
@@ -138,6 +184,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const editorBridgeRef = useRef<EditorBridge | null>(null);
   const terminalSessionsRef = useRef(terminalSessions);
   terminalSessionsRef.current = terminalSessions;
+  const activeTerminalIdRef = useRef(activeTerminalId);
+  activeTerminalIdRef.current = activeTerminalId;
+  const terminalReadersRef = useRef<Map<string, () => TerminalContextSnapshot>>(new Map());
+  const workspaceScanRef = useRef<{ lastAt: number; inFlight: Promise<void> | null }>({
+    lastAt: 0,
+    inFlight: null,
+  });
   const nextTerminalNumberRef = useRef(1);
 
   const openFile = useCallback((path: string) => {
@@ -254,6 +307,130 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     setTerminalSessions((prev) => prev.map((t) => (t.id === id ? { ...t, cols, rows } : t)));
   }, []);
 
+  const setEditorSelection = useCallback((sel: EditorSelection | null) => {
+    setEditorSelectionState((prev) => {
+      if (prev === sel) return prev;
+      if (
+        prev &&
+        sel &&
+        prev.filePath === sel.filePath &&
+        prev.startLine === sel.startLine &&
+        prev.endLine === sel.endLine &&
+        prev.cursorLine === sel.cursorLine &&
+        prev.cursorCol === sel.cursorCol &&
+        prev.hasSelection === sel.hasSelection &&
+        prev.text === sel.text
+      ) {
+        return prev;
+      }
+      return sel;
+    });
+  }, []);
+
+  const registerTerminalReader = useCallback((sessionId: string, reader: () => TerminalContextSnapshot) => {
+    terminalReadersRef.current.set(sessionId, reader);
+  }, []);
+
+  const unregisterTerminalReader = useCallback((sessionId: string) => {
+    terminalReadersRef.current.delete(sessionId);
+    setTerminalContexts((prev) => {
+      if (!(sessionId in prev)) return prev;
+      const next = { ...prev };
+      delete next[sessionId];
+      return next;
+    });
+  }, []);
+
+  const updateTerminalMeta = useCallback((sessionId: string, meta: TerminalContextMeta) => {
+    setTerminalContexts((prev) => {
+      const cur = prev[sessionId];
+      if (cur && cur.sessionName === meta.sessionName && cur.lineCount === meta.lineCount && cur.status === meta.status) {
+        return prev;
+      }
+      return { ...prev, [sessionId]: meta };
+    });
+  }, []);
+
+  const getActiveTerminalContext = useCallback((): TerminalContextSnapshot | null => {
+    const id = activeTerminalIdRef.current ?? terminalSessionsRef.current[0]?.id;
+    if (!id) return null;
+    const reader = terminalReadersRef.current.get(id);
+    if (reader) return reader();
+    for (const fallback of terminalReadersRef.current.values()) {
+      return fallback();
+    }
+    return null;
+  }, []);
+
+  const mergeWorkspaceEntries = useCallback((dir: string, entries: FsEntry[]) => {
+    const cleanDir = dir.replace(/^\/+|\/+$/g, "");
+    const files: WorkspaceFileEntry[] = entries
+      .filter((e) => e.type === "file")
+      .map((e) => ({
+        path: cleanDir ? `${cleanDir}/${e.name}` : e.name,
+        name: e.name,
+      }));
+    if (files.length === 0) return;
+    setWorkspaceFiles((prev) => {
+      const map = new Map<string, WorkspaceFileEntry>();
+      for (const item of prev) map.set(item.path, item);
+      let added = false;
+      for (const f of files) {
+        if (!map.has(f.path)) {
+          map.set(f.path, f);
+          added = true;
+        }
+      }
+      if (!added) return prev;
+      return Array.from(map.values()).sort((a, b) => a.path.localeCompare(b.path));
+    });
+  }, []);
+
+  const refreshWorkspaceFiles = useCallback(async (force = false) => {
+    const now = Date.now();
+    if (!force && now - workspaceScanRef.current.lastAt < 30_000) {
+      return;
+    }
+    if (workspaceScanRef.current.inFlight) {
+      return workspaceScanRef.current.inFlight;
+    }
+    const skipDirs = new Set([".git", "node_modules", "target", "dist", ".venv", "__pycache__"]);
+    const MAX_FILES = 500;
+    const MAX_DEPTH = 4;
+
+    const run = (async () => {
+      try {
+        const discovered = new Map<string, WorkspaceFileEntry>();
+        const queue: Array<{ dir: string; depth: number }> = [{ dir: "", depth: 0 }];
+        while (queue.length > 0 && discovered.size < MAX_FILES) {
+          const item = queue.shift()!;
+          let entries: FsEntry[];
+          try {
+            const res = await fsList(item.dir);
+            entries = res.entries;
+          } catch {
+            continue;
+          }
+          for (const entry of entries) {
+            const full = item.dir ? `${item.dir}/${entry.name}` : entry.name;
+            if (entry.type === "file") {
+              discovered.set(full, { path: full, name: entry.name });
+              if (discovered.size >= MAX_FILES) break;
+            } else if (entry.type === "dir" && item.depth < MAX_DEPTH && !skipDirs.has(entry.name)) {
+              queue.push({ dir: full, depth: item.depth + 1 });
+            }
+          }
+        }
+        workspaceScanRef.current.lastAt = Date.now();
+        setWorkspaceFiles(Array.from(discovered.values()).sort((a, b) => a.path.localeCompare(b.path)));
+      } finally {
+        workspaceScanRef.current.inFlight = null;
+      }
+    })();
+    workspaceScanRef.current.inFlight = run;
+    return run;
+  }, []);
+
   const setSidebarWidthV = useCallback((v: number) => setSidebarWidth(Math.max(15, Math.min(50, v))), []);
   const setTerminalHeightV = useCallback((v: number) => setTerminalHeight(Math.max(15, Math.min(60, v))), []);
   const setAssistantWidthV = useCallback((v: number) => setAssistantWidth(Math.max(15, Math.min(50, v))), []);
@@ -278,12 +455,22 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       closeOthers,
       registerEditorBridge,
       insertAtCursor,
+      editorSelection,
+      setEditorSelection,
       terminalSessions,
       activeTerminalId,
       addTerminal,
       removeTerminal,
       setActiveTerminal,
       setTerminalSize,
+      registerTerminalReader,
+      unregisterTerminalReader,
+      getActiveTerminalContext,
+      terminalContexts,
+      updateTerminalMeta,
+      workspaceFiles,
+      refreshWorkspaceFiles,
+      mergeWorkspaceEntries,
       sidebarWidth,
       setSidebarWidth: setSidebarWidthV,
       terminalHeight,
@@ -311,12 +498,22 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       closeOthers,
       registerEditorBridge,
       insertAtCursor,
+      editorSelection,
+      setEditorSelection,
       terminalSessions,
       activeTerminalId,
       addTerminal,
       removeTerminal,
       setActiveTerminal,
       setTerminalSize,
+      registerTerminalReader,
+      unregisterTerminalReader,
+      getActiveTerminalContext,
+      terminalContexts,
+      updateTerminalMeta,
+      workspaceFiles,
+      refreshWorkspaceFiles,
+      mergeWorkspaceEntries,
       sidebarWidth,
       setSidebarWidthV,
       terminalHeight,

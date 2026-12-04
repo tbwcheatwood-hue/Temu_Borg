@@ -52,11 +52,14 @@ export function CodeEditor({
   onSave,
   readOnly = false,
 }: CodeEditorProps) {
-  const { registerEditorBridge } = useWorkspace();
+  const { registerEditorBridge, setEditorSelection } = useWorkspace();
   const ref = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const onChangeRef = useRef(onChange);
   const onSaveRef = useRef(onSave);
+  const filePathRef = useRef(filePath);
+  const languageRef = useRef(language);
+  const selectionTimerRef = useRef<number | null>(null);
   const langCompartment = useRef(new Compartment());
   const readOnlyCompartment = useRef(new Compartment());
 
@@ -67,6 +70,37 @@ export function CodeEditor({
   useEffect(() => {
     onSaveRef.current = onSave;
   }, [onSave]);
+
+  useEffect(() => {
+    filePathRef.current = filePath;
+  }, [filePath]);
+
+  useEffect(() => {
+    languageRef.current = language;
+  }, [language]);
+
+  const publishSelection = useRef((view: EditorView) => {
+    const path = filePathRef.current;
+    if (!path) return;
+    const sel = view.state.selection.main;
+    const doc = view.state.doc;
+    const fromLine = doc.lineAt(sel.from);
+    const toLine = doc.lineAt(sel.to);
+    const headLine = doc.lineAt(sel.head);
+    const hasSelection = sel.from !== sel.to;
+    const text = hasSelection ? doc.sliceString(sel.from, sel.to) : "";
+    setEditorSelection({
+      filePath: path,
+      fileName: path.split("/").pop() || path,
+      language: languageRef.current,
+      text,
+      startLine: fromLine.number,
+      endLine: toLine.number,
+      cursorLine: headLine.number,
+      cursorCol: sel.head - headLine.from + 1,
+      hasSelection,
+    });
+  });
 
   useEffect(() => {
     if (!ref.current) return;
@@ -93,13 +127,29 @@ export function CodeEditor({
           if (update.docChanged) {
             onChangeRef.current(update.state.doc.toString());
           }
+          if (update.selectionSet || update.docChanged) {
+            if (selectionTimerRef.current !== null) {
+              window.clearTimeout(selectionTimerRef.current);
+            }
+            const view = update.view;
+            selectionTimerRef.current = window.setTimeout(() => {
+              selectionTimerRef.current = null;
+              publishSelection.current(view);
+            }, 100);
+          }
         }),
       ],
     });
     const view = new EditorView({ state, parent: ref.current });
     viewRef.current = view;
+    publishSelection.current(view);
     return () => {
+      if (selectionTimerRef.current !== null) {
+        window.clearTimeout(selectionTimerRef.current);
+        selectionTimerRef.current = null;
+      }
       registerEditorBridge(null);
+      setEditorSelection(null);
       view.destroy();
       viewRef.current = null;
     };

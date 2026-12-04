@@ -4,7 +4,7 @@ import { useWorkspace } from "../lib/store";
 import { fsList, fsMkdir, fsWrite, fsDelete, fsStat, type FsEntry } from "../lib/api";
 
 export function FileExplorer() {
-  const { openFile, activeActivity } = useWorkspace();
+  const { openFile, activeActivity, mergeWorkspaceEntries, refreshWorkspaceFiles } = useWorkspace();
   const [path, setPath] = useState("");
   const [entries, setEntries] = useState<FsEntry[]>([]);
   const [tree, setTree] = useState<Map<string, FsEntry[]>>(new Map());
@@ -12,19 +12,20 @@ export function FileExplorer() {
   const [newName, setNewName] = useState("");
   const [creating, setCreating] = useState<"file" | "dir" | null>(null);
 
-  useEffect(() => {
-    if (activeActivity !== "explorer") return;
-    void load(path);
-  }, [path, activeActivity]);
-
   const load = useCallback(async (p: string) => {
     try {
       const { entries } = await fsList(p);
       setEntries(entries);
+      mergeWorkspaceEntries(p, entries);
     } catch {
       setEntries([]);
     }
-  }, []);
+  }, [mergeWorkspaceEntries]);
+
+  useEffect(() => {
+    if (activeActivity !== "explorer") return;
+    void load(path);
+  }, [path, activeActivity, load]);
 
   const toggleDir = async (full: string) => {
     setOpenDirs((prev) => {
@@ -38,6 +39,7 @@ export function FileExplorer() {
       try {
         const { entries: children } = await fsList(full);
         setTree((prev) => new Map(prev).set(full, children));
+        mergeWorkspaceEntries(full, children);
       } catch {}
     }
   };
@@ -51,6 +53,7 @@ export function FileExplorer() {
       setCreating(null);
       setNewName("");
       void load(path);
+      void refreshWorkspaceFiles(true);
     } catch (e) {
       alert(`Failed to create ${creating}: ${e instanceof Error ? e.message : e}`);
     }
@@ -61,6 +64,7 @@ export function FileExplorer() {
     try {
       await fsDelete(full, entry.type === "dir");
       void load(path);
+      void refreshWorkspaceFiles(true);
     } catch (e) {
       alert(`Failed to delete: ${e instanceof Error ? e.message : e}`);
     }

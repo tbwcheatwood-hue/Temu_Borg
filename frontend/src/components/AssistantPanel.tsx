@@ -4,6 +4,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ConversationPane } from "./ConversationPane";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { ContextAutocomplete, type AutocompleteAction } from "./ContextAutocomplete";
+import { buildContextPayload, type ContextAttachment } from "../lib/context";
 import { parseThinking } from "../lib/thinking";
 import { useWorkspace } from "../lib/store";
 import { useConversations, type ConversationMeta } from "../lib/conversations";
@@ -100,12 +102,25 @@ function QrPicture({ name }: { name: string }) {
 }
 
 export function AssistantPanel() {
-  const { setAssistantVisible } = useWorkspace();
+  const {
+    setAssistantVisible,
+    openFiles,
+    activeFile,
+    editorSelection,
+    getActiveTerminalContext,
+    workspaceFiles,
+    refreshWorkspaceFiles,
+    openFile,
+  } = useWorkspace();
   const [apiKey] = useState(getApiKey);
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [, setStatus] = useState("checking…");
   const [model, setModel] = useState(AUTO_MODEL);
   const [prompt, setPrompt] = useState("");
+  const [attachments, setAttachments] = useState<ContextAttachment[]>([]);
+  const [autoAttachActive, setAutoAttachActive] = useState(false);
+  const [atTrigger, setAtTrigger] = useState<{ start: number; end: number; query: string } | null>(null);
+  const [contextWarnings, setContextWarnings] = useState<string[]>([]);
   const chats = useConversations();
   const messages = chats.active?.messages ?? [];
   const [output, setOutput] = useState("");
@@ -130,6 +145,7 @@ export function AssistantPanel() {
   const thinkDurationRef = useRef<number | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
+  const promptRef = useRef<HTMLTextAreaElement | null>(null);
 
   const currentMeta = useCallback(
     (): ConversationMeta => ({ model, backend, protocol, runMode, tools: useTools }),
@@ -326,6 +342,115 @@ export function AssistantPanel() {
     setDrawerOpen(false);
   };
 
+  const detectAtTrigger = (value: string, caret: number | null) => {
+    const pos = caret ?? value.length;
+    const prefix = value.slice(0, pos);
+    const match = prefix.match(/(?:^|\s)@([^\s]*)$/);
+    if (!match) {
+      setAtTrigger(null);
+      return;
+    }
+    const query = match[1];
+    const start = pos - query.length - 1;
+    setAtTrigger({ start, end: pos, query });
+    void refreshWorkspaceFiles();
+  };
+
+  const addAttachment = (next: ContextAttachment) => {
+    setAttachments((prev) => {
+      if (next.kind === "file" || next.kind === "active") {
+        if (prev.some((item) => (item.kind === "file" || item.kind === "active") && item.path === next.path)) {
+          return prev;
+        }
+      } else if (next.kind === "selection") {
+        if (
+          prev.some(
+            (item) =>
+              item.kind === "selection" &&
+              item.path === next.path &&
+              item.startLine === next.startLine &&
+              item.endLine === next.endLine,
+          )
+        ) {
+          return prev;
+        }
+      } else if (next.kind === "terminal") {
+        const filtered = prev.filter((item) => !(item.kind === "terminal" && item.sessionId === next.sessionId));
+        return [...filtered, next];
+      }
+      return [...prev, next];
+    });
+  };
+
+  const handleAutocompleteSelect = (action: AutocompleteAction) => {
+    if (!atTrigger) return;
+    if (action.kind === "category") {
+      const replacement = "@file ";
+      const updated = `${prompt.slice(0, atTrigger.start)}${replacement}${prompt.slice(atTrigger.end)}`;
+      const nextCaret = atTrigger.start + replacement.length;
+      setPrompt(updated);
+      setAtTrigger({ start: atTrigger.start, end: nextCaret, query: "file " });
+      void refreshWorkspaceFiles();
+      requestAnimationFrame(() => {
+        promptRef.current?.focus();
+        promptRef.current?.setSelectionRange(nextCaret, nextCaret);
+      });
+      return;
+    }
+
+    // Remove the @token from visible prompt text
+    const before = prompt.slice(0, atTrigger.start);
+    const after = prompt.slice(atTrigger.end).replace(/^\s+/, "");
+    const cleaned = `${before}${before && after && !before.endsWith(" ") ? " " : ""}${after}`;
+    setPrompt(cleaned);
+    setAtTrigger(null);
+
+    if (action.kind === "active" && activeFile) {
+      addAttachment({
+        id: `active:${activeFile.path}`,
+        kind: "active",
+        path: activeFile.path,
+        name: activeFile.name,
+      });
+    } else if (action.kind === "selection" && editorSelection?.hasSelection) {
+      addAttachment({
+        id: `sel:${editorSelection.filePath}:${editorSelection.startLine}-${editorSelection.endLine}`,
+        kind: "selection",
+        path: editorSelection.filePath,
+        name: editorSelection.fileName,
+        startLine: editorSelection.startLine,
+        endLine: editorSelection.endLine,
+        language: editorSelection.language,
+        text: editorSelection.text,
+      });
+    } else if (action.kind === "terminal") {
+      const snap = getActiveTerminalContext();
+      if (snap) {
+        addAttachment({
+          id: `term:${snap.sessionId}`,
+          kind: "terminal",
+          sessionId: snap.sessionId,
+          sessionName: snap.sessionName,
+          lines: snap.lines,
+          status: snap.status,
+          exitCode: snap.exitCode,
+          updatedAt: snap.updatedAt,
+        });
+      }
+    } else if (action.kind === "file") {
+      addAttachment({
+        id: `file:${action.path}`,
+        kind: "file",
+        path: action.path,
+        name: action.name,
+      });
+    }
+
+    requestAnimationFrame(() => {
+      promptRef.current?.focus();
+    });
+  };
+
   const send = async () => {
     if (!prompt.trim() || busy) return;
     const direct = runMode === "direct";
@@ -336,13 +461,51 @@ export function AssistantPanel() {
       setError(backend === "ollama" ? "No Ollama model is listed." : "No model available. Wait for the model list to load.");
       return;
     }
-    const user = { role: "user", content: prompt.trim() };
+
+    const effectiveAttachments: ContextAttachment[] = [...attachments];
+    if (
+      autoAttachActive &&
+      activeFile &&
+      !effectiveAttachments.some((item) => (item.kind === "file" || item.kind === "active") && item.path === activeFile.path)
+    ) {
+      effectiveAttachments.unshift({
+        id: `active:${activeFile.path}`,
+        kind: "active",
+        path: activeFile.path,
+        name: activeFile.name,
+      });
+    }
+
+    const builtContext = await buildContextPayload(
+      effectiveAttachments,
+      openFiles,
+      editorSelection,
+      getActiveTerminalContext(),
+    );
+    setContextWarnings(builtContext.warnings);
+
+    const visiblePrompt = prompt.trim();
+    const user = {
+      role: "user",
+      content: visiblePrompt,
+      ...(builtContext.summaries.length > 0 ? { attachments: builtContext.summaries } : {}),
+    };
     const outbound = [...messages, user];
+    const apiMessages = outbound.map((msg, idx) => {
+      const isLastUser = idx === outbound.length - 1 && msg.role === "user";
+      const content =
+        isLastUser && builtContext.contextBlock
+          ? `${builtContext.contextBlock}\n\n${msg.content}`
+          : msg.content;
+      return { role: msg.role, content };
+    });
     const conversationId = chats.active && chats.active.messages.length === 0 ? chats.active.id : chats.active?.id ?? chats.startNew();
     const meta = currentMeta();
     const turn = generation.current;
     chats.writeMessages(conversationId, outbound, meta);
     setPrompt("");
+    setAttachments([]);
+    setAtTrigger(null);
     setBusy(true);
     setOutput("");
     setTrace([]);
@@ -362,8 +525,11 @@ export function AssistantPanel() {
       if (!direct) {
         const id = crypto.randomUUID().replace(/-/g, "");
         orchId.current = id;
+        const orchestratorPrompt = builtContext.contextBlock
+          ? `${builtContext.contextBlock}\n\n${visiblePrompt}`
+          : visiblePrompt;
         const workflow = await submitTask(
-          { id, prompt: user.content, mode: runMode, model: model === AUTO_MODEL ? undefined : model, tools: useTools },
+          { id, prompt: orchestratorPrompt, mode: runMode, model: model === AUTO_MODEL ? undefined : model, tools: useTools },
           controller.signal,
         );
         assistant = workflow.final_text || "";
@@ -385,7 +551,7 @@ export function AssistantPanel() {
         return;
       } else if (useTools) {
         await agentCompletion(
-          { model: chosen, messages: outbound, protocol, backend },
+          { model: chosen, messages: apiMessages, protocol, backend },
           (event) => {
             applyAgentEvent(event, streamed);
             if (event.type === "tool_result") {
@@ -406,7 +572,7 @@ export function AssistantPanel() {
         );
       } else {
         await chatCompletion(
-          { model: chosen, messages: outbound },
+          { model: chosen, messages: apiMessages },
           (t) => {
             assistant += t;
             updateThinkingTimers(assistant);
@@ -618,6 +784,29 @@ export function AssistantPanel() {
               }`}
             >
               <div className="text-[10px] uppercase tracking-wide text-muted mb-1">{message.role}</div>
+              {isUser && message.attachments && message.attachments.length > 0 && (
+                <div className="flex flex-wrap gap-1 mb-1.5">
+                  {message.attachments.map((att, attIdx) => (
+                    <button
+                      key={`${att.kind}-${att.label}-${attIdx}`}
+                      type="button"
+                      onClick={() => {
+                        if (att.path) openFile(att.path);
+                      }}
+                      disabled={!att.path}
+                      className={`pill px-1.5 py-0.5 text-[10px] inline-flex items-center gap-1 ${
+                        att.error ? "border-red-500/40 text-red-300" : att.path ? "hover:border-accent cursor-pointer" : ""
+                      }`}
+                      title={att.error || att.path || att.label}
+                    >
+                      <span className="text-accent">@{att.kind}</span>
+                      <span>{att.label}</span>
+                      {att.dirty && <span className="text-accent">●</span>}
+                      {att.truncated && <span className="text-muted">(trimmed)</span>}
+                    </button>
+                  ))}
+                </div>
+              )}
               {isUser ? (
                 <div className="text-xs whitespace-pre-wrap break-words leading-relaxed">{message.content}</div>
               ) : (
@@ -680,19 +869,119 @@ export function AssistantPanel() {
       </div>
 
       {/* Composer */}
-      <div className="border-t border-border bg-surface p-2.5 flex-shrink-0 space-y-2">
+      <div className="relative border-t border-border bg-surface p-2.5 flex-shrink-0 space-y-2">
+        {atTrigger && (
+          <ContextAutocomplete
+            query={atTrigger.query}
+            workspaceFiles={workspaceFiles}
+            activeFile={activeFile}
+            editorSelection={editorSelection}
+            terminalSnapshot={getActiveTerminalContext()}
+            onSelect={handleAutocompleteSelect}
+            onDismiss={() => setAtTrigger(null)}
+          />
+        )}
+
+        {/* Context pills & attachments */}
+        <div className="flex flex-wrap items-center gap-1 text-[10px]">
+          <button
+            type="button"
+            onClick={() => setAutoAttachActive((v) => !v)}
+            aria-pressed={autoAttachActive}
+            className={`pill px-1.5 py-0.5 inline-flex items-center gap-1 cursor-pointer ${
+              autoAttachActive ? "pill-alert bg-raised/70 text-foreground" : "hover:border-border-strong"
+            }`}
+            title={
+              activeFile
+                ? `Auto-attach active file (${activeFile.path}${activeFile.dirty ? ", unsaved" : ""})`
+                : "Auto-attach active editor file when open"
+            }
+          >
+            <span>{autoAttachActive ? "✓ Active File" : "+ Active File"}</span>
+            {autoAttachActive && activeFile && (
+              <span className="text-muted truncate max-w-[8rem]">
+                · {activeFile.name}
+                {activeFile.dirty ? " ● unsaved" : ""}
+              </span>
+            )}
+          </button>
+
+          {attachments.map((att) => (
+            <span
+              key={att.id}
+              className="pill px-1.5 py-0.5 inline-flex items-center gap-1 bg-raised/60 text-foreground"
+              title={att.kind === "terminal" ? att.sessionName : att.path}
+            >
+              <span className="text-accent">@{att.kind}</span>
+              <span className="truncate max-w-[9rem]">
+                {att.kind === "selection"
+                  ? `${att.name}:L${att.startLine}-L${att.endLine}`
+                  : att.kind === "terminal"
+                    ? att.sessionName
+                    : att.name}
+              </span>
+              <button
+                type="button"
+                onClick={() => setAttachments((prev) => prev.filter((item) => item.id !== att.id))}
+                className="text-muted hover:text-foreground ml-0.5"
+                aria-label={`Remove ${att.kind} attachment`}
+              >
+                ×
+              </button>
+            </span>
+          ))}
+
+          {editorSelection?.hasSelection && !attachments.some((a) => a.kind === "selection") && (
+            <button
+              type="button"
+              onClick={() =>
+                addAttachment({
+                  id: `sel:${editorSelection.filePath}:${editorSelection.startLine}-${editorSelection.endLine}`,
+                  kind: "selection",
+                  path: editorSelection.filePath,
+                  name: editorSelection.fileName,
+                  startLine: editorSelection.startLine,
+                  endLine: editorSelection.endLine,
+                  language: editorSelection.language,
+                  text: editorSelection.text,
+                })
+              }
+              className="pill px-1.5 py-0.5 text-muted hover:text-foreground cursor-pointer"
+              title="Attach current editor selection"
+            >
+              + Selection (L{editorSelection.startLine}-L{editorSelection.endLine})
+            </button>
+          )}
+        </div>
+
+        {contextWarnings.length > 0 && (
+          <div className="text-[10px] text-amber-300 break-words">
+            {contextWarnings.join(" · ")}
+          </div>
+        )}
         {error && <div className="text-xs text-red-400 break-words">error: {error}</div>}
         <div className="flex gap-1.5 items-end">
           <textarea
+            ref={promptRef}
             value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
+            onChange={(e) => {
+              const val = e.target.value;
+              setPrompt(val);
+              detectAtTrigger(val, e.target.selectionStart);
+            }}
+            onClick={(e) => detectAtTrigger(e.currentTarget.value, e.currentTarget.selectionStart)}
+            onKeyUp={(e) => {
+              if (!["ArrowUp", "ArrowDown", "Enter", "Tab", "Escape"].includes(e.key)) {
+                detectAtTrigger(e.currentTarget.value, e.currentTarget.selectionStart);
+              }
+            }}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
+              if (e.key === "Enter" && !e.shiftKey && !atTrigger) {
                 e.preventDefault();
                 void send();
               }
             }}
-            placeholder="Prompt (Enter to send, Shift+Enter newline)"
+            placeholder="Prompt (@file, @selection, @terminal, @active · Enter to send)"
             rows={2}
             disabled={busy}
             className="field flex-1 p-2 resize-none text-xs"

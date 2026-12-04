@@ -65,12 +65,14 @@ function asMessages(value: unknown): ChatMessage[] {
       typeof row.thinkingDurationMs === "number" && Number.isFinite(row.thinkingDurationMs)
         ? row.thinkingDurationMs
         : undefined;
+    const attachments = Array.isArray(row.attachments) ? row.attachments : undefined;
     return [
       {
         role: row.role,
         content: row.content,
         images: images?.length ? images : undefined,
         ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
+        ...(attachments?.length ? { attachments } : {}),
       },
     ];
   });
@@ -122,6 +124,7 @@ function forDisk(store: Store): Store {
         const base: ChatMessage = { role: message.role, content: message.content };
         if (images?.length) base.images = images;
         if (message.thinkingDurationMs !== undefined) base.thinkingDurationMs = message.thinkingDurationMs;
+        if (message.attachments?.length) base.attachments = message.attachments;
         return base;
       }),
     })),

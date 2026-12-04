@@ -16,7 +16,46 @@ interface TerminalTabProps {
 
 type ConnectionState = "connecting" | "connected" | "disconnected";
 
+const ANSI_ESCAPE_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[()][0-9A-Za-z]|[=>])/g;
+const MAX_TERMINAL_LINES = 50;
+
+function stripAnsi(raw: string): string {
+  return raw.replace(ANSI_ESCAPE_RE, "");
+}
+
+function appendTerminalOutput(lines: string[], chunk: string): string[] {
+  const clean = stripAnsi(chunk);
+  if (!clean) return lines;
+  const next = lines.length > 0 ? [...lines] : [""];
+  for (let i = 0; i < clean.length; i += 1) {
+    const ch = clean[i];
+    if (ch === "\n") {
+      next.push("");
+      if (next.length > MAX_TERMINAL_LINES + 1) {
+        next.shift();
+      }
+    } else if (ch === "\r") {
+      if (clean[i + 1] === "\n") {
+        i += 1;
+        next.push("");
+        if (next.length > MAX_TERMINAL_LINES + 1) {
+          next.shift();
+        }
+      } else {
+        next[next.length - 1] = "";
+      }
+    } else if (ch === "\b") {
+      const cur = next[next.length - 1];
+      if (cur.length > 0) next[next.length - 1] = cur.slice(0, -1);
+    } else {
+      next[next.length - 1] += ch;
+    }
+  }
+  return next.slice(-MAX_TERMINAL_LINES);
+}
+
 function TerminalTab({ session, active, onSetSize }: TerminalTabProps) {
+  const { registerTerminalReader, unregisterTerminalReader, updateTerminalMeta } = useWorkspace();
   const hostRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -28,8 +67,46 @@ function TerminalTab({ session, active, onSetSize }: TerminalTabProps) {
   const onSetSizeRef = useRef(onSetSize);
   onSetSizeRef.current = onSetSize;
 
+  const linesRef = useRef<string[]>([]);
+  const statusRef = useRef<ConnectionState>("connecting");
+  const exitCodeRef = useRef<number | null>(null);
+  const updatedAtRef = useRef<number>(Date.now());
+  const metaTimerRef = useRef<number | null>(null);
+
   const [connState, setConnState] = useState<ConnectionState>("connecting");
   const [reconnectSeq, setReconnectSeq] = useState(0);
+
+  const scheduleMetaSync = useCallback(() => {
+    if (metaTimerRef.current !== null) return;
+    metaTimerRef.current = window.setTimeout(() => {
+      metaTimerRef.current = null;
+      const nonEmpty = linesRef.current.filter((l) => l.length > 0);
+      updateTerminalMeta(session.id, {
+        sessionName: session.name,
+        lineCount: nonEmpty.length,
+        status: statusRef.current,
+      });
+    }, 300);
+  }, [session.id, session.name, updateTerminalMeta]);
+
+  useEffect(() => {
+    registerTerminalReader(session.id, () => ({
+      sessionId: session.id,
+      sessionName: session.name,
+      lines: [...linesRef.current].slice(-MAX_TERMINAL_LINES),
+      status: statusRef.current,
+      exitCode: exitCodeRef.current,
+      updatedAt: updatedAtRef.current,
+    }));
+    scheduleMetaSync();
+    return () => {
+      if (metaTimerRef.current !== null) {
+        window.clearTimeout(metaTimerRef.current);
+        metaTimerRef.current = null;
+      }
+      unregisterTerminalReader(session.id);
+    };
+  }, [session.id, session.name, registerTerminalReader, unregisterTerminalReader, scheduleMetaSync]);
 
   const triggerReconnect = useCallback(() => {
     setReconnectSeq((n) => n + 1);
@@ -100,7 +177,10 @@ function TerminalTab({ session, active, onSetSize }: TerminalTabProps) {
     if (!term) return;
 
     let cancelled = false;
+    statusRef.current = "connecting";
+    exitCodeRef.current = null;
     setConnState("connecting");
+    scheduleMetaSync();
     acceptedRef.current = false;
 
     const ws = new WebSocket(terminalUrl());
@@ -123,24 +203,46 @@ function TerminalTab({ session, active, onSetSize }: TerminalTabProps) {
         const msg = JSON.parse(event.data);
         if (msg.type === "output") {
           term.write(msg.text);
+          linesRef.current = appendTerminalOutput(linesRef.current, String(msg.text ?? ""));
+          statusRef.current = "connected";
+          updatedAtRef.current = Date.now();
           setConnState("connected");
+          scheduleMetaSync();
         } else if (msg.type === "exit") {
-          term.write(`\r\n[process exited code ${msg.code ?? "unknown"}]\r\n`);
+          const line = `[process exited code ${msg.code ?? "unknown"}]`;
+          term.write(`\r\n${line}\r\n`);
+          linesRef.current = appendTerminalOutput(linesRef.current, `\n${line}\n`);
+          statusRef.current = "disconnected";
+          exitCodeRef.current = typeof msg.code === "number" ? msg.code : null;
+          updatedAtRef.current = Date.now();
           setConnState("disconnected");
+          scheduleMetaSync();
         } else if (msg.type === "error") {
-          term.write(`\r\n[error: ${msg.message}]\r\n`);
+          const line = `[error: ${msg.message}]`;
+          term.write(`\r\n${line}\r\n`);
+          linesRef.current = appendTerminalOutput(linesRef.current, `\n${line}\n`);
+          updatedAtRef.current = Date.now();
+          scheduleMetaSync();
         }
       } catch {
         // ignore malformed frames
       }
     };
     ws.onerror = () => {
-      if (!cancelled) setConnState("disconnected");
+      if (!cancelled) {
+        statusRef.current = "disconnected";
+        setConnState("disconnected");
+        scheduleMetaSync();
+      }
     };
     ws.onclose = () => {
       acceptedRef.current = false;
       if (wsRef.current === ws) wsRef.current = null;
-      if (!cancelled) setConnState("disconnected");
+      if (!cancelled) {
+        statusRef.current = "disconnected";
+        setConnState("disconnected");
+        scheduleMetaSync();
+      }
     };
 
     return () => {
