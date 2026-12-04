@@ -183,6 +183,7 @@ async fn spawn_test_node(
         ide_workspace: data_dir.join("ide"),
         ide_snapshots: Arc::new(lm_swarm_daemon::ide::patch::IdeSnapshotStore::new()),
         ide_allow_remote: false,
+        tool_approvals: Arc::new(lm_swarm_daemon::tools::approval::ToolApprovalGate::new()),
         swarm,
     };
 

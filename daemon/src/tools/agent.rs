@@ -13,18 +13,21 @@
 //! validated, and a bad reply is sent back for another try. Either mode
 //! executes the call and returns the result to the same model.
 
+use super::approval::{ApprovalOutcome, ToolApprovalGate};
 use super::capability::{self, Protocol};
 use super::extract::extract_calls;
 use super::format::{ToolCall, ToolResult};
 use super::infer::{self, InferKind, ModelTurn};
 use super::prompt::{self, NUDGE};
 use super::service::ToolService;
+use crate::mcp::distributed::infer_permission_tier;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
 /// Bounded delegation tracker enforcing maximum nested agent call depth.
@@ -63,6 +66,24 @@ pub enum ProtocolChoice {
     Fixed(Protocol),
 }
 
+#[derive(Clone)]
+pub struct ApprovalContext {
+    pub gate: Arc<ToolApprovalGate>,
+    pub session_id: String,
+    pub execution_id: String,
+    pub timeout: Duration,
+}
+
+impl std::fmt::Debug for ApprovalContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovalContext")
+            .field("session_id", &self.session_id)
+            .field("execution_id", &self.execution_id)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AgentRequest {
     pub model: String,
@@ -77,6 +98,9 @@ pub struct AgentRequest {
     /// When true, the task requires a verified tool artifact (QR, file, etc.).
     /// The loop will not accept a text-only answer when no tool has been called.
     pub need_artifact: bool,
+    pub approval: Option<ApprovalContext>,
+    pub node_id: Option<String>,
+    pub node_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -86,9 +110,86 @@ pub enum AgentEvent {
     Text { delta: String },
     ToolCallDelta { index: usize, id: String, name: String, arguments_delta: String },
     ToolRequest { id: String, name: String, arguments: Value, status: String },
-    ToolResult { id: String, name: String, ok: bool, output: String, #[serde(default, skip_serializing_if = "Option::is_none")] preview: Option<String> },
+    ToolStart {
+        id: String,
+        name: String,
+        execution_id: String,
+        session_id: String,
+        arguments: Value,
+        timestamp_ms: u64,
+    },
+    ToolApprovalRequired {
+        approval_id: String,
+        id: String,
+        name: String,
+        execution_id: String,
+        session_id: String,
+        arguments: Value,
+        permission_tier: String,
+        reason: String,
+        expires_at_ms: u64,
+        timestamp_ms: u64,
+    },
+    ToolResult {
+        id: String,
+        name: String,
+        ok: bool,
+        output: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preview: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval_state: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stdout: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stderr: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp_ms: Option<u64>,
+    },
+    ToolError {
+        id: String,
+        name: String,
+        execution_id: String,
+        session_id: String,
+        error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stderr: Option<String>,
+        approval_state: String,
+        duration_ms: u64,
+        timestamp_ms: u64,
+    },
+    Telemetry {
+        scope: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_name: Option<String>,
+        model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_generated: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_per_sec: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttft_ms: Option<u64>,
+        total_duration_ms: u64,
+        tool_duration_ms: u64,
+        final_sample: bool,
+    },
     Error { message: String },
     Done { content: String, turns: usize, protocol: String },
+}
+
+fn epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sender<AgentEvent>) {
@@ -124,6 +225,21 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
     let mut outcomes: Vec<Outcome> = Vec::new();
     let offered: Vec<String> = definitions.iter().map(|tool| tool.name.clone()).collect();
     let mut final_text = String::new();
+    let run_started = Instant::now();
+    let mut first_ttft_ms: Option<u64> = None;
+    let mut total_tokens_generated: Option<u64> = None;
+    let mut total_tool_duration_ms: u64 = 0;
+
+    let execution_id = request
+        .approval
+        .as_ref()
+        .map(|a| a.execution_id.clone())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let session_id = request
+        .approval
+        .as_ref()
+        .map(|a| a.session_id.clone())
+        .unwrap_or_default();
 
     loop {
         if events.is_closed() {
@@ -178,6 +294,22 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
             }
         };
         turn += 1;
+        if first_ttft_ms.is_none() {
+            first_ttft_ms = model_turn.ttft_ms;
+        }
+        if let Some(ct) = model_turn.completion_tokens {
+            total_tokens_generated = Some(total_tokens_generated.unwrap_or(0).saturating_add(ct));
+        }
+        emit_telemetry(
+            &events,
+            &request,
+            total_tokens_generated,
+            first_ttft_ms,
+            run_started.elapsed().as_millis() as u64,
+            total_tool_duration_ms,
+            false,
+        )
+        .await;
 
         match protocol {
             Protocol::Native => match native_step(&model_turn, turn) {
@@ -260,14 +392,23 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
                             finished = true;
                             break;
                         }
-                        let Some(result) = until_disconnect(
+                        let Some((result, tool_ms)) = execute_one(
+                            service,
+                            &policy,
+                            call,
                             &events,
-                            execute_one(service, &policy, call, &events, &mut failures, &offered, &request.workspace),
+                            &mut failures,
+                            &offered,
+                            &request.workspace,
+                            request.approval.as_ref(),
+                            &execution_id,
+                            &session_id,
                         )
                         .await
                         else {
                             return;
                         };
+                        total_tool_duration_ms = total_tool_duration_ms.saturating_add(tool_ms);
                         outcomes.push(Outcome { name: result.name.clone(), ok: result.ok, output: result.output.clone() });
                         if structured {
                             messages.push(json!({
@@ -377,14 +518,23 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
                         if verified_qr(&outcomes).is_some() && qr_is_the_task(&request.messages) {
                             break;
                         }
-                        let Some(result) = until_disconnect(
+                        let Some((result, tool_ms)) = execute_one(
+                            service,
+                            &policy,
+                            call,
                             &events,
-                            execute_one(service, &policy, call, &events, &mut failures, &offered, &request.workspace),
+                            &mut failures,
+                            &offered,
+                            &request.workspace,
+                            request.approval.as_ref(),
+                            &execution_id,
+                            &session_id,
                         )
                         .await
                         else {
                             return;
                         };
+                        total_tool_duration_ms = total_tool_duration_ms.saturating_add(tool_ms);
                         outcomes.push(Outcome { name: result.name.clone(), ok: result.ok, output: result.output.clone() });
                         messages.push(prompt::tool_result_message(&result.name, &result.output, result.ok));
                     }
@@ -398,8 +548,50 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
         }
     }
 
+    emit_telemetry(
+        &events,
+        &request,
+        total_tokens_generated,
+        first_ttft_ms,
+        run_started.elapsed().as_millis() as u64,
+        total_tool_duration_ms,
+        true,
+    )
+    .await;
+
     let _ = events
         .send(AgentEvent::Done { content: final_text, turns: turn, protocol: protocol.as_str().into() })
+        .await;
+}
+
+async fn emit_telemetry(
+    events: &mpsc::Sender<AgentEvent>,
+    request: &AgentRequest,
+    tokens_generated: Option<u64>,
+    ttft_ms: Option<u64>,
+    total_duration_ms: u64,
+    tool_duration_ms: u64,
+    final_sample: bool,
+) {
+    let tokens_per_sec = match tokens_generated {
+        Some(tokens) if tokens > 0 && total_duration_ms > 0 => {
+            Some((tokens as f64) / (total_duration_ms as f64 / 1000.0))
+        }
+        _ => None,
+    };
+    let _ = events
+        .send(AgentEvent::Telemetry {
+            scope: "agent".into(),
+            node_id: request.node_id.clone(),
+            node_name: request.node_name.clone(),
+            model: request.model.clone(),
+            tokens_generated,
+            tokens_per_sec,
+            ttft_ms,
+            total_duration_ms,
+            tool_duration_ms,
+            final_sample,
+        })
         .await;
 }
 
@@ -442,6 +634,7 @@ fn done_request(call: &ToolCall) -> AgentEvent {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_one(
     service: &ToolService,
     policy: &super::sandbox::SandboxPolicy,
@@ -450,27 +643,143 @@ async fn execute_one(
     failures: &mut Failures,
     offered: &[String],
     workspace: &Path,
-) -> ToolResult {
+    approval: Option<&ApprovalContext>,
+    execution_id: &str,
+    session_id: &str,
+) -> Option<(ToolResult, u64)> {
+    let args = if call.arguments.is_null() {
+        json!({})
+    } else {
+        call.arguments.clone()
+    };
+    let ts = epoch_ms();
+    let _ = events
+        .send(AgentEvent::ToolStart {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            execution_id: execution_id.to_string(),
+            session_id: session_id.to_string(),
+            arguments: args.clone(),
+            timestamp_ms: ts,
+        })
+        .await;
     let _ = events
         .send(AgentEvent::ToolRequest {
             id: call.id.clone(),
             name: call.name.clone(),
-            arguments: if call.arguments.is_null() { json!({}) } else { call.arguments.clone() },
+            arguments: args.clone(),
             status: "running".into(),
         })
         .await;
-    let mut result = if let Some(error) = &call.parse_error {
-        ToolResult {
+
+    if let Some(error) = &call.parse_error {
+        let out = format!("{error}. Raw arguments: {}", clip(&call.arguments_raw, 400));
+        let res = ToolResult {
             id: call.id.clone(),
             name: call.name.clone(),
             ok: false,
-            output: format!("{error}. Raw arguments: {}", clip(&call.arguments_raw, 400)),
+            output: out.clone(),
+        };
+        failures.observe(call, false);
+        emit_tool_failure(events, &res, execution_id, session_id, "not_required", 0, &out).await;
+        return Some((res, 0));
+    }
+    if call.name.is_empty() {
+        let out = "tool call has no name".to_string();
+        let res = ToolResult {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            ok: false,
+            output: out.clone(),
+        };
+        failures.observe(call, false);
+        emit_tool_failure(events, &res, execution_id, session_id, "not_required", 0, &out).await;
+        return Some((res, 0));
+    }
+
+    let mut approval_state = "not_required".to_string();
+    if let Some(ctx) = approval {
+        let safety = service.tool_safety(&call.name);
+        if ToolApprovalGate::requires_approval(&call.name, safety) {
+            let tier = infer_permission_tier(&call.name, safety, None);
+            let args_hash = ToolApprovalGate::hash_arguments(&args);
+            let (handle, rx) = ctx.gate.request(
+                ctx.session_id.clone(),
+                ctx.execution_id.clone(),
+                call.name.clone(),
+                args_hash,
+                tier,
+                ctx.timeout,
+            );
+            let _ = events
+                .send(AgentEvent::ToolApprovalRequired {
+                    approval_id: handle.approval_id.clone(),
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    execution_id: ctx.execution_id.clone(),
+                    session_id: ctx.session_id.clone(),
+                    arguments: args.clone(),
+                    permission_tier: tier.as_str().to_string(),
+                    reason: format!("{} requires explicit user approval ({})", call.name, tier.as_str()),
+                    expires_at_ms: handle.expires_at_ms,
+                    timestamp_ms: epoch_ms(),
+                })
+                .await;
+            let outcome = until_disconnect(
+                events,
+                ToolApprovalGate::wait_for_decision(handle, rx, ctx.timeout),
+            )
+            .await?;
+            match outcome {
+                ApprovalOutcome::Approved => {
+                    approval_state = "approved".to_string();
+                }
+                ApprovalOutcome::Denied => {
+                    approval_state = "denied".to_string();
+                    let msg = format!("execution denied by user for `{}`", call.name);
+                    let res = ToolResult {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        ok: false,
+                        output: msg.clone(),
+                    };
+                    failures.observe(call, false);
+                    emit_tool_failure(events, &res, execution_id, session_id, &approval_state, 0, &msg).await;
+                    return Some((res, 0));
+                }
+                ApprovalOutcome::TimedOut => {
+                    approval_state = "timed_out".to_string();
+                    let msg = format!("approval timed out for `{}` (fail-closed)", call.name);
+                    let res = ToolResult {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        ok: false,
+                        output: msg.clone(),
+                    };
+                    failures.observe(call, false);
+                    emit_tool_failure(events, &res, execution_id, session_id, &approval_state, 0, &msg).await;
+                    return Some((res, 0));
+                }
+                ApprovalOutcome::Cancelled => {
+                    approval_state = "cancelled".to_string();
+                    let msg = format!("approval cancelled for `{}`", call.name);
+                    let res = ToolResult {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        ok: false,
+                        output: msg.clone(),
+                    };
+                    emit_tool_failure(events, &res, execution_id, session_id, &approval_state, 0, &msg).await;
+                    return Some((res, 0));
+                }
+            }
         }
-    } else if call.name.is_empty() {
-        ToolResult { id: call.id.clone(), name: call.name.clone(), ok: false, output: "tool call has no name".into() }
-    } else {
-        service.execute(policy, call).await
-    };
+    }
+
+    let tool_started = Instant::now();
+    let mut result = until_disconnect(events, service.execute(policy, call)).await?;
+    let tool_duration_ms = tool_started.elapsed().as_millis() as u64;
+
     let seen = failures.observe(call, result.ok);
     if !result.ok
         && seen >= 2
@@ -480,16 +789,97 @@ async fn execute_one(
         result.output.push_str(&hint);
     }
     let preview = png_preview(workspace, &result.output);
+    let clipped = clip(&result.output, 4000);
+    let (stdout, stderr) = split_tool_streams(&clipped, result.ok);
     let _ = events
         .send(AgentEvent::ToolResult {
             id: result.id.clone(),
             name: result.name.clone(),
             ok: result.ok,
-            output: clip(&result.output, 4000),
+            output: clipped.clone(),
             preview,
+            execution_id: Some(execution_id.to_string()),
+            session_id: Some(session_id.to_string()),
+            approval_state: Some(approval_state.clone()),
+            stdout,
+            stderr: stderr.clone(),
+            duration_ms: Some(tool_duration_ms),
+            timestamp_ms: Some(epoch_ms()),
         })
         .await;
-    result
+    if !result.ok {
+        let _ = events
+            .send(AgentEvent::ToolError {
+                id: result.id.clone(),
+                name: result.name.clone(),
+                execution_id: execution_id.to_string(),
+                session_id: session_id.to_string(),
+                error: clipped,
+                stderr,
+                approval_state,
+                duration_ms: tool_duration_ms,
+                timestamp_ms: epoch_ms(),
+            })
+            .await;
+    }
+    Some((result, tool_duration_ms))
+}
+
+async fn emit_tool_failure(
+    events: &mpsc::Sender<AgentEvent>,
+    result: &ToolResult,
+    execution_id: &str,
+    session_id: &str,
+    approval_state: &str,
+    duration_ms: u64,
+    message: &str,
+) {
+    let now = epoch_ms();
+    let _ = events
+        .send(AgentEvent::ToolError {
+            id: result.id.clone(),
+            name: result.name.clone(),
+            execution_id: execution_id.to_string(),
+            session_id: session_id.to_string(),
+            error: message.to_string(),
+            stderr: Some(message.to_string()),
+            approval_state: approval_state.to_string(),
+            duration_ms,
+            timestamp_ms: now,
+        })
+        .await;
+    let _ = events
+        .send(AgentEvent::ToolResult {
+            id: result.id.clone(),
+            name: result.name.clone(),
+            ok: false,
+            output: message.to_string(),
+            preview: None,
+            execution_id: Some(execution_id.to_string()),
+            session_id: Some(session_id.to_string()),
+            approval_state: Some(approval_state.to_string()),
+            stdout: None,
+            stderr: Some(message.to_string()),
+            duration_ms: Some(duration_ms),
+            timestamp_ms: Some(now),
+        })
+        .await;
+}
+
+fn split_tool_streams(output: &str, ok: bool) -> (Option<String>, Option<String>) {
+    if let Some((out_part, err_part)) = output.split_once("\nstderr:\n") {
+        let stdout = out_part.strip_prefix("stdout:\n").unwrap_or(out_part).trim();
+        let stderr = err_part.trim();
+        return (
+            (!stdout.is_empty()).then(|| stdout.to_string()),
+            (!stderr.is_empty()).then(|| stderr.to_string()),
+        );
+    }
+    if ok {
+        ((!output.is_empty()).then(|| output.to_string()), None)
+    } else {
+        (None, (!output.is_empty()).then(|| output.to_string()))
+    }
 }
 
 /// Returns true when the summary overclaims and the model should try again.
@@ -859,6 +1249,9 @@ mod tests {
             max_tokens: Some(128),
             timeout: std::time::Duration::from_secs(10),
             need_artifact: false,
+            approval: None,
+            node_id: None,
+            node_name: None,
         };
         run(&service, request, tx).await;
         let text = std::fs::read_to_string(root.path().join("job/hello.txt")).unwrap();
@@ -926,6 +1319,9 @@ mod tests {
             max_tokens: Some(128),
             timeout: std::time::Duration::from_secs(10),
             need_artifact: false,
+            approval: None,
+            node_id: None,
+            node_name: None,
         };
         run(&service, request, tx).await;
         let text = std::fs::read_to_string(root.path().join("job/note.txt")).unwrap();
@@ -975,6 +1371,9 @@ mod tests {
             max_tokens: Some(32),
             timeout: std::time::Duration::from_secs(30),
             need_artifact: false,
+            approval: None,
+            node_id: None,
+            node_name: None,
         };
         let task = tokio::spawn(async move { run(&service, request, tx).await });
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -1065,6 +1464,9 @@ mod tests {
             max_tokens: Some(128),
             timeout: std::time::Duration::from_secs(10),
             need_artifact: false,
+            approval: None,
+            node_id: None,
+            node_name: None,
         };
         run(&service, request, tx).await;
         assert_eq!(std::fs::read_to_string(root.path().join("job/hello.txt")).unwrap(), "hello");
@@ -1131,6 +1533,9 @@ mod tests {
             max_tokens: Some(64),
             timeout: std::time::Duration::from_secs(10),
             need_artifact: false,
+            approval: None,
+            node_id: None,
+            node_name: None,
         };
         run(&service, request, tx).await;
         let mut saw = false;
@@ -1146,5 +1551,126 @@ mod tests {
         }
         assert!(saw, "mcp echo result was not returned");
         assert_eq!(summary, "echoed pong");
+    }
+
+    #[tokio::test]
+    async fn approval_gate_blocks_denied_write_and_allows_approved_write() {
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|body: axum::Json<serde_json::Value>| async move {
+                let msgs = body["messages"].as_array().unwrap();
+                let saw_tool = msgs.iter().any(|m| m.get("role").and_then(|v| v.as_str()) == Some("tool"));
+                if !saw_tool {
+                    axum::Json(json!({
+                        "choices": [{
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_w",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "write_file",
+                                        "arguments": "{\"path\":\"guarded.txt\",\"content\":\"secret\"}"
+                                    }
+                                }]
+                            }
+                        }]
+                    }))
+                } else {
+                    axum::Json(json!({
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": "done"}
+                        }]
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let root = tempfile::tempdir().unwrap();
+        let cfg = ToolsConfig {
+            workspace: Some(root.path().display().to_string()),
+            ..ToolsConfig::default()
+        };
+        let service = Arc::new(ToolService::bootstrap(&cfg, root.path()).await);
+        let workspace = service.prepare_workspace(Some("job")).unwrap();
+        let gate = Arc::new(ToolApprovalGate::new());
+
+        // 1) Deny path
+        let (tx, mut rx) = mpsc::channel(32);
+        let req_deny = AgentRequest {
+            model: "mock".into(),
+            kind: InferKind::OpenAi { base: format!("http://{addr}") },
+            backend_name: "openai".into(),
+            protocol: ProtocolChoice::Fixed(crate::tools::capability::Protocol::Native),
+            messages: vec![json!({"role":"user","content":"write guarded.txt"})],
+            workspace: workspace.clone(),
+            temperature: Some(0.0),
+            max_tokens: Some(64),
+            timeout: Duration::from_secs(10),
+            need_artifact: false,
+            approval: Some(ApprovalContext {
+                gate: Arc::clone(&gate),
+                session_id: "sess-a".into(),
+                execution_id: "exec-deny".into(),
+                timeout: Duration::from_secs(5),
+            }),
+            node_id: Some("node-1".into()),
+            node_name: Some("alpha".into()),
+        };
+        let service_c = Arc::clone(&service);
+        let task = tokio::spawn(async move { run(service_c.as_ref(), req_deny, tx).await });
+        while let Some(ev) = rx.recv().await {
+            if let AgentEvent::ToolApprovalRequired { approval_id, session_id, .. } = ev {
+                gate.resolve(&approval_id, &session_id, false).unwrap();
+            }
+        }
+        task.await.unwrap();
+        assert!(!root.path().join("job/guarded.txt").exists());
+
+        // 2) Approve path
+        let (tx2, mut rx2) = mpsc::channel(32);
+        let req_allow = AgentRequest {
+            model: "mock".into(),
+            kind: InferKind::OpenAi { base: format!("http://{addr}") },
+            backend_name: "openai".into(),
+            protocol: ProtocolChoice::Fixed(crate::tools::capability::Protocol::Native),
+            messages: vec![json!({"role":"user","content":"write guarded.txt"})],
+            workspace,
+            temperature: Some(0.0),
+            max_tokens: Some(64),
+            timeout: Duration::from_secs(10),
+            need_artifact: false,
+            approval: Some(ApprovalContext {
+                gate: Arc::clone(&gate),
+                session_id: "sess-a".into(),
+                execution_id: "exec-allow".into(),
+                timeout: Duration::from_secs(5),
+            }),
+            node_id: Some("node-1".into()),
+            node_name: Some("alpha".into()),
+        };
+        let service_c2 = Arc::clone(&service);
+        let task2 = tokio::spawn(async move { run(service_c2.as_ref(), req_allow, tx2).await });
+        let mut saw_telemetry = false;
+        while let Some(ev) = rx2.recv().await {
+            match ev {
+                AgentEvent::ToolApprovalRequired { approval_id, session_id, .. } => {
+                    gate.resolve(&approval_id, &session_id, true).unwrap();
+                }
+                AgentEvent::Telemetry { final_sample: true, node_name, .. } => {
+                    saw_telemetry = node_name.as_deref() == Some("alpha");
+                }
+                _ => {}
+            }
+        }
+        task2.await.unwrap();
+        assert_eq!(std::fs::read_to_string(root.path().join("job/guarded.txt")).unwrap(), "secret");
+        assert!(saw_telemetry);
     }
 }

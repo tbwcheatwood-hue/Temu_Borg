@@ -186,6 +186,9 @@ impl GatewayCompleter {
             max_tokens: Some(u64::from(request.max_tokens)),
             timeout: self.state.request_timeout,
             need_artifact: request.need_artifact,
+            approval: None,
+            node_id: resolved.node_id.clone(),
+            node_name: resolved.node_name.clone(),
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let tools = std::sync::Arc::clone(&self.state.tools);
@@ -400,6 +403,7 @@ pub async fn submit_task(State(state): State<GatewayState>, Json(body): Json<ser
         return openai_error(StatusCode::BAD_REQUEST, "prompt is required").into_response();
     }
     let mode = body.get("mode").and_then(|value| value.as_str()).and_then(OrchestratorMode::parse).unwrap_or(state.swarm.config().orchestrator.mode);
+    let started = std::time::Instant::now();
     match state.orchestrator.run(
         TaskRequest {
             id: body.get("id").and_then(|value| value.as_str()).map(str::to_string),
@@ -412,14 +416,14 @@ pub async fn submit_task(State(state): State<GatewayState>, Json(body): Json<ser
         &catalog(&state),
         &GatewayCompleter { state: state.clone() },
     ).await {
-        Ok(workflow) => Json(workflow_body(&workflow)).into_response(),
+        Ok(workflow) => Json(workflow_body(&workflow, Some(started.elapsed().as_millis() as u64))).into_response(),
         Err(error) => openai_error(StatusCode::BAD_GATEWAY, error).into_response(),
     }
 }
 
 pub async fn get_task(State(state): State<GatewayState>, Path(id): Path<String>) -> Response {
     match state.orchestrator.workflow(&id) {
-        Some(workflow) => Json(workflow_body(&workflow)).into_response(),
+        Some(workflow) => Json(workflow_body(&workflow, None)).into_response(),
         None => openai_error(StatusCode::NOT_FOUND, "workflow not found").into_response(),
     }
 }
@@ -451,7 +455,8 @@ pub async fn metrics(State(state): State<GatewayState>) -> Json<serde_json::Valu
     Json(state.orchestrator.status_json())
 }
 
-fn workflow_body(workflow: &crate::orchestrator::Workflow) -> serde_json::Value {
+fn workflow_body(workflow: &crate::orchestrator::Workflow, duration_ms: Option<u64>) -> serde_json::Value {
+    let active_model = workflow.nodes.iter().rev().find_map(|n| n.model.clone());
     serde_json::json!({
         "id": workflow.id,
         "status": format!("{:?}", workflow.status).to_lowercase(),
@@ -461,6 +466,12 @@ fn workflow_body(workflow: &crate::orchestrator::Workflow) -> serde_json::Value 
         "error": workflow.error,
         "consensus": workflow.consensus,
         "trace": workflow.trace,
+        "telemetry": {
+            "scope": "swarm",
+            "model": active_model,
+            "total_duration_ms": duration_ms,
+            "agent_count": workflow.nodes.len(),
+        },
         "nodes": workflow.nodes.iter().map(|node| serde_json::json!({
             "id": node.id,
             "role": node.role.as_str(),

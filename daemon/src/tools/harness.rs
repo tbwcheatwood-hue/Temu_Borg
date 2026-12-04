@@ -498,6 +498,10 @@ mod tests {
             tool_calls: calls,
             finish_reason: "stop".into(),
             truncated: false,
+            prompt_tokens: None,
+            completion_tokens: None,
+            ttft_ms: None,
+            duration_ms: 0,
         }
     }
 

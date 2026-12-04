@@ -2,6 +2,7 @@
 //! sandboxed execution, and MCP.
 
 pub mod agent;
+pub mod approval;
 pub mod assemble;
 pub mod builtin;
 pub mod capability;

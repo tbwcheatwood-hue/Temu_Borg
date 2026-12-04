@@ -150,6 +150,7 @@ async fn serve_node(
         ide_workspace: data_dir.join("ide"),
         ide_snapshots: Arc::new(crate::ide::patch::IdeSnapshotStore::new()),
         ide_allow_remote: false,
+        tool_approvals: Arc::new(crate::tools::approval::ToolApprovalGate::new()),
         swarm,
     };
     let (stop, stop_rx) = tokio::sync::oneshot::channel();

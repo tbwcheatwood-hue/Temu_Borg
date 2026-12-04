@@ -162,6 +162,13 @@ impl ToolService {
         }
     }
 
+    pub fn tool_safety(&self, name: &str) -> crate::tools::registry::ToolSafety {
+        self.registry
+            .by_name(name)
+            .map(|tool| tool.safety)
+            .unwrap_or(crate::tools::registry::ToolSafety::ModerateRisk)
+    }
+
     pub fn register(&self, tool: Tool) -> Result<(), String> {
         self.registry.register(tool)
     }

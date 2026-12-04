@@ -370,6 +370,50 @@ export interface DiffDecisionRecord {
   error?: string;
 }
 
+export interface ToolCardItem {
+  id: string;
+  name: string;
+  executionId?: string;
+  sessionId?: string;
+  state:
+    | "assembling"
+    | "running"
+    | "approval_required"
+    | "approved"
+    | "denied"
+    | "timed_out"
+    | "completed"
+    | "error";
+  approvalId?: string;
+  approvalState?: string;
+  permissionTier?: string;
+  reason?: string;
+  expiresAtMs?: number;
+  arguments?: unknown;
+  argumentsPreview?: string;
+  stdout?: string;
+  stderr?: string;
+  output?: string;
+  error?: string;
+  preview?: string;
+  durationMs?: number;
+  timestampMs?: number;
+}
+
+export interface ResponseTelemetry {
+  scope: "agent" | "swarm" | "direct";
+  nodeId?: string | null;
+  nodeName?: string | null;
+  model?: string | null;
+  tokensGenerated?: number | null;
+  tokensPerSec?: number | null;
+  ttftMs?: number | null;
+  totalDurationMs?: number | null;
+  toolDurationMs?: number | null;
+  agentCount?: number | null;
+  final?: boolean;
+}
+
 export interface ChatMessage {
   role: string;
   content: string;
@@ -377,6 +421,8 @@ export interface ChatMessage {
   thinkingDurationMs?: number;
   attachments?: ContextAttachmentSummary[];
   diffDecisions?: Record<string, DiffDecisionRecord>;
+  telemetry?: ResponseTelemetry;
+  toolCards?: ToolCardItem[];
 }
 
 export interface ChatRequest {
@@ -392,6 +438,7 @@ export interface AgentRequest {
   protocol?: "auto" | "native" | "assisted";
   backend?: "swarm" | "ollama" | "openai";
   workspace?: string;
+  session_id?: string;
   temperature?: number;
   max_tokens?: number;
 }
@@ -413,6 +460,43 @@ export interface AgentEvent {
   protocol?: string;
   backend?: string;
   model?: string;
+  execution_id?: string;
+  session_id?: string;
+  approval_id?: string;
+  permission_tier?: string;
+  reason?: string;
+  expires_at_ms?: number;
+  timestamp_ms?: number;
+  approval_state?: string;
+  stdout?: string;
+  stderr?: string;
+  duration_ms?: number;
+  error?: string;
+  scope?: string;
+  node_id?: string | null;
+  node_name?: string | null;
+  tokens_generated?: number | null;
+  tokens_per_sec?: number | null;
+  ttft_ms?: number | null;
+  total_duration_ms?: number;
+  tool_duration_ms?: number;
+  final_sample?: boolean;
+}
+
+export async function resolveAgentApproval(
+  approvalId: string,
+  sessionId: string,
+  approved: boolean,
+): Promise<void> {
+  await request(
+    `/api/agent/approvals/${encodeURIComponent(approvalId)}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: sessionId, approved }),
+    },
+    pipelineAuthKind(),
+  );
 }
 
 /** Stream an agent run. Events are the daemon's tool-loop SSE records. */
@@ -504,6 +588,12 @@ export interface WorkflowView {
   final_text: string;
   error: string | null;
   consensus: { verdict: string; summary: string; security_veto: boolean; escalation: boolean; automatic: boolean } | null;
+  telemetry?: {
+    scope?: string;
+    model?: string | null;
+    total_duration_ms?: number | null;
+    agent_count?: number;
+  };
   nodes: {
     id: string;
     role: string;
@@ -715,7 +805,9 @@ export async function chatCompletion(
   req: ChatRequest,
   onChunk: (text: string) => void,
   signal?: AbortSignal,
+  onTelemetry?: (telemetry: ResponseTelemetry) => void,
 ): Promise<void> {
+  const startedAt = performance.now();
   const res = await request("/v1/chat/completions", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -724,6 +816,32 @@ export async function chatCompletion(
   });
   if (!res.body) throw new ApiError(res.status, "no response body");
 
+  const nodeId = res.headers.get("x-swarm-node-id");
+  const nodeName = res.headers.get("x-swarm-node-name");
+  let ttftMs: number | null = null;
+  let tokensGenerated: number | null = null;
+
+  const emit = (final: boolean) => {
+    if (!onTelemetry) return;
+    const totalDurationMs = Math.round(performance.now() - startedAt);
+    const tokensPerSec =
+      tokensGenerated != null && tokensGenerated > 0 && totalDurationMs > 0
+        ? tokensGenerated / (totalDurationMs / 1000)
+        : null;
+    onTelemetry({
+      scope: "direct",
+      nodeId,
+      nodeName,
+      model: req.model,
+      tokensGenerated,
+      tokensPerSec,
+      ttftMs,
+      totalDurationMs,
+      final,
+    });
+  };
+
+  emit(false);
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -731,22 +849,38 @@ export async function chatCompletion(
     const match = line.match(/^data:\s*(.*)$/);
     if (!match || match[1] === "[DONE]") return;
     try {
-      const content = JSON.parse(match[1])?.choices?.[0]?.delta?.content;
-      if (content) onChunk(content);
+      const parsed = JSON.parse(match[1]);
+      const usageTokens = parsed?.usage?.completion_tokens;
+      if (typeof usageTokens === "number") {
+        tokensGenerated = usageTokens;
+      }
+      const content = parsed?.choices?.[0]?.delta?.content;
+      if (content) {
+        if (ttftMs === null) {
+          ttftMs = Math.round(performance.now() - startedAt);
+        }
+        onChunk(content);
+        emit(false);
+      }
     } catch {
       // ignore malformed events
     }
   };
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() ?? "";
-    lines.forEach(handle);
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      lines.forEach(handle);
+    }
+    buffer += decoder.decode();
+    if (buffer) handle(buffer);
+    emit(true);
+  } finally {
+    reader.cancel().catch(() => {});
   }
-  buffer += decoder.decode();
-  if (buffer) handle(buffer);
 }
 
 export function formatGb(bytes: number | null | undefined): string {

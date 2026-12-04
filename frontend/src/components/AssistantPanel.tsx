@@ -5,6 +5,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ConversationPane } from "./ConversationPane";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { DiffCardGroup } from "./DiffCard";
+import { ToolCard } from "./ToolCard";
+import { TelemetryFooter } from "./TelemetryFooter";
 import { ContextAutocomplete, type AutocompleteAction } from "./ContextAutocomplete";
 import { buildContextPayload, type ContextAttachment } from "../lib/context";
 import { parseDetectedChanges } from "../lib/diffParser";
@@ -20,25 +22,21 @@ import {
   health,
   listModels,
   listOllamaModels,
+  resolveAgentApproval,
   submitTask,
   cancelTask,
   type AgentEvent,
   type DiffDecisionRecord,
   type ModelInfo,
+  type ResponseTelemetry,
   type RunMode,
+  type ToolCardItem,
   type WorkflowView,
   workspacePng,
 } from "../lib/api";
 
 const AUTO_MODEL = "(auto: first loaded)";
 const QR_NAME = /qr-[0-9a-fA-F]+\.png/g;
-
-interface ToolTrace {
-  id: string;
-  name: string;
-  status: string;
-  detail: string;
-}
 
 function formatVram(used: number | null, total: number | null): string {
   const gib = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
@@ -138,8 +136,10 @@ export function AssistantPanel() {
   const [protocol, setProtocol] = useState<"auto" | "native" | "assisted">("auto");
   const [backend, setBackend] = useState<"swarm" | "ollama" | "openai">("swarm");
   const [ollamaModels, setOllamaModels] = useState<string[]>([]);
-  const [trace, setTrace] = useState<ToolTrace[]>([]);
+  const [toolCards, setToolCards] = useState<ToolCardItem[]>([]);
+  const [liveTelemetry, setLiveTelemetry] = useState<ResponseTelemetry | null>(null);
   const localId = useRef("");
+  const sessionIdRef = useRef<string>(crypto.randomUUID());
   const chatAbort = useRef<AbortController | null>(null);
   const orchId = useRef<string | null>(null);
   const generation = useRef(0);
@@ -252,7 +252,165 @@ export function AssistantPanel() {
     }
   };
 
-  const applyAgentEvent = (event: AgentEvent, streamed: { yes: boolean }) => {
+  const reduceToolCardEvent = (current: ToolCardItem[], event: AgentEvent): ToolCardItem[] => {
+    if (event.type === "tool_call_delta") {
+      const id = event.id || `partial-${event.index ?? 0}`;
+      const found = current.find((item) => item.id === id);
+      if (!found) {
+        return [
+          ...current,
+          {
+            id,
+            name: event.name || "tool",
+            state: "assembling",
+            argumentsPreview: event.arguments_delta || "",
+          },
+        ];
+      }
+      return current.map((item) =>
+        item.id === id
+          ? {
+              ...item,
+              name: event.name || item.name,
+              argumentsPreview: `${item.argumentsPreview || ""}${event.arguments_delta || ""}`.slice(-1000),
+            }
+          : item,
+      );
+    }
+    if (event.type === "tool_start") {
+      const id = event.id || event.name || "tool";
+      const existing = current.find((item) => item.id === id || (item.state === "assembling" && item.name === event.name));
+      if (!existing) {
+        return [
+          ...current,
+          {
+            id,
+            name: event.name || "tool",
+            executionId: event.execution_id,
+            sessionId: event.session_id,
+            state: "running",
+            arguments: event.arguments,
+            timestampMs: event.timestamp_ms,
+          },
+        ];
+      }
+      return current.map((item) =>
+        item.id === existing.id
+          ? {
+              ...item,
+              id,
+              name: event.name || item.name,
+              executionId: event.execution_id ?? item.executionId,
+              sessionId: event.session_id ?? item.sessionId,
+              state: "running",
+              arguments: event.arguments ?? item.arguments,
+              timestampMs: event.timestamp_ms ?? item.timestampMs,
+            }
+          : item,
+      );
+    }
+    if (event.type === "tool_request") {
+      const id = event.id || event.name || "tool";
+      const nextState: ToolCardItem["state"] = event.status === "finished" ? "completed" : "running";
+      const found = current.some((item) => item.id === id);
+      if (!found) {
+        return [
+          ...current,
+          {
+            id,
+            name: event.name || "tool",
+            state: nextState,
+            arguments: event.arguments,
+          },
+        ];
+      }
+      return current.map((item) =>
+        item.id === id
+          ? {
+              ...item,
+              name: event.name || item.name,
+              state: item.state === "approval_required" ? item.state : nextState,
+              arguments: event.arguments ?? item.arguments,
+            }
+          : item,
+      );
+    }
+    if (event.type === "tool_approval_required") {
+      const id = event.id || event.name || "tool";
+      const found = current.some((item) => item.id === id);
+      const patch: Partial<ToolCardItem> = {
+        state: "approval_required",
+        approvalId: event.approval_id,
+        approvalState: "pending",
+        permissionTier: event.permission_tier,
+        reason: event.reason,
+        expiresAtMs: event.expires_at_ms,
+        executionId: event.execution_id,
+        sessionId: event.session_id,
+        arguments: event.arguments,
+        timestampMs: event.timestamp_ms,
+      };
+      if (!found) {
+        return [...current, { id, name: event.name || "tool", ...patch } as ToolCardItem];
+      }
+      return current.map((item) => (item.id === id ? { ...item, ...patch } : item));
+    }
+    if (event.type === "tool_result") {
+      const id = event.id || event.name || "tool";
+      const finalState: ToolCardItem["state"] = event.ok
+        ? "completed"
+        : event.approval_state === "denied"
+          ? "denied"
+          : event.approval_state === "timed_out"
+            ? "timed_out"
+            : "error";
+      const found = current.some((item) => item.id === id);
+      const patch: Partial<ToolCardItem> = {
+        state: finalState,
+        approvalState: event.approval_state,
+        output: event.output,
+        stdout: event.stdout,
+        stderr: event.stderr,
+        preview: event.preview,
+        durationMs: event.duration_ms,
+        timestampMs: event.timestamp_ms,
+      };
+      if (!found) {
+        return [...current, { id, name: event.name || "tool", ...patch } as ToolCardItem];
+      }
+      return current.map((item) => (item.id === id ? { ...item, ...patch } : item));
+    }
+    if (event.type === "tool_error") {
+      const id = event.id || event.name || "tool";
+      const errState: ToolCardItem["state"] =
+        event.approval_state === "denied"
+          ? "denied"
+          : event.approval_state === "timed_out"
+            ? "timed_out"
+            : "error";
+      const found = current.some((item) => item.id === id);
+      const patch: Partial<ToolCardItem> = {
+        state: errState,
+        approvalState: event.approval_state,
+        error: event.error,
+        stderr: event.stderr,
+        durationMs: event.duration_ms,
+        timestampMs: event.timestamp_ms,
+      };
+      if (!found) {
+        return [...current, { id, name: event.name || "tool", ...patch } as ToolCardItem];
+      }
+      return current.map((item) => (item.id === id ? { ...item, ...patch } : item));
+    }
+    return current;
+  };
+
+  const applyAgentEvent = (
+    event: AgentEvent,
+    streamed: { yes: boolean },
+    cardAcc: { items: ToolCardItem[] },
+    telemetryAcc: { value: ResponseTelemetry | null },
+  ) => {
     if (event.type === "text" && event.delta) {
       streamed.yes = true;
       setOutput((current) => {
@@ -264,32 +422,32 @@ export function AssistantPanel() {
     if (event.type === "status" && event.protocol) {
       setError("");
     }
-    if (event.type === "tool_call_delta") {
-      const id = event.id || `partial-${event.index ?? 0}`;
-      setTrace((current) => {
-        const found = current.find((item) => item.id === id);
-        if (!found) {
-          return [...current, { id, name: event.name || "tool", status: "assembling", detail: event.arguments_delta || "" }];
-        }
-        return current.map((item) =>
-          item.id === id ? { ...item, name: event.name || item.name, detail: `${item.detail}${event.arguments_delta || ""}`.slice(-400) } : item,
-        );
-      });
+    if (
+      event.type === "tool_call_delta" ||
+      event.type === "tool_start" ||
+      event.type === "tool_request" ||
+      event.type === "tool_approval_required" ||
+      event.type === "tool_result" ||
+      event.type === "tool_error"
+    ) {
+      cardAcc.items = reduceToolCardEvent(cardAcc.items, event);
+      setToolCards(cardAcc.items);
     }
-    if (event.type === "tool_request") {
-      const id = event.id || event.name || "tool";
-      const detail = JSON.stringify(event.arguments ?? {}).slice(0, 400);
-      setTrace((current) => {
-        const found = current.some((item) => item.id === id);
-        if (!found) return [...current, { id, name: event.name || "tool", status: event.status || "running", detail }];
-        return current.map((item) => (item.id === id ? { ...item, name: event.name || item.name, status: event.status || "running", detail } : item));
-      });
-    }
-    if (event.type === "tool_result") {
-      const id = event.id || event.name || "tool";
-      setTrace((current) =>
-        current.map((item) => (item.id === id ? { ...item, status: event.ok ? "ok" : "error", detail: (event.output || "").slice(0, 500) } : item)),
-      );
+    if (event.type === "telemetry") {
+      const nextTel: ResponseTelemetry = {
+        scope: event.scope === "swarm" ? "swarm" : "agent",
+        nodeId: event.node_id ?? null,
+        nodeName: event.node_name ?? null,
+        model: event.model ?? null,
+        tokensGenerated: event.tokens_generated ?? null,
+        tokensPerSec: event.tokens_per_sec ?? null,
+        ttftMs: event.ttft_ms ?? null,
+        totalDurationMs: event.total_duration_ms ?? null,
+        toolDurationMs: event.tool_duration_ms ?? null,
+        final: event.final_sample ?? false,
+      };
+      telemetryAcc.value = nextTel;
+      setLiveTelemetry(nextTel);
     }
     if (event.type === "error" && event.message) {
       setError(event.message);
@@ -301,6 +459,21 @@ export function AssistantPanel() {
         return next;
       });
     }
+  };
+
+  const handleResolveApproval = async (approvalId: string, approved: boolean) => {
+    await resolveAgentApproval(approvalId, sessionIdRef.current, approved);
+    setToolCards((current) =>
+      current.map((item) =>
+        item.approvalId === approvalId
+          ? {
+              ...item,
+              state: approved ? "approved" : "denied",
+              approvalState: approved ? "approved" : "denied",
+            }
+          : item,
+      ),
+    );
   };
 
   const abandonTurn = () => {
@@ -315,7 +488,8 @@ export function AssistantPanel() {
     thinkDurationRef.current = null;
     setBusy(false);
     setOutput("");
-    setTrace([]);
+    setToolCards([]);
+    setLiveTelemetry(null);
     setStages([]);
     setConsensusLine("");
     setError("");
@@ -511,7 +685,8 @@ export function AssistantPanel() {
     setAtTrigger(null);
     setBusy(true);
     setOutput("");
-    setTrace([]);
+    setToolCards([]);
+    setLiveTelemetry(null);
     setStages([]);
     setConsensusLine("");
     setError("");
@@ -521,6 +696,8 @@ export function AssistantPanel() {
     const controller = new AbortController();
     chatAbort.current = controller;
     const streamed = { yes: false };
+    const cardAcc: { items: ToolCardItem[] } = { items: [] };
+    const telemetryAcc: { value: ResponseTelemetry | null } = { value: null };
     const toolNotes: string[] = [];
     const images: string[] = [];
     let assistant = "";
@@ -542,7 +719,25 @@ export function AssistantPanel() {
           for (const tool of node.tools ?? []) {
             if (tool.preview) images.push(tool.preview);
             if (tool.output) toolNotes.push(`${node.role} ${tool.name}: ${tool.ok ? "ok" : "error"} ${tool.output.slice(0, 400)}`);
+            cardAcc.items.push({
+              id: `${node.id}:${tool.id}`,
+              name: `${node.role}:${tool.name}`,
+              state: tool.ok ? "completed" : "error",
+              output: tool.output,
+              preview: tool.preview ?? undefined,
+            });
           }
+        }
+        if (cardAcc.items.length > 0) setToolCards(cardAcc.items);
+        if (workflow.telemetry) {
+          telemetryAcc.value = {
+            scope: "swarm",
+            model: workflow.telemetry.model ?? null,
+            totalDurationMs: workflow.telemetry.total_duration_ms ?? null,
+            agentCount: workflow.telemetry.agent_count ?? workflow.nodes.length,
+            final: true,
+          };
+          setLiveTelemetry(telemetryAcc.value);
         }
         if (workflow.consensus) {
           const how = workflow.consensus.automatic ? "automatic" : "needs a person";
@@ -554,9 +749,9 @@ export function AssistantPanel() {
         return;
       } else if (useTools) {
         await agentCompletion(
-          { model: chosen, messages: apiMessages, protocol, backend },
+          { model: chosen, messages: apiMessages, protocol, backend, session_id: sessionIdRef.current },
           (event) => {
-            applyAgentEvent(event, streamed);
+            applyAgentEvent(event, streamed, cardAcc, telemetryAcc);
             if (event.type === "tool_result") {
               const status = event.ok ? "ok" : "error";
               toolNotes.push(`${event.name || "tool"}: ${status} ${(event.output || "").slice(0, 400)}`);
@@ -582,6 +777,10 @@ export function AssistantPanel() {
             setOutput((o) => o + t);
           },
           controller.signal,
+          (t) => {
+            telemetryAcc.value = t;
+            setLiveTelemetry(t);
+          },
         );
       }
       const notes = toolNotes.length ? `\n\nTool results:\n${toolNotes.join("\n")}` : "";
@@ -597,11 +796,15 @@ export function AssistantPanel() {
             content: content || "(no reply)",
             images,
             ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
+            ...(telemetryAcc.value ? { telemetry: telemetryAcc.value } : {}),
+            ...(cardAcc.items.length > 0 ? { toolCards: cardAcc.items } : {}),
           },
         ],
         meta,
       );
       setOutput("");
+      setToolCards([]);
+      setLiveTelemetry(null);
     } catch (e) {
       if (generation.current !== turn) return;
       if (e instanceof DOMException && e.name === "AbortError") {
@@ -615,11 +818,15 @@ export function AssistantPanel() {
                 role: "assistant",
                 content: `${assistant.trim()}\n\nStopped.`,
                 ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
+                ...(telemetryAcc.value ? { telemetry: telemetryAcc.value } : {}),
+                ...(cardAcc.items.length > 0 ? { toolCards: cardAcc.items } : {}),
               },
             ],
             meta,
           );
           setOutput("");
+          setToolCards([]);
+          setLiveTelemetry(null);
         } else {
           setOutput("Stopped.");
         }
@@ -814,6 +1021,13 @@ export function AssistantPanel() {
                 <div className="text-xs whitespace-pre-wrap break-words leading-relaxed">{message.content}</div>
               ) : (
                 <>
+                  {message.toolCards && message.toolCards.length > 0 && (
+                    <div className="mb-2 space-y-1.5">
+                      {message.toolCards.map((card) => (
+                        <ToolCard key={card.id} item={card} />
+                      ))}
+                    </div>
+                  )}
                   <MarkdownMessage
                     content={message.content}
                     thinkingDurationMs={message.thinkingDurationMs}
@@ -832,6 +1046,7 @@ export function AssistantPanel() {
                       chats.writeMessages(activeId, updated, currentMeta());
                     }}
                   />
+                  <TelemetryFooter telemetry={message.telemetry} />
                 </>
               )}
               {qrNames(message.content).map((name) => (
@@ -844,7 +1059,7 @@ export function AssistantPanel() {
           );
         })}
 
-        {(output || busy || trace.length > 0 || stages.length > 0) && (
+        {(output || busy || toolCards.length > 0 || stages.length > 0) && (
           <div className="rounded-md border border-border/80 bg-bg/50 px-2.5 py-2 space-y-2">
             <div className="text-[10px] uppercase tracking-wide text-muted">assistant</div>
             {stages.length > 0 && (
@@ -857,13 +1072,14 @@ export function AssistantPanel() {
               </div>
             )}
             {consensusLine && <div className="text-[11px] text-accent">{consensusLine}</div>}
-            {trace.length > 0 && (
-              <div className="space-y-1">
-                {trace.map((item) => (
-                  <div key={item.id} className="rounded border border-border bg-raised/40 px-2 py-1 text-[11px]">
-                    <span className="font-mono text-foreground">{item.name}</span>{" "}
-                    <span className="text-muted">({item.status})</span>
-                  </div>
+            {toolCards.length > 0 && (
+              <div className="space-y-1.5">
+                {toolCards.map((card) => (
+                  <ToolCard
+                    key={card.id}
+                    item={card}
+                    onResolveApproval={handleResolveApproval}
+                  />
                 ))}
               </div>
             )}
@@ -877,6 +1093,7 @@ export function AssistantPanel() {
             ) : busy ? (
               <div className="text-xs text-muted">waiting for the first token…</div>
             ) : null}
+            <TelemetryFooter telemetry={liveTelemetry} />
           </div>
         )}
 

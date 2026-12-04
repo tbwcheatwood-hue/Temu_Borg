@@ -5,15 +5,17 @@
 //! proxied unchanged, so clients that execute tools themselves keep working.
 
 use crate::data::gateway::{api_error, ensure_loaded, GatewayState};
-use crate::tools::agent::{self, AgentEvent, AgentRequest, ProtocolChoice};
+use crate::tools::agent::{self, AgentEvent, AgentRequest, ApprovalContext, ProtocolChoice};
+use crate::tools::approval::{ApprovalError, DEFAULT_APPROVAL_TIMEOUT};
 use crate::tools::capability::Protocol;
 use crate::tools::infer::{self, InferKind};
 use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::Stream;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -22,14 +24,39 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::warn;
 
-pub async fn handle(State(state): State<GatewayState>, Json(body): Json<Value>) -> Response {
-    run(state, body).await
+pub async fn handle(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let header_session = headers
+        .get("x-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    run_with_session(state, header_session, body).await
 }
 
-pub async fn run(state: GatewayState, mut body: Value) -> Response {
+pub async fn run(state: GatewayState, body: Value) -> Response {
+    run_with_session(state, None, body).await
+}
+
+pub async fn run_with_session(
+    state: GatewayState,
+    header_session: Option<String>,
+    mut body: Value,
+) -> Response {
     if !state.tools.enabled() {
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "tool loop is disabled in config");
     }
+    let session_id = body
+        .as_object_mut()
+        .and_then(|obj| obj.remove("session_id"))
+        .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+        .filter(|s| !s.is_empty())
+        .or(header_session)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if let Some(object) = body.as_object_mut() {
         object.remove("agent");
     }
@@ -69,6 +96,7 @@ pub async fn run(state: GatewayState, mut body: Value) -> Response {
         Err(response) => return response,
     };
 
+    let execution_id = uuid::Uuid::new_v4().to_string();
     let request = AgentRequest {
         model: model.clone(),
         kind: resolved.kind,
@@ -80,6 +108,14 @@ pub async fn run(state: GatewayState, mut body: Value) -> Response {
         max_tokens,
         timeout: state.request_timeout,
         need_artifact: false,
+        approval: Some(ApprovalContext {
+            gate: Arc::clone(&state.tool_approvals),
+            session_id: session_id.clone(),
+            execution_id: execution_id.clone(),
+            timeout: DEFAULT_APPROVAL_TIMEOUT,
+        }),
+        node_id: resolved.node_id,
+        node_name: resolved.node_name,
     };
     let (tx, rx) = mpsc::channel(128);
     let tools = Arc::clone(&state.tools);
@@ -103,6 +139,7 @@ pub async fn run(state: GatewayState, mut body: Value) -> Response {
     let mut turns = 0usize;
     let mut trace = Vec::new();
     let mut error = None;
+    let mut telemetry_snapshot: Option<Value> = None;
     let mut rx = rx;
     while let Some(event) = rx.recv().await {
         match event {
@@ -111,6 +148,32 @@ pub async fn run(state: GatewayState, mut body: Value) -> Response {
             }
             AgentEvent::ToolResult { id, name, ok, output, .. } => {
                 trace.push(json!({"id": id, "name": name, "ok": ok, "output": output, "status": if ok { "ok" } else { "error" }}));
+            }
+            AgentEvent::Telemetry {
+                scope,
+                node_id,
+                node_name,
+                model,
+                tokens_generated,
+                tokens_per_sec,
+                ttft_ms,
+                total_duration_ms,
+                tool_duration_ms,
+                final_sample,
+            } => {
+                if final_sample || telemetry_snapshot.is_none() {
+                    telemetry_snapshot = Some(json!({
+                        "scope": scope,
+                        "node_id": node_id,
+                        "node_name": node_name,
+                        "model": model,
+                        "tokens_generated": tokens_generated,
+                        "tokens_per_sec": tokens_per_sec,
+                        "ttft_ms": ttft_ms,
+                        "total_duration_ms": total_duration_ms,
+                        "tool_duration_ms": tool_duration_ms,
+                    }));
+                }
             }
             AgentEvent::Error { message } => error = Some(message),
             AgentEvent::Done { content: text, turns: n, protocol } => {
@@ -123,7 +186,11 @@ pub async fn run(state: GatewayState, mut body: Value) -> Response {
                     protocol_name = protocol;
                 }
             }
-            AgentEvent::Text { .. } | AgentEvent::ToolCallDelta { .. } => {}
+            AgentEvent::Text { .. }
+            | AgentEvent::ToolCallDelta { .. }
+            | AgentEvent::ToolStart { .. }
+            | AgentEvent::ToolApprovalRequired { .. }
+            | AgentEvent::ToolError { .. } => {}
         }
     }
     Json(json!({
@@ -134,13 +201,53 @@ pub async fn run(state: GatewayState, mut body: Value) -> Response {
         "error": error,
         "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
         "tool_trace": trace,
+        "telemetry": telemetry_snapshot,
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct ResolveApprovalBody {
+    pub session_id: String,
+    pub approved: bool,
+}
+
+pub async fn resolve_approval(
+    State(state): State<GatewayState>,
+    Path(approval_id): Path<String>,
+    Json(body): Json<ResolveApprovalBody>,
+) -> Response {
+    let session_id = body.session_id.trim();
+    if session_id.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "session_id is required");
+    }
+    match state.tool_approvals.resolve(&approval_id, session_id, body.approved) {
+        Ok(decision) => Json(json!({
+            "ok": true,
+            "approval_id": approval_id,
+            "decision": decision,
+        }))
+        .into_response(),
+        Err(ApprovalError::UnauthorizedSession) => {
+            api_error(StatusCode::FORBIDDEN, "session is not authorized to resolve this approval")
+        }
+        Err(ApprovalError::AlreadyResolved) => {
+            api_error(StatusCode::CONFLICT, "approval request already resolved")
+        }
+        Err(ApprovalError::Expired) => {
+            api_error(StatusCode::GONE, "approval request expired")
+        }
+        Err(ApprovalError::NotFound) => {
+            api_error(StatusCode::NOT_FOUND, "approval request not found")
+        }
+    }
 }
 
 pub(crate) struct Resolved {
     pub(crate) kind: InferKind,
     pub(crate) name: String,
+    pub(crate) node_id: Option<String>,
+    pub(crate) node_name: Option<String>,
     guard: Option<ActiveModel>,
 }
 
@@ -162,6 +269,8 @@ pub(crate) async fn resolve(state: &GatewayState, backend: &str, model: &str, re
         "ollama" => Ok(Resolved {
             kind: InferKind::Ollama { base: state.tools.ollama_base().trim_end_matches('/').to_string() },
             name: "ollama".into(),
+            node_id: Some(state.swarm.identity().to_hex()),
+            node_name: state.swarm.node_info(&state.swarm.identity()).map(|n| n.name),
             guard: None,
         }),
         "openai" => {
@@ -174,7 +283,13 @@ pub(crate) async fn resolve(state: &GatewayState, backend: &str, model: &str, re
                     .map(|s| s.trim_end_matches('/').to_string())
                     .ok_or_else(|| openai(StatusCode::BAD_REQUEST, "tools.openai_base is not set"))?,
             };
-            Ok(Resolved { kind: InferKind::OpenAi { base }, name: "openai".into(), guard: None })
+            Ok(Resolved {
+                kind: InferKind::OpenAi { base },
+                name: "openai".into(),
+                node_id: Some(state.swarm.identity().to_hex()),
+                node_name: state.swarm.node_info(&state.swarm.identity()).map(|n| n.name),
+                guard: None,
+            })
         }
         "swarm" => resolve_swarm(state, model).await,
         other => Err(openai(StatusCode::BAD_REQUEST, format!("unknown backend `{other}`"))),
@@ -190,6 +305,8 @@ async fn resolve_swarm(state: &GatewayState, model: &str) -> Result<Resolved, Re
                     return Ok(Resolved {
                         kind: InferKind::OpenAi { base: format!("http://127.0.0.1:{}", state.llama.listen_port) },
                         name: "llama.cpp".into(),
+                        node_id: Some(state.swarm.identity().to_hex()),
+                        node_name: state.swarm.node_info(&state.swarm.identity()).map(|n| n.name),
                         guard: None,
                     });
                 }
@@ -204,9 +321,12 @@ async fn resolve_swarm(state: &GatewayState, model: &str) -> Result<Resolved, Re
     })?;
     ensure_loaded(state, &target, model).await.map_err(|_| openai(StatusCode::SERVICE_UNAVAILABLE, format!("model could not be loaded: {model}")))?;
     state.swarm.vram_broker().record_active_request(target.node_id, model.to_string());
+    let node_name = state.swarm.node_info(&target.node_id).map(|n| n.name);
     Ok(Resolved {
         kind: InferKind::OpenAi { base: target.inference_addr.trim_end_matches('/').trim_end_matches("/v1").to_string() },
         name: "swarm".into(),
+        node_id: Some(target.node_id.to_hex()),
+        node_name,
         guard: Some(ActiveModel {
             swarm: Arc::clone(&state.swarm),
             node_id: target.node_id,

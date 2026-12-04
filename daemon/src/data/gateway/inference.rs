@@ -278,6 +278,11 @@ async fn chat_completions_inner(
         let failover_flag = if attempt > 0 { "true" } else { "false" };
         let aff_flag = if target.affinity_hit { "true" } else { "false" };
         let node_hex = target.node_id.to_hex();
+        let node_name = state
+            .swarm
+            .node_info(&target.node_id)
+            .map(|n| n.name)
+            .unwrap_or_default();
 
         if is_stream {
             let stream_res = if target.via_gateway {
@@ -304,6 +309,7 @@ async fn chat_completions_inner(
                         .header(header::CACHE_CONTROL, "no-cache")
                         .header("x-accel-buffering", "no")
                         .header("x-swarm-node-id", node_hex)
+                        .header("x-swarm-node-name", node_name)
                         .header("x-swarm-affinity-hit", aff_flag)
                         .header("x-swarm-failover", failover_flag)
                         .body(Body::from_stream(stream))
@@ -336,6 +342,9 @@ async fn chat_completions_inner(
                     let mut resp = axum::Json(value).into_response();
                     if let Ok(hv) = header::HeaderValue::from_str(&node_hex) {
                         resp.headers_mut().insert("x-swarm-node-id", hv);
+                    }
+                    if let Ok(hv) = header::HeaderValue::from_str(&node_name) {
+                        resp.headers_mut().insert("x-swarm-node-name", hv);
                     }
                     resp.headers_mut().insert(
                         "x-swarm-affinity-hit",

@@ -107,6 +107,7 @@ pub struct GatewayState {
     pub ide_workspace: PathBuf,
     pub ide_snapshots: Arc<crate::ide::patch::IdeSnapshotStore>,
     pub ide_allow_remote: bool,
+    pub tool_approvals: Arc<crate::tools::approval::ToolApprovalGate>,
 }
 
 /// Optional llama.cpp process. Absent binaries leave this idle.
@@ -260,6 +261,7 @@ pub fn app(state: GatewayState) -> AxumRouter {
         .layer(axum::middleware::from_fn_with_state(state.clone(), require_allowed_origin));
     let pipelines_router: AxumRouter<GatewayState> = AxumRouter::new()
         .route("/api/mcp/approvals/{approval_id}", post(nodes::resolve_mcp_approval))
+        .route("/api/agent/approvals/{approval_id}", post(crate::data::agent::resolve_approval))
         .route("/api/pipelines/presets", get(nodes::pipeline_presets))
         .route("/api/pipelines/preflight", post(nodes::pipeline_preflight))
         .route("/api/pipelines/run", post(nodes::pipeline_run))
@@ -440,7 +442,7 @@ fn apply_cors_headers(headers: &mut axum::http::HeaderMap, origin: Option<&str>)
     );
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        header::HeaderValue::from_static("X-Swarm-Node-Id, X-Swarm-Affinity-Hit, X-Swarm-Failover"),
+        header::HeaderValue::from_static("X-Swarm-Node-Id, X-Swarm-Node-Name, X-Swarm-Affinity-Hit, X-Swarm-Failover"),
     );
     headers.insert(header::VARY, header::HeaderValue::from_static("Origin"));
 }

@@ -9,7 +9,7 @@ use super::extract::parse_relaxed;
 use super::format::ToolCall;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub enum InferKind {
@@ -34,6 +34,10 @@ pub struct ModelTurn {
     pub tool_calls: Vec<ToolCall>,
     pub finish_reason: String,
     pub truncated: bool,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub ttft_ms: Option<u64>,
+    pub duration_ms: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -85,6 +89,7 @@ async fn openai_turn(
         body["tools"] = json!(tools);
         body["tool_choice"] = json!("auto");
     }
+    let started = Instant::now();
     let url = format!("{}/v1/chat/completions", base.trim_end_matches('/'));
     let response = client
         .post(&url)
@@ -106,11 +111,19 @@ async fn openai_turn(
         .to_string();
     if content_type.contains("application/json") && !content_type.contains("text/event-stream") {
         let value: Value = response.json().await.map_err(|e| format!("inference JSON: {e}"))?;
-        return Ok(turn_from_openai_json(&value, on_delta));
+        let mut turn = turn_from_openai_json(&value, on_delta);
+        turn.duration_ms = started.elapsed().as_millis() as u64;
+        if turn.ttft_ms.is_none() && (!turn.content.is_empty() || !turn.tool_calls.is_empty()) {
+            turn.ttft_ms = Some(turn.duration_ms);
+        }
+        return Ok(turn);
     }
     let mut assembler = Assembler::new();
     let mut content = String::new();
     let mut finish = String::from("stop");
+    let mut prompt_tokens: Option<u64> = None;
+    let mut completion_tokens: Option<u64> = None;
+    let mut ttft_ms: Option<u64> = None;
     let mut buf = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
@@ -126,7 +139,22 @@ async fn openai_turn(
                 continue;
             }
             let Ok(value) = serde_json::from_str::<Value>(data) else { continue };
-            absorb_openai_chunk(&value, &mut content, &mut assembler, &mut finish, on_delta);
+            if let Some(pt) = value.pointer("/usage/prompt_tokens").and_then(|v| v.as_u64()) {
+                prompt_tokens = Some(pt);
+            }
+            if let Some(ct) = value.pointer("/usage/completion_tokens").and_then(|v| v.as_u64()) {
+                completion_tokens = Some(ct);
+            }
+            absorb_openai_chunk(&value, &mut content, &mut assembler, &mut finish, &mut |delta| {
+                if ttft_ms.is_none()
+                    && (!delta.text.is_empty()
+                        || !delta.arguments_delta.is_empty()
+                        || !delta.tool_name.is_empty())
+                {
+                    ttft_ms = Some(started.elapsed().as_millis() as u64);
+                }
+                on_delta(delta);
+            });
         }
     }
     Ok(ModelTurn {
@@ -134,6 +162,10 @@ async fn openai_turn(
         tool_calls: assembler.finish("call"),
         finish_reason: finish.clone(),
         truncated: finish == "length",
+        prompt_tokens,
+        completion_tokens,
+        ttft_ms,
+        duration_ms: started.elapsed().as_millis() as u64,
     })
 }
 
@@ -165,11 +197,17 @@ fn turn_from_openai_json(value: &Value, on_delta: &mut impl FnMut(TurnDelta)) ->
     if finish.is_empty() {
         finish = "stop".into();
     }
+    let prompt_tokens = value.pointer("/usage/prompt_tokens").and_then(|v| v.as_u64());
+    let completion_tokens = value.pointer("/usage/completion_tokens").and_then(|v| v.as_u64());
     ModelTurn {
         content,
         tool_calls: assembler.finish("call"),
         finish_reason: finish.clone(),
         truncated: finish == "length",
+        prompt_tokens,
+        completion_tokens,
+        ttft_ms: None,
+        duration_ms: 0,
     }
 }
 
@@ -266,6 +304,7 @@ async fn ollama_turn(
     {
         body["tools"] = json!(tools);
     }
+    let started = Instant::now();
     let url = format!("{}/api/chat", base.trim_end_matches('/'));
     let response = client
         .post(&url)
@@ -282,6 +321,9 @@ async fn ollama_turn(
     let mut assembler = Assembler::new();
     let mut content = String::new();
     let mut finish = String::from("stop");
+    let mut prompt_tokens: Option<u64> = None;
+    let mut completion_tokens: Option<u64> = None;
+    let mut ttft_ms: Option<u64> = None;
     let mut buf = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
@@ -298,6 +340,9 @@ async fn ollama_turn(
             if let Some(text) = value.pointer("/message/content").and_then(|v| v.as_str())
                 && !text.is_empty()
             {
+                if ttft_ms.is_none() {
+                    ttft_ms = Some(started.elapsed().as_millis() as u64);
+                }
                 content.push_str(text);
                 on_delta(TurnDelta {
                     text: text.to_string(),
@@ -309,8 +354,17 @@ async fn ollama_turn(
             }
             if let Some(calls) = value.pointer("/message/tool_calls").and_then(|v| v.as_array()) {
                 for (index, call) in calls.iter().enumerate() {
+                    if ttft_ms.is_none() {
+                        ttft_ms = Some(started.elapsed().as_millis() as u64);
+                    }
                     push_openai_call(index, call, &mut assembler, on_delta, true);
                 }
+            }
+            if let Some(pt) = value.get("prompt_eval_count").and_then(|v| v.as_u64()) {
+                prompt_tokens = Some(pt);
+            }
+            if let Some(ct) = value.get("eval_count").and_then(|v| v.as_u64()) {
+                completion_tokens = Some(ct);
             }
             if value.get("done").and_then(|v| v.as_bool()).unwrap_or(false)
                 && value.get("done_reason").and_then(|v| v.as_str()) == Some("length")
@@ -324,6 +378,10 @@ async fn ollama_turn(
         tool_calls: assembler.finish("call"),
         finish_reason: finish.clone(),
         truncated: finish == "length",
+        prompt_tokens,
+        completion_tokens,
+        ttft_ms,
+        duration_ms: started.elapsed().as_millis() as u64,
     })
 }
 
