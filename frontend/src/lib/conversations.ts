@@ -66,6 +66,8 @@ function asMessages(value: unknown): ChatMessage[] {
         ? row.thinkingDurationMs
         : undefined;
     const attachments = Array.isArray(row.attachments) ? row.attachments : undefined;
+    const diffDecisions =
+      row.diffDecisions && typeof row.diffDecisions === "object" ? row.diffDecisions : undefined;
     return [
       {
         role: row.role,
@@ -73,6 +75,7 @@ function asMessages(value: unknown): ChatMessage[] {
         images: images?.length ? images : undefined,
         ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
         ...(attachments?.length ? { attachments } : {}),
+        ...(diffDecisions ? { diffDecisions } : {}),
       },
     ];
   });
@@ -125,6 +128,9 @@ function forDisk(store: Store): Store {
         if (images?.length) base.images = images;
         if (message.thinkingDurationMs !== undefined) base.thinkingDurationMs = message.thinkingDurationMs;
         if (message.attachments?.length) base.attachments = message.attachments;
+        if (message.diffDecisions && Object.keys(message.diffDecisions).length > 0) {
+          base.diffDecisions = message.diffDecisions;
+        }
         return base;
       }),
     })),

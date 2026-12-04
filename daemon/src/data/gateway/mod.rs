@@ -105,6 +105,7 @@ pub struct GatewayState {
     pub llama: Arc<LlamaRuntime>,
     pub orchestrator: Arc<crate::orchestrator::Orchestrator>,
     pub ide_workspace: PathBuf,
+    pub ide_snapshots: Arc<crate::ide::patch::IdeSnapshotStore>,
     pub ide_allow_remote: bool,
 }
 

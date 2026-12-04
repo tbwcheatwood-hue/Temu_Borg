@@ -4,8 +4,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ConversationPane } from "./ConversationPane";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { DiffCardGroup } from "./DiffCard";
 import { ContextAutocomplete, type AutocompleteAction } from "./ContextAutocomplete";
 import { buildContextPayload, type ContextAttachment } from "../lib/context";
+import { parseDetectedChanges } from "../lib/diffParser";
 import { parseThinking } from "../lib/thinking";
 import { useWorkspace } from "../lib/store";
 import { useConversations, type ConversationMeta } from "../lib/conversations";
@@ -21,6 +23,7 @@ import {
   submitTask,
   cancelTask,
   type AgentEvent,
+  type DiffDecisionRecord,
   type ModelInfo,
   type RunMode,
   type WorkflowView,
@@ -810,10 +813,26 @@ export function AssistantPanel() {
               {isUser ? (
                 <div className="text-xs whitespace-pre-wrap break-words leading-relaxed">{message.content}</div>
               ) : (
-                <MarkdownMessage
-                  content={message.content}
-                  thinkingDurationMs={message.thinkingDurationMs}
-                />
+                <>
+                  <MarkdownMessage
+                    content={message.content}
+                    thinkingDurationMs={message.thinkingDurationMs}
+                  />
+                  <DiffCardGroup
+                    changes={parseDetectedChanges(message.content)}
+                    decisions={message.diffDecisions ?? {}}
+                    onDecisionsChange={(updates: Record<string, DiffDecisionRecord>) => {
+                      const activeId = chats.active?.id;
+                      if (!activeId) return;
+                      const updated = messages.map((m, mIdx) =>
+                        mIdx === index
+                          ? { ...m, diffDecisions: { ...(m.diffDecisions ?? {}), ...updates } }
+                          : m,
+                      );
+                      chats.writeMessages(activeId, updated, currentMeta());
+                    }}
+                  />
+                </>
               )}
               {qrNames(message.content).map((name) => (
                 <QrPicture key={name} name={name} />

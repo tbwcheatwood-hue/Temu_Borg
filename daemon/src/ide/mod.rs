@@ -5,4 +5,5 @@
 //! inference: file and terminal work runs on its own tasks.
 
 pub mod fs;
+pub mod patch;
 pub mod terminal;

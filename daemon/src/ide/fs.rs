@@ -27,6 +27,8 @@ pub fn router() -> Router<GatewayState> {
         .route("/write", put(write_file))
         .route("/mkdir", post(make_dir))
         .route("/delete", delete(remove_path))
+        .route("/apply", post(super::patch::apply_patch))
+        .route("/revert", post(super::patch::revert_patch))
 }
 
 #[derive(Deserialize)]
@@ -67,6 +69,7 @@ pub struct ReadResponse {
     content: String,
     size: usize,
     truncated: bool,
+    sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -229,6 +232,7 @@ async fn read_file_inner(root: &Path, user_path: &str) -> Result<ReadResponse, S
     }
     let bytes = fs::read(&path).await.map_err(|e| e.to_string())?;
     let size = bytes.len();
+    let sha256 = super::patch::sha256_hex(&bytes);
     const MAX: usize = 2_000_000; // 2 MiB cap for the editor path
     let (content, truncated) = if size > MAX {
         let text = String::from_utf8_lossy(&bytes[..MAX]).into_owned();
@@ -236,7 +240,7 @@ async fn read_file_inner(root: &Path, user_path: &str) -> Result<ReadResponse, S
     } else {
         (String::from_utf8_lossy(&bytes).into_owned(), false)
     };
-    Ok(ReadResponse { path: user_path.to_string(), content, size, truncated })
+    Ok(ReadResponse { path: user_path.to_string(), content, size, truncated, sha256 })
 }
 
 async fn write_file_inner(root: &Path, user_path: &str, content: &str) -> Result<String, String> {

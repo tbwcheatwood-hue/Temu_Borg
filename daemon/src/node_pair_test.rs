@@ -148,6 +148,7 @@ async fn serve_node(
         llama: Arc::new(crate::data::gateway::LlamaRuntime::new(false, LlamaBins { server: None, rpc: None }, 0, None, None)),
         orchestrator: crate::orchestrator::Orchestrator::new(config.orchestrator.clone(), Some(Arc::clone(&store))),
         ide_workspace: data_dir.join("ide"),
+        ide_snapshots: Arc::new(crate::ide::patch::IdeSnapshotStore::new()),
         ide_allow_remote: false,
         swarm,
     };

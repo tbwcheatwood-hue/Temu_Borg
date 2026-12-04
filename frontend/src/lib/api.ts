@@ -364,12 +364,19 @@ export interface ContextAttachmentSummary {
   charCount: number;
 }
 
+export interface DiffDecisionRecord {
+  status: "proposed" | "applied" | "rejected" | "reverted" | "conflict" | "failed";
+  snapshotId?: string;
+  error?: string;
+}
+
 export interface ChatMessage {
   role: string;
   content: string;
   images?: string[];
   thinkingDurationMs?: number;
   attachments?: ContextAttachmentSummary[];
+  diffDecisions?: Record<string, DiffDecisionRecord>;
 }
 
 export interface ChatRequest {
@@ -572,9 +579,92 @@ export async function fsRead(path: string): Promise<{
   content: string;
   size: number;
   truncated: boolean;
+  sha256?: string;
 }> {
   const body = await (await request(`/api/fs/read?path=${encodeURIComponent(path)}`, {}, "admin")).json();
   return body;
+}
+
+export type FileEditRequest =
+  | {
+      path: string;
+      mode: "unified_diff";
+      diff: string;
+      expected_sha256?: string;
+      create_if_missing?: boolean;
+    }
+  | {
+      path: string;
+      mode: "search_replace";
+      search: string;
+      replace: string;
+      expected_sha256?: string;
+      create_if_missing?: boolean;
+    }
+  | {
+      path: string;
+      mode: "full_replace";
+      content: string;
+      expected_sha256?: string;
+      create_if_missing?: boolean;
+    };
+
+export interface AppliedFileResult {
+  path: string;
+  created: boolean;
+  before_sha256: string | null;
+  after_sha256: string;
+  added_lines: number;
+  removed_lines: number;
+  content: string;
+}
+
+export interface ApplyPatchResponse {
+  ok: boolean;
+  snapshot_id: string;
+  files: AppliedFileResult[];
+}
+
+export interface RevertedFileResult {
+  path: string;
+  restored: boolean;
+  deleted: boolean;
+  content: string | null;
+  sha256: string | null;
+}
+
+export interface RevertPatchResponse {
+  ok: boolean;
+  snapshot_id: string;
+  files: RevertedFileResult[];
+}
+
+export async function fsApply(edits: FileEditRequest[]): Promise<ApplyPatchResponse> {
+  return (
+    await request(
+      "/api/fs/apply",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ edits }),
+      },
+      "admin",
+    )
+  ).json();
+}
+
+export async function fsRevert(snapshotId: string, force = false): Promise<RevertPatchResponse> {
+  return (
+    await request(
+      "/api/fs/revert",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ snapshot_id: snapshotId, force }),
+      },
+      "admin",
+    )
+  ).json();
 }
 
 export async function fsWrite(path: string, content: string): Promise<{ ok: boolean; message: string }> {
