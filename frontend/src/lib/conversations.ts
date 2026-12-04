@@ -61,7 +61,18 @@ function asMessages(value: unknown): ChatMessage[] {
     const row = item as ChatMessage;
     if (typeof row.role !== "string" || typeof row.content !== "string") return [];
     const images = Array.isArray(row.images) ? row.images.filter((src) => typeof src === "string") : undefined;
-    return [{ role: row.role, content: row.content, images: images?.length ? images : undefined }];
+    const thinkingDurationMs =
+      typeof row.thinkingDurationMs === "number" && Number.isFinite(row.thinkingDurationMs)
+        ? row.thinkingDurationMs
+        : undefined;
+    return [
+      {
+        role: row.role,
+        content: row.content,
+        images: images?.length ? images : undefined,
+        ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
+      },
+    ];
   });
 }
 
@@ -108,7 +119,10 @@ function forDisk(store: Store): Store {
       ...conversation,
       messages: conversation.messages.map((message) => {
         const images = message.images?.filter((src) => src.startsWith("data:") && src.length <= 120_000).slice(0, 4);
-        return images?.length ? { ...message, images } : { role: message.role, content: message.content };
+        const base: ChatMessage = { role: message.role, content: message.content };
+        if (images?.length) base.images = images;
+        if (message.thinkingDurationMs !== undefined) base.thinkingDurationMs = message.thinkingDurationMs;
+        return base;
       }),
     })),
   };

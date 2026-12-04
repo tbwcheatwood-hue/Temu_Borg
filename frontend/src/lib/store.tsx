@@ -17,6 +17,19 @@ export interface OpenFile {
   language: string;
   content: string;
   dirty: boolean;
+  loaded?: boolean;
+}
+
+export interface EditorBridge {
+  fileId: string;
+  filePath: string;
+  insertAtCursor: (text: string) => boolean;
+}
+
+export interface InsertAtCursorResult {
+  ok: boolean;
+  filePath?: string;
+  error?: string;
 }
 
 export interface TerminalSession {
@@ -29,12 +42,17 @@ export interface TerminalSession {
 interface WorkspaceState {
   openFiles: OpenFile[];
   activeFileId: string | null;
+  activeFile: OpenFile | null;
   setActiveFile: (id: string | null) => void;
   openFile: (path: string) => void;
   updateFileContent: (id: string, content: string, dirty?: boolean) => void;
+  markFileLoaded: (id: string) => void;
+  reloadOpenFile: (path: string, content: string, markClean?: boolean) => void;
   setFileDirty: (id: string, dirty: boolean) => void;
   closeFile: (id: string) => void;
   closeOthers: (id: string) => void;
+  registerEditorBridge: (bridge: EditorBridge | null) => void;
+  insertAtCursor: (text: string) => InsertAtCursorResult;
   terminalSessions: TerminalSession[];
   activeTerminalId: string | null;
   addTerminal: () => void;
@@ -115,6 +133,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [nodeGridVisible, setNodeGridVisible] = useState(true);
   const openFilesRef = useRef(openFiles);
   openFilesRef.current = openFiles;
+  const activeFileIdRef = useRef(activeFileId);
+  activeFileIdRef.current = activeFileId;
+  const editorBridgeRef = useRef<EditorBridge | null>(null);
   const terminalSessionsRef = useRef(terminalSessions);
   terminalSessionsRef.current = terminalSessions;
   const nextTerminalNumberRef = useRef(1);
@@ -133,6 +154,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       language: languageFor(path),
       content: "",
       dirty: false,
+      loaded: false,
     };
     setOpenFiles((prev) => [...prev, file]);
     setActiveFileId(id);
@@ -144,8 +166,43 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     );
   }, []);
 
+  const markFileLoaded = useCallback((id: string) => {
+    setOpenFiles((prev) =>
+      prev.map((f) => (f.id === id ? { ...f, loaded: true } : f)),
+    );
+  }, []);
+
+  const reloadOpenFile = useCallback((path: string, content: string, markClean = true) => {
+    setOpenFiles((prev) =>
+      prev.map((f) =>
+        f.path === path ? { ...f, content, dirty: !markClean, loaded: true } : f,
+      ),
+    );
+  }, []);
+
   const setFileDirty = useCallback((id: string, dirty: boolean) => {
     setOpenFiles((prev) => prev.map((f) => (f.id === id ? { ...f, dirty } : f)));
+  }, []);
+
+  const registerEditorBridge = useCallback((bridge: EditorBridge | null) => {
+    editorBridgeRef.current = bridge;
+  }, []);
+
+  const insertAtCursor = useCallback((text: string): InsertAtCursorResult => {
+    const currentId = activeFileIdRef.current;
+    const active = openFilesRef.current.find((f) => f.id === currentId);
+    if (!active) {
+      return { ok: false, error: "No active editor file is open." };
+    }
+    const bridge = editorBridgeRef.current;
+    if (!bridge || bridge.fileId !== active.id) {
+      return { ok: false, error: "Editor buffer is not ready yet." };
+    }
+    const inserted = bridge.insertAtCursor(text);
+    if (!inserted) {
+      return { ok: false, error: "Failed to insert into editor buffer." };
+    }
+    return { ok: true, filePath: active.path };
   }, []);
 
   const closeFile = useCallback((id: string) => {
@@ -201,16 +258,26 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const setTerminalHeightV = useCallback((v: number) => setTerminalHeight(Math.max(15, Math.min(60, v))), []);
   const setAssistantWidthV = useCallback((v: number) => setAssistantWidth(Math.max(15, Math.min(50, v))), []);
 
+  const activeFile = useMemo(
+    () => openFiles.find((f) => f.id === activeFileId) ?? null,
+    [openFiles, activeFileId],
+  );
+
   const value = useMemo<WorkspaceState>(
     () => ({
       openFiles,
       activeFileId,
+      activeFile,
       setActiveFile,
       openFile,
       updateFileContent,
+      markFileLoaded,
+      reloadOpenFile,
       setFileDirty,
       closeFile,
       closeOthers,
+      registerEditorBridge,
+      insertAtCursor,
       terminalSessions,
       activeTerminalId,
       addTerminal,
@@ -233,12 +300,17 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [
       openFiles,
       activeFileId,
+      activeFile,
       setActiveFile,
       openFile,
       updateFileContent,
+      markFileLoaded,
+      reloadOpenFile,
       setFileDirty,
       closeFile,
       closeOthers,
+      registerEditorBridge,
+      insertAtCursor,
       terminalSessions,
       activeTerminalId,
       addTerminal,

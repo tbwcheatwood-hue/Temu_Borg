@@ -357,6 +357,7 @@ export interface ChatMessage {
   role: string;
   content: string;
   images?: string[];
+  thinkingDurationMs?: number;
 }
 
 export interface ChatRequest {

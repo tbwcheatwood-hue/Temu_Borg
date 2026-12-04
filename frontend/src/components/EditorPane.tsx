@@ -3,11 +3,13 @@
 // running in the browser; nothing is simulated.
 import { useEffect, useRef } from "react";
 import { EditorView, basicSetup } from "codemirror";
+import { keymap } from "@codemirror/view";
 import { Compartment, EditorState, type Extension } from "@codemirror/state";
 import { oneDark } from "@codemirror/theme-one-dark";
 import { javascript } from "@codemirror/lang-javascript";
 import { json } from "@codemirror/lang-json";
 import { python } from "@codemirror/lang-python";
+import { useWorkspace } from "../lib/store";
 
 function languageExtension(language: string): Extension {
   switch (language) {
@@ -32,16 +34,29 @@ function languageExtension(language: string): Extension {
 }
 
 interface CodeEditorProps {
+  fileId?: string;
+  filePath?: string;
   value: string;
   language: string;
   onChange: (value: string) => void;
+  onSave?: () => void;
   readOnly?: boolean;
 }
 
-export function CodeEditor({ value, language, onChange, readOnly = false }: CodeEditorProps) {
+export function CodeEditor({
+  fileId = "",
+  filePath = "",
+  value,
+  language,
+  onChange,
+  onSave,
+  readOnly = false,
+}: CodeEditorProps) {
+  const { registerEditorBridge } = useWorkspace();
   const ref = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const onChangeRef = useRef(onChange);
+  const onSaveRef = useRef(onSave);
   const langCompartment = useRef(new Compartment());
   const readOnlyCompartment = useRef(new Compartment());
 
@@ -50,12 +65,25 @@ export function CodeEditor({ value, language, onChange, readOnly = false }: Code
   }, [onChange]);
 
   useEffect(() => {
+    onSaveRef.current = onSave;
+  }, [onSave]);
+
+  useEffect(() => {
     if (!ref.current) return;
     const state = EditorState.create({
       doc: value,
       extensions: [
         basicSetup,
         oneDark,
+        keymap.of([
+          {
+            key: "Mod-s",
+            run: () => {
+              onSaveRef.current?.();
+              return true;
+            },
+          },
+        ]),
         langCompartment.current.of(languageExtension(language)),
         readOnlyCompartment.current.of([
           EditorView.editable.of(!readOnly),
@@ -71,11 +99,39 @@ export function CodeEditor({ value, language, onChange, readOnly = false }: Code
     const view = new EditorView({ state, parent: ref.current });
     viewRef.current = view;
     return () => {
+      registerEditorBridge(null);
       view.destroy();
       viewRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (!fileId) {
+      registerEditorBridge(null);
+      return;
+    }
+    registerEditorBridge({
+      fileId,
+      filePath,
+      insertAtCursor: (text: string) => {
+        const view = viewRef.current;
+        if (!view || view.state.readOnly) return false;
+        const sel = view.state.selection.main;
+        view.dispatch({
+          changes: { from: sel.from, to: sel.to, insert: text },
+          selection: { anchor: sel.from + text.length },
+          scrollIntoView: true,
+          userEvent: "input.insert",
+        });
+        view.focus();
+        return true;
+      },
+    });
+    return () => {
+      registerEditorBridge(null);
+    };
+  }, [fileId, filePath, registerEditorBridge]);
 
   useEffect(() => {
     const view = viewRef.current;
@@ -100,8 +156,10 @@ export function CodeEditor({ value, language, onChange, readOnly = false }: Code
     const view = viewRef.current;
     if (!view) return;
     if (view.state.doc.toString() !== value) {
+      const anchor = Math.min(view.state.selection.main.anchor, value.length);
       view.dispatch({
         changes: { from: 0, to: view.state.doc.length, insert: value },
+        selection: { anchor },
       });
     }
   }, [value]);

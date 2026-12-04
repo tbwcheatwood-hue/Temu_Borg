@@ -32,6 +32,20 @@ export default defineConfig({
           if (id.includes("/node_modules/xterm/") || id.includes("/node_modules/@xterm/")) {
             return "vendor-xterm";
           }
+          if (id.includes("/node_modules/highlight.js/")) {
+            return "vendor-hljs";
+          }
+          if (
+            id.includes("/node_modules/react-markdown/") ||
+            id.includes("/node_modules/remark-") ||
+            id.includes("/node_modules/mdast-") ||
+            id.includes("/node_modules/micromark") ||
+            id.includes("/node_modules/unist-") ||
+            id.includes("/node_modules/hast-") ||
+            id.includes("/node_modules/unified/")
+          ) {
+            return "vendor-markdown";
+          }
         },
       },
     },

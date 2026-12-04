@@ -3,36 +3,24 @@
 // orchestration all go through the same backend APIs as before.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ConversationPane } from "./ConversationPane";
+import { MarkdownMessage } from "./MarkdownMessage";
+import { parseThinking } from "../lib/thinking";
+import { useWorkspace } from "../lib/store";
 import { useConversations, type ConversationMeta } from "../lib/conversations";
 import { useTelemetrySocket } from "../lib/telemetrySocket";
 import {
   ApiError,
   agentCompletion,
-  assignRole,
   chatCompletion,
-  clearRole,
-  endpointUrl,
-  getAdminKey,
   getApiKey,
   health,
   listModels,
-  listNodes,
   listOllamaModels,
-  orchestratorStatus,
   submitTask,
   cancelTask,
-  setAdminKey,
-  setApiKey,
-  setSchedulingProfile,
-  setTrust,
   type AgentEvent,
   type ModelInfo,
-  type NodeInfo,
-  type OrchestratorStatus,
   type RunMode,
-  type TelemetrySample,
-  type Thermal,
-  type SchedulingView,
   type WorkflowView,
   workspacePng,
 } from "../lib/api";
@@ -75,23 +63,6 @@ function vramPercent(used: number | null | undefined, total: number | null | und
   return `${Math.round((used / total) * 100)}%`;
 }
 export { vramPercent };
-function thermalFromSample(frame: TelemetrySample): Thermal | null {
-  const hw = frame.hardware;
-  if (!hw) return null;
-  return {
-    cpu_temperature_c: hw.cpu_temperature_c ?? null,
-    cpu_fan_rpm: hw.cpu_fan_rpm ?? null,
-    gpus: (hw.gpus ?? []).map((gpu, index) => ({
-      index: gpu.index ?? index,
-      name: gpu.name ?? null,
-      temperature_c: gpu.temperature_c ?? null,
-      fan_speed_percent: gpu.fan_speed_percent ?? null,
-      utilization_percent: gpu.utilization_percent ?? null,
-      vram_total_bytes: gpu.vram_total_bytes ?? null,
-      vram_used_bytes: gpu.vram_used_bytes ?? null,
-    })),
-  };
-}
 function qrNames(...chunks: Array<string | null | undefined>): string[] {
   const found = new Set<string>();
   for (const chunk of chunks) {
@@ -128,24 +99,11 @@ function QrPicture({ name }: { name: string }) {
   );
 }
 
-function SensorChip({ label, temp, fan, detail }: { label: string; temp: string; fan: string; detail?: string }) {
-  return (
-    <span className="inline-flex items-center gap-1 px-2 py-0.5 text-xs border rounded whitespace-nowrap" title={detail}>
-      <span className="uppercase tracking-wider">{label}</span>
-      <span className="text-foreground">{temp}</span>
-      <span>{fan}</span>
-      {detail ? <span className="text-muted">{detail}</span> : null}
-    </span>
-  );
-}
-
 export function AssistantPanel() {
-  const [apiKey, setApiKeyState] = useState(getApiKey);
-  const [adminKey, setAdminKeyState] = useState(getAdminKey);
-  const [scheduling, setScheduling] = useState<SchedulingView | null>(null);
-  const [status, setStatus] = useState("checking…");
+  const { setAssistantVisible } = useWorkspace();
+  const [apiKey] = useState(getApiKey);
   const [models, setModels] = useState<ModelInfo[]>([]);
-  const [nodes, setNodes] = useState<NodeInfo[] | null>(null);
+  const [, setStatus] = useState("checking…");
   const [model, setModel] = useState(AUTO_MODEL);
   const [prompt, setPrompt] = useState("");
   const chats = useConversations();
@@ -153,13 +111,10 @@ export function AssistantPanel() {
   const [output, setOutput] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [role, setRoleState] = useState("coder");
-  const [roleModel, setRoleModel] = useState("");
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [thermal, setThermal] = useState<Thermal | null>(null);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [optionsOpen, setOptionsOpen] = useState(false);
   const [useTools, setUseTools] = useState(true);
   const [runMode, setRunMode] = useState<RunMode>("automatic");
-  const [swarm, setSwarm] = useState<OrchestratorStatus | null>(null);
   const [stages, setStages] = useState<WorkflowView["nodes"]>([]);
   const [consensusLine, setConsensusLine] = useState("");
   const [protocol, setProtocol] = useState<"auto" | "native" | "assisted">("auto");
@@ -171,6 +126,10 @@ export function AssistantPanel() {
   const orchId = useRef<string | null>(null);
   const generation = useRef(0);
   const metaReady = useRef(false);
+  const thinkStartRef = useRef<number | null>(null);
+  const thinkDurationRef = useRef<number | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
 
   const currentMeta = useCallback(
     (): ConversationMeta => ({ model, backend, protocol, runMode, tools: useTools }),
@@ -195,28 +154,6 @@ export function AssistantPanel() {
     chats.setMeta(chats.active.id, currentMeta());
   }, [chats.active, currentMeta, chats.setMeta]);
 
-  const applyTelemetry = useCallback((frame: TelemetrySample) => {
-    if (!frame.node_id) return;
-    if (localId.current && frame.node_id === localId.current) {
-      const next = thermalFromSample(frame);
-      if (next) setThermal(next);
-    }
-    const gpu = frame.hardware?.gpus?.[0];
-    setNodes((current) => {
-      if (!current) return current;
-      return current.map((node) =>
-        node.node_id === frame.node_id
-          ? {
-              ...node,
-              vram_total_bytes: gpu?.vram_total_bytes ?? node.vram_total_bytes,
-              vram_used_bytes: gpu?.vram_used_bytes ?? node.vram_used_bytes,
-              link_class: frame.link?.class ?? node.link_class,
-            }
-          : node,
-      );
-    });
-  }, []);
-
   const refreshModels = useCallback(async () => {
     try {
       setModels(await listModels());
@@ -227,31 +164,12 @@ export function AssistantPanel() {
 
   useEffect(() => {
     let cancelled = false;
-    const pull = async () => {
-      try {
-        const next = await orchestratorStatus();
-        if (!cancelled) setSwarm(next);
-      } catch {
-        if (!cancelled) setSwarm(null);
-      }
-    };
-    void pull();
-    const timer = window.setInterval(() => void pull(), 5000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
     const poll = async () => {
       try {
         const h = await health();
         if (cancelled) return;
         localId.current = h.node_id;
         setStatus(`${h.status} · node ${h.node_id.slice(0, 12)}`);
-        if (h.thermal) setThermal(h.thermal);
       } catch {
         if (!cancelled) setStatus("gateway offline");
       }
@@ -266,14 +184,6 @@ export function AssistantPanel() {
       clearInterval(modelTimer);
     };
   }, [refreshModels]);
-
-  useTelemetrySocket((raw) => {
-    try {
-      applyTelemetry(JSON.parse(raw));
-    } catch {
-      // ignore a malformed sample
-    }
-  }, apiKey);
 
   useEffect(() => {
     if (backend !== "ollama") return;
@@ -296,33 +206,41 @@ export function AssistantPanel() {
     }
   }, [backend, ollamaModels, model]);
 
-  const refreshScheduling = useCallback(async () => {
-    if (!getAdminKey()) {
-      setScheduling(null);
-      return;
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setDrawerOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [drawerOpen]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !stickToBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [messages.length, output, busy]);
+
+  const updateThinkingTimers = (fullText: string) => {
+    if (!/<think>/i.test(fullText)) return;
+    if (thinkStartRef.current === null) {
+      thinkStartRef.current = Date.now();
     }
-    try {
-      setScheduling(await (await fetch("/api/scheduling", { headers: { Authorization: `Bearer ${getAdminKey()}` } })).json());
-    } catch {}
-  }, []);
-
-  const chooseProfile = async (id: string) => {
-    try {
-      await setSchedulingProfile(id);
-      await refreshScheduling();
-    } catch {}
-  };
-
-  const refreshNodes = async () => {
-    try {
-      setNodes(await listNodes());
-    } catch {}
+    const parsed = parseThinking(fullText);
+    const hasThinkSeg = parsed.segments.some((seg) => seg.type === "think");
+    if (hasThinkSeg && !parsed.hasOpenThink && thinkDurationRef.current === null && thinkStartRef.current !== null) {
+      thinkDurationRef.current = Math.max(0, Date.now() - thinkStartRef.current);
+    }
   };
 
   const applyAgentEvent = (event: AgentEvent, streamed: { yes: boolean }) => {
     if (event.type === "text" && event.delta) {
       streamed.yes = true;
-      setOutput((current) => current + event.delta);
+      setOutput((current) => {
+        const next = current + event.delta;
+        updateThinkingTimers(next);
+        return next;
+      });
     }
     if (event.type === "status" && event.protocol) {
       setError("");
@@ -358,7 +276,11 @@ export function AssistantPanel() {
       setError(event.message);
     }
     if (event.type === "done" && event.content) {
-      setOutput((current) => (current.includes(event.content || "") ? current : `${current}${current ? "\n" : ""}${event.content}`));
+      setOutput((current) => {
+        const next = current.includes(event.content || "") ? current : `${current}${current ? "\n" : ""}${event.content}`;
+        updateThinkingTimers(next);
+        return next;
+      });
     }
   };
 
@@ -370,6 +292,8 @@ export function AssistantPanel() {
     orchId.current = null;
     controller?.abort();
     if (id) void cancelTask(id).catch(() => undefined);
+    thinkStartRef.current = null;
+    thinkDurationRef.current = null;
     setBusy(false);
     setOutput("");
     setTrace([]);
@@ -382,6 +306,7 @@ export function AssistantPanel() {
     abandonTurn();
     chats.startNew();
     setPrompt("");
+    setDrawerOpen(false);
   };
 
   const openChat = (id: string) => {
@@ -398,6 +323,7 @@ export function AssistantPanel() {
       }
     }
     setPrompt("");
+    setDrawerOpen(false);
   };
 
   const send = async () => {
@@ -423,6 +349,9 @@ export function AssistantPanel() {
     setStages([]);
     setConsensusLine("");
     setError("");
+    thinkStartRef.current = null;
+    thinkDurationRef.current = null;
+    stickToBottomRef.current = true;
     const controller = new AbortController();
     chatAbort.current = controller;
     const streamed = { yes: false };
@@ -438,6 +367,7 @@ export function AssistantPanel() {
           controller.signal,
         );
         assistant = workflow.final_text || "";
+        updateThinkingTimers(assistant);
         setStages(workflow.nodes);
         for (const node of workflow.nodes) {
           for (const tool of node.tools ?? []) {
@@ -463,8 +393,14 @@ export function AssistantPanel() {
               toolNotes.push(`${event.name || "tool"}: ${status} ${(event.output || "").slice(0, 400)}`);
               if (event.preview) images.push(event.preview);
             }
-            if (event.type === "text" && event.delta) assistant += event.delta;
-            if (event.type === "done" && event.content) assistant = event.content;
+            if (event.type === "text" && event.delta) {
+              assistant += event.delta;
+              updateThinkingTimers(assistant);
+            }
+            if (event.type === "done" && event.content) {
+              assistant = event.content;
+              updateThinkingTimers(assistant);
+            }
           },
           controller.signal,
         );
@@ -473,6 +409,7 @@ export function AssistantPanel() {
           { model: chosen, messages: outbound },
           (t) => {
             assistant += t;
+            updateThinkingTimers(assistant);
             setOutput((o) => o + t);
           },
           controller.signal,
@@ -481,13 +418,38 @@ export function AssistantPanel() {
       const notes = toolNotes.length ? `\n\nTool results:\n${toolNotes.join("\n")}` : "";
       const content = `${assistant.trim()}${notes}`.trim();
       if (generation.current !== turn) return;
-      chats.writeMessages(conversationId, [...outbound, { role: "assistant", content: content || "(no reply)", images }], meta);
+      const thinkingDurationMs = thinkDurationRef.current ?? undefined;
+      chats.writeMessages(
+        conversationId,
+        [
+          ...outbound,
+          {
+            role: "assistant",
+            content: content || "(no reply)",
+            images,
+            ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
+          },
+        ],
+        meta,
+      );
       setOutput("");
     } catch (e) {
       if (generation.current !== turn) return;
       if (e instanceof DOMException && e.name === "AbortError") {
         if (assistant.trim()) {
-          chats.writeMessages(conversationId, [...outbound, { role: "assistant", content: `${assistant.trim()}\n\nStopped.` }], meta);
+          const thinkingDurationMs = thinkDurationRef.current ?? undefined;
+          chats.writeMessages(
+            conversationId,
+            [
+              ...outbound,
+              {
+                role: "assistant",
+                content: `${assistant.trim()}\n\nStopped.`,
+                ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
+              },
+            ],
+            meta,
+          );
           setOutput("");
         } else {
           setOutput("Stopped.");
@@ -508,88 +470,219 @@ export function AssistantPanel() {
     if (id) void cancelTask(id).catch(() => undefined);
   };
 
-  const saveRole = async () => {
-    try {
-      await assignRole(role.trim(), roleModel.trim());
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
-  };
-
-  const change = async (nodeId: string, trust: "trusted" | "revoked", acceptMove = false) => {
-    try {
-      await setTrust(nodeId, trust, acceptMove);
-      await refreshNodes();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
-  };
-
   return (
-    <div className="flex flex-col h-full border-l border-border bg-surface">
-      <div className="flex items-center justify-between px-3 py-2 border-b border-border bg-raised">
-        <h2 className="text-xs uppercase tracking-wider text-muted">Assistant</h2>
-        <button type="button" className="text-[10px] text-muted hover:text-foreground" title="Collapse assistant">
+    <div className="relative flex flex-col h-full min-h-0 bg-surface">
+      {/* Header bar */}
+      <div className="flex items-center gap-1.5 px-2.5 py-2 border-b border-border bg-raised shrink-0">
+        <button
+          type="button"
+          onClick={() => setDrawerOpen((v) => !v)}
+          aria-expanded={drawerOpen}
+          className={`btn px-2 py-0.5 text-[11px] inline-flex items-center gap-1 min-w-0 ${drawerOpen ? "border-accent text-foreground" : "text-muted hover:text-foreground"}`}
+          title="Toggle conversations drawer"
+        >
+          <span aria-hidden="true">☰</span>
+          <span className="truncate max-w-[10rem]">{chats.active?.title || "Chats"}</span>
+        </button>
+        <button
+          type="button"
+          onClick={newChat}
+          className="btn px-2 py-0.5 text-[11px] text-muted hover:text-foreground shrink-0"
+          title="Start a new chat"
+        >
+          + New
+        </button>
+        <button
+          type="button"
+          onClick={() => setOptionsOpen((v) => !v)}
+          aria-expanded={optionsOpen}
+          className={`btn ml-auto px-1.5 py-0.5 text-[11px] shrink-0 ${optionsOpen ? "border-accent text-foreground" : "text-muted hover:text-foreground"}`}
+          title="Model & backend options"
+        >
+          ⚙
+        </button>
+        <button
+          type="button"
+          onClick={() => setAssistantVisible(false)}
+          className="text-[11px] text-muted hover:text-foreground px-1 py-0.5 shrink-0"
+          title="Collapse assistant panel"
+          aria-label="Collapse assistant panel"
+        >
           〈
         </button>
       </div>
-      <div className="overflow-y-auto p-3 min-h-0 flex-1">
-        <div className="text-xs uppercase tracking-wide text-muted mb-1">Conversations</div>
-        <ConversationPane
-          conversations={chats.conversations}
-          activeId={chats.active?.id ?? ""}
-          onNew={newChat}
-          onSelect={openChat}
-          onRename={chats.rename}
-          onTogglePin={chats.togglePin}
-          onDelete={chats.remove}
-          onClearAll={() => { abandonTurn(); chats.clearAll(); }}
-          onClose={() => {}}
-        />
-      </div>
-      <div className="border-t border-border bg-surface p-3 flex-shrink-0 min-h-[160px]">
-        <div className="flex flex-wrap items-center gap-2 mb-2 text-xs">
-          <span className="text-muted">mode</span>
-          <select value={runMode} onChange={(e) => setRunMode(e.target.value as RunMode)} className="field px-2 py-1 text-xs">
+
+      {/* Mode & model toolbar */}
+      <div className="px-2.5 py-1.5 border-b border-border bg-raised/30 shrink-0 space-y-1.5">
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+          <select
+            value={runMode}
+            onChange={(e) => setRunMode(e.target.value as RunMode)}
+            aria-label="Run mode"
+            className="field px-1.5 py-0.5 text-[11px]"
+          >
             <option value="automatic">automatic</option>
             <option value="direct">direct</option>
             <option value="swarm">swarm</option>
             <option value="consensus">consensus</option>
             <option value="resource-saver">resource-saver</option>
           </select>
-          <span className="text-muted">model</span>
-          <select value={model} onChange={(e) => setModel(e.target.value)} className="field px-2 py-1 text-xs max-w-xs">
+          <select
+            value={model}
+            onChange={(e) => setModel(e.target.value)}
+            aria-label="Model"
+            className="field px-1.5 py-0.5 text-[11px] flex-1 min-w-[7rem]"
+          >
             <option value={AUTO_MODEL}>{AUTO_MODEL}</option>
             {(backend === "ollama" ? ollamaModels : models.map((m) => m.id)).map((id) => (
               <option key={id} value={id}>{id}</option>
             ))}
           </select>
-          <label className="text-xs text-muted inline-flex items-center gap-1 cursor-pointer select-none">
+          <label className="text-[11px] text-muted inline-flex items-center gap-1 cursor-pointer select-none shrink-0">
             <input type="checkbox" checked={useTools} onChange={(e) => setUseTools(e.target.checked)} />
-            agent tools
+            tools
           </label>
         </div>
-        <div className="whitespace-pre-wrap overflow-y-auto min-h-[6rem] space-y-2">
-          {messages.map((message, index) => (
-            <div key={`${message.role}-${index}`}>
-              <div className="text-[10px] uppercase tracking-wide text-muted">{message.role}</div>
-              <div className="whitespace-pre-wrap">{message.content}</div>
+        {optionsOpen && (
+          <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-border/60 text-[11px]">
+            <span className="text-muted">backend</span>
+            <select
+              value={backend}
+              onChange={(e) => setBackend(e.target.value as "swarm" | "ollama" | "openai")}
+              className="field px-1.5 py-0.5 text-[11px]"
+            >
+              <option value="swarm">swarm</option>
+              <option value="ollama">ollama</option>
+              <option value="openai">openai</option>
+            </select>
+            <span className="text-muted">protocol</span>
+            <select
+              value={protocol}
+              onChange={(e) => setProtocol(e.target.value as "auto" | "native" | "assisted")}
+              className="field px-1.5 py-0.5 text-[11px]"
+            >
+              <option value="auto">auto</option>
+              <option value="native">native</option>
+              <option value="assisted">assisted</option>
+            </select>
+          </div>
+        )}
+      </div>
+
+      {/* Collapsible conversation drawer */}
+      {drawerOpen && (
+        <div className="absolute inset-0 top-[37px] z-30 flex">
+          <div className="w-full max-w-[20rem] h-full border-r border-border bg-surface shadow-2xl">
+            <ConversationPane
+              conversations={chats.conversations}
+              activeId={chats.active?.id ?? ""}
+              onNew={newChat}
+              onSelect={openChat}
+              onRename={chats.rename}
+              onTogglePin={chats.togglePin}
+              onDelete={chats.remove}
+              onClearAll={() => {
+                abandonTurn();
+                chats.clearAll();
+              }}
+              onClose={() => setDrawerOpen(false)}
+            />
+          </div>
+          <div
+            className="flex-1 bg-black/50"
+            onClick={() => setDrawerOpen(false)}
+            aria-hidden="true"
+          />
+        </div>
+      )}
+
+      {/* Full-height message feed */}
+      <div
+        ref={scrollRef}
+        onScroll={() => {
+          const el = scrollRef.current;
+          if (!el) return;
+          stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+        }}
+        className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-3"
+      >
+        {messages.map((message, index) => {
+          const isUser = message.role === "user";
+          return (
+            <div
+              key={`${message.role}-${index}`}
+              className={`rounded-md border px-2.5 py-2 ${
+                isUser
+                  ? "border-border bg-raised/50 ml-3"
+                  : "border-border/70 bg-bg/40"
+              }`}
+            >
+              <div className="text-[10px] uppercase tracking-wide text-muted mb-1">{message.role}</div>
+              {isUser ? (
+                <div className="text-xs whitespace-pre-wrap break-words leading-relaxed">{message.content}</div>
+              ) : (
+                <MarkdownMessage
+                  content={message.content}
+                  thinkingDurationMs={message.thinkingDurationMs}
+                />
+              )}
               {qrNames(message.content).map((name) => (
                 <QrPicture key={name} name={name} />
               ))}
               {message.images?.map((src) => (
-                <img key={src.slice(0, 64)} src={src} alt="generated" className="mt-2 h-40 w-40 bg-white p-2" />
+                <img key={src.slice(0, 64)} src={src} alt="generated" className="mt-2 h-40 w-40 bg-white p-2 rounded" />
               ))}
             </div>
-          ))}
-          {output ? <div className="whitespace-pre-wrap">{output}</div> : null}
-          {!output && messages.length === 0 && (
-            <span className="text-muted">Ask the swarm something.</span>
-          )}
-          {busy && !output && <div className="text-muted">waiting for the first token…</div>}
-        </div>
-        {error && <div className="text-xs text-accent mt-1">error: {error}</div>}
-        <div className="mt-2 flex gap-2">
+          );
+        })}
+
+        {(output || busy || trace.length > 0 || stages.length > 0) && (
+          <div className="rounded-md border border-border/80 bg-bg/50 px-2.5 py-2 space-y-2">
+            <div className="text-[10px] uppercase tracking-wide text-muted">assistant</div>
+            {stages.length > 0 && (
+              <div className="flex flex-wrap gap-1">
+                {stages.map((st) => (
+                  <span key={st.id} className="pill px-1.5 py-0.5 text-[10px]">
+                    {st.role}: {st.state}
+                  </span>
+                ))}
+              </div>
+            )}
+            {consensusLine && <div className="text-[11px] text-accent">{consensusLine}</div>}
+            {trace.length > 0 && (
+              <div className="space-y-1">
+                {trace.map((item) => (
+                  <div key={item.id} className="rounded border border-border bg-raised/40 px-2 py-1 text-[11px]">
+                    <span className="font-mono text-foreground">{item.name}</span>{" "}
+                    <span className="text-muted">({item.status})</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {output ? (
+              <MarkdownMessage
+                content={output}
+                streaming={busy}
+                thinkingStartedAt={thinkStartRef.current ?? undefined}
+                thinkingDurationMs={thinkDurationRef.current ?? undefined}
+              />
+            ) : busy ? (
+              <div className="text-xs text-muted">waiting for the first token…</div>
+            ) : null}
+          </div>
+        )}
+
+        {!output && !busy && messages.length === 0 && (
+          <div className="h-full flex items-center justify-center text-xs text-muted py-8">
+            Ask the swarm something.
+          </div>
+        )}
+      </div>
+
+      {/* Composer */}
+      <div className="border-t border-border bg-surface p-2.5 flex-shrink-0 space-y-2">
+        {error && <div className="text-xs text-red-400 break-words">error: {error}</div>}
+        <div className="flex gap-1.5 items-end">
           <textarea
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
@@ -604,13 +697,16 @@ export function AssistantPanel() {
             disabled={busy}
             className="field flex-1 p-2 resize-none text-xs"
           />
-          <button onClick={send} disabled={busy || !prompt.trim()} className="btn btn-primary px-3 py-2 text-xs">
-            {busy ? (runMode === "direct" ? "streaming…" : "working…") : "send"}
-          </button>
-          <button type="button" onClick={stop} disabled={!busy} className="btn px-3 py-2 text-xs">stop</button>
-          <button type="button" onClick={newChat} disabled={!busy && messages.length === 0 && !output} className="btn px-3 py-2 text-xs">
-            new chat
-          </button>
+          <div className="flex flex-col gap-1">
+            <button onClick={send} disabled={busy || !prompt.trim()} className="btn btn-primary px-3 py-1.5 text-xs">
+              {busy ? (runMode === "direct" ? "streaming…" : "working…") : "send"}
+            </button>
+            {busy && (
+              <button type="button" onClick={stop} className="btn px-3 py-1 text-xs">
+                stop
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>

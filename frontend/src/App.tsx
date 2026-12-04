@@ -93,6 +93,7 @@ export default function App() {
     assistantWidth,
     setAssistantWidth,
     assistantVisible,
+    setAssistantVisible,
     activeActivity,
     setActiveActivity,
   } = useWorkspace();
@@ -182,12 +183,26 @@ export default function App() {
         <div className="divider-x cursor-ew-resize select-none" ref={assistantRef} />
 
         {/* Assistant dock */}
-        <aside
-          className="flex flex-col border-l border-border bg-surface overflow-hidden"
-          style={{ width: `${assistantVisible ? assistantWidth : 0}%`, transition: "width 0.2s ease" }}
-        >
-          <AssistantPanel />
-        </aside>
+        {assistantVisible ? (
+          <aside
+            className="flex flex-col border-l border-border bg-surface overflow-hidden min-w-0"
+            style={{ width: `${assistantWidth}%`, transition: "width 0.2s ease" }}
+          >
+            <AssistantPanel />
+          </aside>
+        ) : (
+          <div className="flex flex-col items-center border-l border-border bg-surface py-2 px-1">
+            <button
+              type="button"
+              onClick={() => setAssistantVisible(true)}
+              className="btn px-1.5 py-2 text-[10px] text-muted hover:text-foreground"
+              title="Open assistant panel"
+              aria-label="Open assistant panel"
+            >
+              〉
+            </button>
+          </div>
+        )}
       </div>
 
       <footer className="border-t border-border bg-surface/60 px-3 py-1 text-[10px] text-muted flex items-center justify-between">

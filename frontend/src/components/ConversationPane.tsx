@@ -62,10 +62,10 @@ export function ConversationPane({
   };
 
   return (
-    <section className="panel p-4 flex flex-col gap-3 max-h-[70vh] lg:max-h-[calc(100vh-6rem)] lg:sticky lg:top-6">
-      <div className="flex items-center gap-2">
+    <section className="h-full bg-surface p-3 flex flex-col gap-2.5 overflow-hidden">
+      <div className="flex items-center gap-2 shrink-0">
         <h2 className="text-xs uppercase tracking-wider text-muted">Chats</h2>
-        <button type="button" onClick={onClose} className="btn ml-auto text-xs px-2 py-0.5 lg:hidden">
+        <button type="button" onClick={onClose} className="btn ml-auto text-xs px-2 py-0.5">
           close
         </button>
       </div>

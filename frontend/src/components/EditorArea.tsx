@@ -12,32 +12,32 @@ export function EditorArea() {
     activeFileId,
     setActiveFile,
     updateFileContent,
+    markFileLoaded,
     setFileDirty,
     closeFile,
   } = useWorkspace();
   const file = openFiles.find((f) => f.id === activeFileId) ?? null;
   const [loading, setLoading] = useState(false);
-  const mounted = useRef(false);
 
   const loadFile = useCallback(async (id: string | null) => {
     const f = openFiles.find((x) => x.id === id);
-    if (!f || mounted.current && f.content !== "") return;
+    if (!f || f.loaded) return;
     setLoading(true);
     try {
       const { content } = await fsRead(f.path);
       updateFileContent(f.id, content, false);
+      markFileLoaded(f.id);
     } catch {
       // File may not be readable as text; keep empty buffer.
       updateFileContent(f.id, "", false);
+      markFileLoaded(f.id);
     } finally {
       setLoading(false);
     }
-  }, [openFiles, updateFileContent]);
+  }, [openFiles, updateFileContent, markFileLoaded]);
 
   useEffect(() => {
-    mounted.current = true;
     if (activeFileId) void loadFile(activeFileId);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeFileId, loadFile]);
 
   const handleChange = useCallback(
@@ -75,7 +75,16 @@ export function EditorArea() {
           {loading ? (
             <div className="absolute inset-0 flex items-center justify-center text-xs text-muted">loading…</div>
           ) : (
-            <CodeEditor value={file.content} language={file.language} onChange={(v) => handleChange(file.id, v)} readOnly={false} />
+            <CodeEditor
+              key={file.id}
+              fileId={file.id}
+              filePath={file.path}
+              value={file.content}
+              language={file.language}
+              onChange={(v) => handleChange(file.id, v)}
+              onSave={handleSave}
+              readOnly={false}
+            />
           )}
         </div>
       ) : (
