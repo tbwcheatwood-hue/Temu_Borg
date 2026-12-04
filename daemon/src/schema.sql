@@ -96,3 +96,9 @@ CREATE TABLE IF NOT EXISTS manual_peers (
     address  TEXT PRIMARY KEY,
     added_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version    INTEGER PRIMARY KEY,
+    name       TEXT NOT NULL,
+    applied_at INTEGER NOT NULL
+);

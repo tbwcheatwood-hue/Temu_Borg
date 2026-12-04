@@ -30,6 +30,9 @@ pub(super) async fn list_models(State(state): State<GatewayState>) -> axum::Json
                 "node": m.host_node.map(|n| n.to_hex()).unwrap_or_default(),
                 "local": m.host_node == Some(local),
                 "tool_calling": m.capabilities.tool_calling,
+                "context_window": m.context_window,
+                "memory_requirement_bytes": m.memory_requirement_bytes,
+                "quantization": m.quantization.to_string(),
             })
         })
         .collect();

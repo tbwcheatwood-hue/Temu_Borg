@@ -151,6 +151,7 @@ async fn serve_node(
         ide_snapshots: Arc::new(crate::ide::patch::IdeSnapshotStore::new()),
         ide_allow_remote: false,
         tool_approvals: Arc::new(crate::tools::approval::ToolApprovalGate::new()),
+        compacting_conversations: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         swarm,
     };
     let (stop, stop_rx) = tokio::sync::oneshot::channel();

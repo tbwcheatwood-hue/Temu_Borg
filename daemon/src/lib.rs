@@ -286,6 +286,7 @@ pub async fn run(config: Config) -> Result<()> {
         ide_snapshots: Arc::new(crate::ide::patch::IdeSnapshotStore::new()),
         ide_allow_remote: config.ide.allow_remote,
         tool_approvals: Arc::new(crate::tools::approval::ToolApprovalGate::new()),
+        compacting_conversations: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
     };
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);

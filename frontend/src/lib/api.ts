@@ -119,6 +119,9 @@ export interface ModelInfo {
   loaded: boolean;
   local: boolean;
   node: string;
+  context_window?: number | null;
+  memory_requirement_bytes?: number | null;
+  quantization?: string;
 }
 
 export async function listModels(): Promise<ModelInfo[]> {
@@ -423,6 +426,7 @@ export interface ChatMessage {
   diffDecisions?: Record<string, DiffDecisionRecord>;
   telemetry?: ResponseTelemetry;
   toolCards?: ToolCardItem[];
+  isCompactionSummary?: boolean;
 }
 
 export interface ChatRequest {
@@ -1171,6 +1175,109 @@ export async function runPipelineStream(
   } finally {
     reader.cancel().catch(() => {});
   }
+}
+
+export interface StoredMessageApi {
+  role: string;
+  content: string;
+  images?: string[];
+  metadata?: Record<string, unknown> | null;
+  created_at?: number;
+}
+
+export interface StoredConversationApi {
+  id: string;
+  title: string;
+  title_edited: boolean;
+  pinned: boolean;
+  meta?: unknown;
+  compaction_summary?: string | null;
+  compacted_count: number;
+  version: number;
+  created_at: number;
+  updated_at: number;
+  messages: StoredMessageApi[];
+}
+
+export interface ContextBudgetResponse {
+  model: string | null;
+  model_context_limit: number | null;
+  model_loaded: boolean;
+  model_memory_bytes: number | null;
+  adaptive_context_budget: number | null;
+  pressure_level: "normal" | "warning" | "high" | "critical";
+  is_small_gpu: boolean;
+  vram_total_bytes: number | null;
+  vram_used_bytes: number | null;
+  vram_free_bytes: number | null;
+  vram_safety_margin_bytes: number;
+  kv_bytes_per_token: number;
+  ram_total_bytes: number | null;
+  ram_available_bytes: number | null;
+  ram_pressure: boolean;
+  active_requests: number;
+  active_workflows: number;
+  note: string | null;
+}
+
+export async function listConversationsApi(): Promise<StoredConversationApi[]> {
+  const body = await (await request("/api/conversations", {}, pipelineAuthKind())).json();
+  return (body.conversations ?? []) as StoredConversationApi[];
+}
+
+export async function getConversationApi(id: string): Promise<StoredConversationApi> {
+  return (await request(`/api/conversations/${encodeURIComponent(id)}`, {}, pipelineAuthKind())).json();
+}
+
+export async function upsertConversationApi(
+  conv: Omit<StoredConversationApi, "version"> & { version?: number; expected_version?: number },
+): Promise<StoredConversationApi> {
+  const res = await fetch(`${API_BASE}/api/conversations/${encodeURIComponent(conv.id)}`, {
+    method: "PUT",
+    headers: withAuth(pipelineAuthKind(), { "Content-Type": "application/json" }),
+    body: JSON.stringify(conv),
+  });
+  if (res.status === 409) {
+    const body = await res.json().catch(() => ({}));
+    const err = new ApiError(409, body?.error?.message ?? "version conflict", "version_conflict");
+    (err as ApiError & { current?: StoredConversationApi }).current = body?.current;
+    throw err;
+  }
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new ApiError(res.status, text || `HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function deleteConversationApi(id: string): Promise<void> {
+  await request(`/api/conversations/${encodeURIComponent(id)}`, { method: "DELETE" }, pipelineAuthKind());
+}
+
+export async function clearConversationsApi(): Promise<void> {
+  await request("/api/conversations", { method: "DELETE" }, pipelineAuthKind());
+}
+
+export async function compactConversationApi(
+  id: string,
+  opts: { model?: string; preserve_recent?: number; expected_version?: number } = {},
+): Promise<StoredConversationApi> {
+  return (
+    await request(
+      `/api/conversations/${encodeURIComponent(id)}/compact`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(opts),
+      },
+      pipelineAuthKind(),
+    )
+  ).json();
+}
+
+export async function getContextBudget(model?: string): Promise<ContextBudgetResponse> {
+  const qs = model ? `?model=${encodeURIComponent(model)}` : "";
+  return (await request(`/api/context/budget${qs}`, {}, pipelineAuthKind())).json();
 }
 
 

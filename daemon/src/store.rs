@@ -54,6 +54,134 @@ pub struct NodeSettings {
     pub max_concurrency: Option<usize>,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct StoredMessage {
+    pub role: String,
+    pub content: String,
+    #[serde(default)]
+    pub images: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Value>,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StoredConversation {
+    pub id: String,
+    pub title: String,
+    pub title_edited: bool,
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_summary: Option<String>,
+    #[serde(default)]
+    pub compacted_count: usize,
+    #[serde(default = "default_conv_version")]
+    pub version: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub messages: Vec<StoredMessage>,
+}
+
+fn default_conv_version() -> i64 {
+    1
+}
+
+#[derive(Debug)]
+pub enum UpsertOutcome {
+    Saved(StoredConversation),
+    VersionConflict { current: StoredConversation },
+}
+
+#[derive(Debug)]
+pub enum CompactOutcome {
+    Compacted(StoredConversation),
+    NotFound,
+    NothingToCompact,
+    VersionConflict { current: StoredConversation },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Migration {
+    pub version: i64,
+    pub name: &'static str,
+    pub sql: &'static str,
+}
+
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "baseline_schema",
+        sql: "",
+    },
+    Migration {
+        version: 2,
+        name: "conversations_persistence",
+        sql: "
+            CREATE TABLE IF NOT EXISTS conversations (
+                id                 TEXT PRIMARY KEY,
+                title              TEXT NOT NULL,
+                title_edited       INTEGER NOT NULL DEFAULT 0,
+                pinned             INTEGER NOT NULL DEFAULT 0,
+                meta_json          TEXT,
+                compaction_summary TEXT,
+                compacted_count    INTEGER NOT NULL DEFAULT 0,
+                version            INTEGER NOT NULL DEFAULT 1,
+                created_at         INTEGER NOT NULL,
+                updated_at         INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_conversations_pinned_updated
+                ON conversations(pinned DESC, updated_at DESC);
+            CREATE TABLE IF NOT EXISTS conversation_messages (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id TEXT NOT NULL,
+                seq             INTEGER NOT NULL,
+                role            TEXT NOT NULL,
+                content         TEXT NOT NULL,
+                images_json     TEXT,
+                metadata_json   TEXT,
+                created_at      INTEGER NOT NULL,
+                FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_conv_messages_order
+                ON conversation_messages(conversation_id, seq);
+        ",
+    },
+];
+
+pub fn apply_migrations(conn: &mut Connection, migrations: &[Migration]) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+             version    INTEGER PRIMARY KEY,
+             name       TEXT NOT NULL,
+             applied_at INTEGER NOT NULL
+         );",
+    )?;
+    let applied: std::collections::HashSet<i64> = {
+        let mut stmt = conn.prepare("SELECT version FROM schema_migrations")?;
+        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+        rows.collect::<std::result::Result<std::collections::HashSet<_>, _>>()?
+    };
+    for migration in migrations {
+        if applied.contains(&migration.version) {
+            continue;
+        }
+        let tx = conn.transaction()?;
+        if !migration.sql.trim().is_empty() {
+            tx.execute_batch(migration.sql)?;
+        }
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+            params![migration.version, migration.name, Utc::now().timestamp_millis()],
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
 fn ensure_node_columns(conn: &Connection) -> Result<()> {
     let mut stmt = conn.prepare("PRAGMA table_info(nodes)")?;
     let names: Vec<String> = stmt
@@ -77,7 +205,7 @@ impl Store {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).context("creating store directory")?;
         }
-        let conn = Connection::open(path).context("opening sqlite database")?;
+        let mut conn = Connection::open(path).context("opening sqlite database")?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -88,6 +216,7 @@ impl Store {
         conn.execute_batch(include_str!("schema.sql"))
             .context("applying schema")?;
         ensure_node_columns(&conn).context("extending node table")?;
+        apply_migrations(&mut conn, MIGRATIONS).context("applying schema migrations")?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -639,6 +768,333 @@ impl Store {
             Ok(None)
         }
     }
+
+    // ---- Conversations & schema version ----
+
+    pub fn schema_version(&self) -> Result<i64> {
+        let conn = self.conn();
+        let ver: Option<i64> =
+            conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))?;
+        Ok(ver.unwrap_or(0))
+    }
+
+    pub fn list_conversations(&self) -> Result<Vec<StoredConversation>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, title_edited, pinned, meta_json, compaction_summary, compacted_count, version, created_at, updated_at
+             FROM conversations
+             ORDER BY pinned DESC, updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, i64>(9)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, title, title_edited, pinned, meta_json, summary, compacted, version, created_at, updated_at) = row?;
+            let messages = load_conversation_messages(&conn, &id)?;
+            out.push(StoredConversation {
+                id,
+                title,
+                title_edited: title_edited != 0,
+                pinned: pinned != 0,
+                meta: meta_json.and_then(|s| serde_json::from_str(&s).ok()),
+                compaction_summary: summary,
+                compacted_count: usize::try_from(compacted).unwrap_or(0),
+                version,
+                created_at,
+                updated_at,
+                messages,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn get_conversation(&self, id: &str) -> Result<Option<StoredConversation>> {
+        let conn = self.conn();
+        read_conversation_tx(&conn, id)
+    }
+
+    pub fn upsert_conversation(
+        &self,
+        conv: &StoredConversation,
+        expected_version: Option<i64>,
+    ) -> Result<UpsertOutcome> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+
+        let existing_version: Option<i64> = {
+            let mut stmt = tx.prepare("SELECT version FROM conversations WHERE id = ?1")?;
+            match stmt.query_row(params![conv.id], |r| r.get::<_, i64>(0)) {
+                Ok(v) => Some(v),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(e.into()),
+            }
+        };
+
+        let next_version = match existing_version {
+            Some(current_ver) => {
+                if let Some(exp) = expected_version
+                    && exp != current_ver
+                    && let Some(current) = read_conversation_tx(&tx, &conv.id)?
+                {
+                    return Ok(UpsertOutcome::VersionConflict { current });
+                }
+                current_ver.saturating_add(1)
+            }
+            None => conv.version.max(1),
+        };
+
+        let meta_json = conv
+            .meta
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        tx.execute(
+            "INSERT INTO conversations (
+                 id, title, title_edited, pinned, meta_json, compaction_summary,
+                 compacted_count, version, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                 title = excluded.title,
+                 title_edited = excluded.title_edited,
+                 pinned = excluded.pinned,
+                 meta_json = excluded.meta_json,
+                 compaction_summary = excluded.compaction_summary,
+                 compacted_count = excluded.compacted_count,
+                 version = excluded.version,
+                 updated_at = excluded.updated_at",
+            params![
+                conv.id,
+                conv.title,
+                if conv.title_edited { 1i64 } else { 0i64 },
+                if conv.pinned { 1i64 } else { 0i64 },
+                meta_json,
+                conv.compaction_summary,
+                conv.compacted_count as i64,
+                next_version,
+                conv.created_at,
+                conv.updated_at,
+            ],
+        )?;
+
+        tx.execute(
+            "DELETE FROM conversation_messages WHERE conversation_id = ?1",
+            params![conv.id],
+        )?;
+        for (seq, msg) in conv.messages.iter().enumerate() {
+            let images_json = if msg.images.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string(&msg.images)?)
+            };
+            let metadata_json = msg
+                .metadata
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            let created_at = if msg.created_at > 0 {
+                msg.created_at
+            } else {
+                conv.updated_at
+            };
+            tx.execute(
+                "INSERT INTO conversation_messages (
+                     conversation_id, seq, role, content, images_json, metadata_json, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    conv.id,
+                    seq as i64,
+                    msg.role,
+                    msg.content,
+                    images_json,
+                    metadata_json,
+                    created_at,
+                ],
+            )?;
+        }
+
+        let saved = read_conversation_tx(&tx, &conv.id)?
+            .ok_or_else(|| anyhow::anyhow!("conversation disappeared after upsert"))?;
+        tx.commit()?;
+        Ok(UpsertOutcome::Saved(saved))
+    }
+
+    pub fn delete_conversation(&self, id: &str) -> Result<bool> {
+        let conn = self.conn();
+        let affected = conn.execute("DELETE FROM conversations WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
+
+    pub fn clear_conversations(&self) -> Result<usize> {
+        let conn = self.conn();
+        let affected = conn.execute("DELETE FROM conversations", [])?;
+        Ok(affected)
+    }
+
+    pub fn compact_conversation(
+        &self,
+        id: &str,
+        summary: &str,
+        keep_recent: usize,
+        expected_version: Option<i64>,
+    ) -> Result<CompactOutcome> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let Some(existing) = read_conversation_tx(&tx, id)? else {
+            return Ok(CompactOutcome::NotFound);
+        };
+        if let Some(exp) = expected_version
+            && exp != existing.version
+        {
+            return Ok(CompactOutcome::VersionConflict { current: existing });
+        }
+        let keep = keep_recent.min(existing.messages.len());
+        if existing.messages.len() <= keep {
+            return Ok(CompactOutcome::NothingToCompact);
+        }
+        let split_at = existing.messages.len() - keep;
+        let compacted_now = split_at;
+        let tail = existing.messages[split_at..].to_vec();
+        let now = Utc::now().timestamp_millis();
+
+        let mut next_messages = Vec::with_capacity(1 + tail.len());
+        next_messages.push(StoredMessage {
+            role: "system".into(),
+            content: format!("[Compacted conversation summary]\n{}", summary.trim()),
+            images: Vec::new(),
+            metadata: Some(serde_json::json!({
+                "compaction_summary": true,
+                "compacted_turns": compacted_now,
+            })),
+            created_at: now,
+        });
+        next_messages.extend(tail);
+
+        let next_version = existing.version.saturating_add(1);
+        let total_compacted = existing.compacted_count.saturating_add(compacted_now);
+        tx.execute(
+            "UPDATE conversations
+             SET compaction_summary = ?2, compacted_count = ?3, version = ?4, updated_at = ?5
+             WHERE id = ?1",
+            params![id, summary.trim(), total_compacted as i64, next_version, now],
+        )?;
+        tx.execute(
+            "DELETE FROM conversation_messages WHERE conversation_id = ?1",
+            params![id],
+        )?;
+        for (seq, msg) in next_messages.iter().enumerate() {
+            let images_json = if msg.images.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string(&msg.images)?)
+            };
+            let metadata_json = msg
+                .metadata
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            tx.execute(
+                "INSERT INTO conversation_messages (
+                     conversation_id, seq, role, content, images_json, metadata_json, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    id,
+                    seq as i64,
+                    msg.role,
+                    msg.content,
+                    images_json,
+                    metadata_json,
+                    if msg.created_at > 0 { msg.created_at } else { now },
+                ],
+            )?;
+        }
+
+        let updated = read_conversation_tx(&tx, id)?
+            .ok_or_else(|| anyhow::anyhow!("conversation disappeared during compaction"))?;
+        tx.commit()?;
+        Ok(CompactOutcome::Compacted(updated))
+    }
+}
+
+fn load_conversation_messages(conn: &Connection, id: &str) -> Result<Vec<StoredMessage>> {
+    let mut stmt = conn.prepare(
+        "SELECT role, content, images_json, metadata_json, created_at
+         FROM conversation_messages
+         WHERE conversation_id = ?1
+         ORDER BY seq ASC",
+    )?;
+    let rows = stmt.query_map(params![id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, i64>(4)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (role, content, images_json, metadata_json, created_at) = row?;
+        let images = images_json
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .unwrap_or_default();
+        let metadata = metadata_json.and_then(|s| serde_json::from_str(&s).ok());
+        out.push(StoredMessage {
+            role,
+            content,
+            images,
+            metadata,
+            created_at,
+        });
+    }
+    Ok(out)
+}
+
+fn read_conversation_tx(conn: &Connection, id: &str) -> Result<Option<StoredConversation>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, title, title_edited, pinned, meta_json, compaction_summary, compacted_count, version, created_at, updated_at
+         FROM conversations
+         WHERE id = ?1",
+    )?;
+    let mut rows = stmt.query(params![id])?;
+    let Some(r) = rows.next()? else {
+        return Ok(None);
+    };
+    let cid: String = r.get(0)?;
+    let title: String = r.get(1)?;
+    let title_edited: i64 = r.get(2)?;
+    let pinned: i64 = r.get(3)?;
+    let meta_json: Option<String> = r.get(4)?;
+    let compaction_summary: Option<String> = r.get(5)?;
+    let compacted_count: i64 = r.get(6)?;
+    let version: i64 = r.get(7)?;
+    let created_at: i64 = r.get(8)?;
+    let updated_at: i64 = r.get(9)?;
+    let messages = load_conversation_messages(conn, &cid)?;
+    Ok(Some(StoredConversation {
+        id: cid,
+        title,
+        title_edited: title_edited != 0,
+        pinned: pinned != 0,
+        meta: meta_json.and_then(|s| serde_json::from_str(&s).ok()),
+        compaction_summary,
+        compacted_count: usize::try_from(compacted_count).unwrap_or(0),
+        version,
+        created_at,
+        updated_at,
+        messages,
+    }))
 }
 
 fn read_model_roles(conn: &Connection) -> Result<HashMap<String, String>> {
@@ -770,5 +1226,249 @@ mod tests {
         assert_eq!(store.peer_endpoints(&id).unwrap().len(), 1);
         store.clear_peer_endpoints(&id).unwrap();
         assert!(store.peer_endpoints(&id).unwrap().is_empty());
+    }
+
+    fn sample_conv(id: &str, msgs: Vec<(&str, &str)>) -> StoredConversation {
+        StoredConversation {
+            id: id.into(),
+            title: format!("Chat {id}"),
+            title_edited: false,
+            pinned: false,
+            meta: Some(serde_json::json!({"model": "qwen", "runMode": "direct"})),
+            compaction_summary: None,
+            compacted_count: 0,
+            version: 1,
+            created_at: 1000,
+            updated_at: 2000,
+            messages: msgs
+                .into_iter()
+                .enumerate()
+                .map(|(i, (role, content))| StoredMessage {
+                    role: role.into(),
+                    content: content.into(),
+                    images: Vec::new(),
+                    metadata: Some(serde_json::json!({"turn": i})),
+                    created_at: 1000 + i as i64,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn conversation_create_retrieve_and_message_ordering() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store.db")).unwrap();
+        let conv = sample_conv(
+            "c1",
+            vec![
+                ("user", "first"),
+                ("assistant", "second"),
+                ("user", "third"),
+                ("assistant", "fourth"),
+            ],
+        );
+        let UpsertOutcome::Saved(saved) = store.upsert_conversation(&conv, None).unwrap() else {
+            panic!("expected saved");
+        };
+        assert_eq!(saved.version, 1);
+        assert_eq!(saved.messages.len(), 4);
+
+        let loaded = store.get_conversation("c1").unwrap().unwrap();
+        let contents: Vec<&str> = loaded.messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(contents, vec!["first", "second", "third", "fourth"]);
+    }
+
+    #[test]
+    fn conversation_updates_version_conflicts_and_deletion_cascade() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store.db")).unwrap();
+        let mut conv = sample_conv("c2", vec![("user", "hi")]);
+        let UpsertOutcome::Saved(saved1) = store.upsert_conversation(&conv, None).unwrap() else {
+            panic!("expected saved");
+        };
+        assert_eq!(saved1.version, 1);
+
+        conv.title = "Updated".into();
+        conv.title_edited = true;
+        conv.messages.push(StoredMessage {
+            role: "assistant".into(),
+            content: "hello".into(),
+            images: Vec::new(),
+            metadata: None,
+            created_at: 1005,
+        });
+        let UpsertOutcome::Saved(saved2) = store.upsert_conversation(&conv, Some(1)).unwrap() else {
+            panic!("expected saved v2");
+        };
+        assert_eq!(saved2.version, 2);
+        assert_eq!(saved2.title, "Updated");
+
+        // Stale expected_version=1 must yield VersionConflict without overwriting v2.
+        let conflict = store.upsert_conversation(&conv, Some(1)).unwrap();
+        assert!(matches!(conflict, UpsertOutcome::VersionConflict { current } if current.version == 2));
+
+        assert!(store.delete_conversation("c2").unwrap());
+        assert!(store.get_conversation("c2").unwrap().is_none());
+        let orphan_msgs: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM conversation_messages WHERE conversation_id = 'c2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphan_msgs, 0);
+    }
+
+    #[test]
+    fn conversation_persists_across_store_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        {
+            let store = Store::open(&path).unwrap();
+            let conv = sample_conv("persist-1", vec![("user", "remember me")]);
+            store.upsert_conversation(&conv, None).unwrap();
+        }
+        let reopened = Store::open(&path).unwrap();
+        let list = reopened.list_conversations().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "persist-1");
+        assert_eq!(list[0].messages[0].content, "remember me");
+    }
+
+    #[test]
+    fn schema_migration_from_legacy_db_is_idempotent_and_preserves_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE nodes (
+                    node_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    os TEXT NOT NULL,
+                    arch TEXT NOT NULL,
+                    trust INTEGER NOT NULL DEFAULT 0,
+                    online INTEGER NOT NULL DEFAULT 1,
+                    last_seen INTEGER NOT NULL,
+                    hardware TEXT
+                );
+                INSERT INTO nodes (node_id, name, os, arch, trust, online, last_seen)
+                VALUES ('abc', 'legacy-node', 'linux', 'x86_64', 1, 1, 42);",
+            )
+            .unwrap();
+        }
+        let store1 = Store::open(&path).unwrap();
+        assert_eq!(store1.schema_version().unwrap(), 2);
+        let name: String = store1
+            .conn()
+            .query_row("SELECT name FROM nodes WHERE node_id = 'abc'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(name, "legacy-node");
+        drop(store1);
+
+        // Re-opening runs migrations idempotently without errors or duplicate rows.
+        let store2 = Store::open(&path).unwrap();
+        assert_eq!(store2.schema_version().unwrap(), 2);
+        let mig_count: i64 = store2
+            .conn()
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mig_count, 2);
+    }
+
+    #[test]
+    fn failed_migration_rolls_back_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mig_fail.db");
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 2);
+
+        let bad_migrations = [Migration {
+            version: 3,
+            name: "broken_migration",
+            sql: "CREATE TABLE tmp_should_rollback (id INTEGER PRIMARY KEY); INVALID SQL SYNTAX HERE;",
+        }];
+        {
+            let mut conn = store.conn();
+            assert!(apply_migrations(&mut conn, &bad_migrations).is_err());
+        }
+        assert_eq!(store.schema_version().unwrap(), 2);
+        let table_exists: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='tmp_should_rollback'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(table_exists, 0);
+    }
+
+    #[test]
+    fn concurrent_conversation_updates_do_not_corrupt_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("concurrent.db")).unwrap());
+        store
+            .upsert_conversation(&sample_conv("shared", vec![("user", "init")]), None)
+            .unwrap();
+
+        let mut handles = Vec::new();
+        for worker in 0..8 {
+            let store_c = Arc::clone(&store);
+            handles.push(std::thread::spawn(move || {
+                for step in 0..5 {
+                    let mut conv = store_c.get_conversation("shared").unwrap().unwrap();
+                    conv.messages.push(StoredMessage {
+                        role: "user".into(),
+                        content: format!("w{worker}-s{step}"),
+                        images: Vec::new(),
+                        metadata: None,
+                        created_at: 2000 + step,
+                    });
+                    conv.updated_at += 1;
+                    let _ = store_c.upsert_conversation(&conv, Some(conv.version)).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_conv = store.get_conversation("shared").unwrap().unwrap();
+        assert!(final_conv.version >= 2);
+        assert!(!final_conv.messages.is_empty());
+    }
+
+    #[test]
+    fn compact_conversation_summarizes_older_turns_and_keeps_recent() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("compact.db")).unwrap();
+        let conv = sample_conv(
+            "cmp",
+            vec![
+                ("user", "m1"),
+                ("assistant", "m2"),
+                ("user", "m3"),
+                ("assistant", "m4"),
+                ("user", "m5"),
+                ("assistant", "m6"),
+            ],
+        );
+        store.upsert_conversation(&conv, None).unwrap();
+
+        let CompactOutcome::Compacted(after) = store
+            .compact_conversation("cmp", "Earlier work covered m1-m4.", 2, Some(1))
+            .unwrap()
+        else {
+            panic!("expected compacted outcome");
+        };
+        assert_eq!(after.version, 2);
+        assert_eq!(after.compacted_count, 4);
+        assert_eq!(after.compaction_summary.as_deref(), Some("Earlier work covered m1-m4."));
+        assert_eq!(after.messages.len(), 3);
+        assert_eq!(after.messages[0].role, "system");
+        assert!(after.messages[0].content.contains("Earlier work covered m1-m4."));
+        assert_eq!(after.messages[1].content, "m5");
+        assert_eq!(after.messages[2].content, "m6");
     }
 }

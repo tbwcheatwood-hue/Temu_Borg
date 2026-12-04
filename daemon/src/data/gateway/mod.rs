@@ -30,7 +30,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router as AxumRouter;
 use futures_util::StreamExt;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -39,6 +39,7 @@ use tower_http::trace::TraceLayer;
 
 #[path = "../orch_http.rs"]
 mod orch_http;
+pub mod conversations;
 pub mod inference;
 pub mod node_api;
 pub mod nodes;
@@ -108,6 +109,7 @@ pub struct GatewayState {
     pub ide_snapshots: Arc<crate::ide::patch::IdeSnapshotStore>,
     pub ide_allow_remote: bool,
     pub tool_approvals: Arc<crate::tools::approval::ToolApprovalGate>,
+    pub compacting_conversations: Arc<Mutex<HashSet<String>>>,
 }
 
 /// Optional llama.cpp process. Absent binaries leave this idle.
@@ -262,6 +264,23 @@ pub fn app(state: GatewayState) -> AxumRouter {
     let pipelines_router: AxumRouter<GatewayState> = AxumRouter::new()
         .route("/api/mcp/approvals/{approval_id}", post(nodes::resolve_mcp_approval))
         .route("/api/agent/approvals/{approval_id}", post(crate::data::agent::resolve_approval))
+        .route(
+            "/api/conversations",
+            get(conversations::list_conversations)
+                .post(conversations::create_conversation)
+                .delete(conversations::clear_conversations),
+        )
+        .route(
+            "/api/conversations/{id}",
+            get(conversations::get_conversation)
+                .put(conversations::put_conversation)
+                .delete(conversations::delete_conversation),
+        )
+        .route(
+            "/api/conversations/{id}/compact",
+            post(conversations::compact_conversation),
+        )
+        .route("/api/context/budget", get(conversations::context_budget))
         .route("/api/pipelines/presets", get(nodes::pipeline_presets))
         .route("/api/pipelines/preflight", post(nodes::pipeline_preflight))
         .route("/api/pipelines/run", post(nodes::pipeline_run))

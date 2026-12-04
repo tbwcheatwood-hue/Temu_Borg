@@ -189,6 +189,15 @@ impl VramBroker {
             .unwrap_or_default()
     }
 
+    pub fn total_active_requests(&self) -> usize {
+        self.active_requests
+            .read()
+            .unwrap()
+            .values()
+            .map(|c| c.load(Ordering::SeqCst) as usize)
+            .sum()
+    }
+
     pub fn is_model_pinned(&self, node_id: NodeId, model: &str) -> bool {
         self.pinned_models
             .read()

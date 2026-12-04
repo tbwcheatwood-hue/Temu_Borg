@@ -7,8 +7,10 @@ import { MarkdownMessage } from "./MarkdownMessage";
 import { DiffCardGroup } from "./DiffCard";
 import { ToolCard } from "./ToolCard";
 import { TelemetryFooter } from "./TelemetryFooter";
+import { ContextMeter } from "./ContextMeter";
 import { ContextAutocomplete, type AutocompleteAction } from "./ContextAutocomplete";
 import { buildContextPayload, type ContextAttachment } from "../lib/context";
+import { estimateAttachmentsTokens, estimateMessagesTokens, estimateTokens } from "../lib/tokens";
 import { parseDetectedChanges } from "../lib/diffParser";
 import { parseThinking } from "../lib/thinking";
 import { useWorkspace } from "../lib/store";
@@ -19,6 +21,7 @@ import {
   agentCompletion,
   chatCompletion,
   getApiKey,
+  getContextBudget,
   health,
   listModels,
   listOllamaModels,
@@ -26,6 +29,7 @@ import {
   submitTask,
   cancelTask,
   type AgentEvent,
+  type ContextBudgetResponse,
   type DiffDecisionRecord,
   type ModelInfo,
   type ResponseTelemetry,
@@ -138,6 +142,7 @@ export function AssistantPanel() {
   const [ollamaModels, setOllamaModels] = useState<string[]>([]);
   const [toolCards, setToolCards] = useState<ToolCardItem[]>([]);
   const [liveTelemetry, setLiveTelemetry] = useState<ResponseTelemetry | null>(null);
+  const [contextBudget, setContextBudget] = useState<ContextBudgetResponse | null>(null);
   const localId = useRef("");
   const sessionIdRef = useRef<string>(crypto.randomUUID());
   const chatAbort = useRef<AbortController | null>(null);
@@ -224,6 +229,25 @@ export function AssistantPanel() {
       setModel(ollamaModels[0]);
     }
   }, [backend, ollamaModels, model]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const targetModel = model === AUTO_MODEL ? undefined : model;
+    const pullBudget = async () => {
+      try {
+        const next = await getContextBudget(targetModel);
+        if (!cancelled) setContextBudget(next);
+      } catch {
+        if (!cancelled) setContextBudget(null);
+      }
+    };
+    void pullBudget();
+    const timer = window.setInterval(() => void pullBudget(), 5_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [model, messages.length, busy]);
 
   useEffect(() => {
     if (!drawerOpen) return;
@@ -868,6 +892,18 @@ export function AssistantPanel() {
         >
           + New
         </button>
+        <span
+          className={`pill px-1.5 py-0 text-[9px] shrink-0 ${
+            chats.syncStatus === "conflict"
+              ? "border-amber-500/40 text-amber-300"
+              : chats.syncStatus === "offline"
+                ? "text-muted"
+                : "text-emerald-300 border-emerald-500/30"
+          }`}
+          title={chats.syncError || `Conversation storage: ${chats.syncStatus}`}
+        >
+          {chats.syncStatus === "online" ? "sqlite" : chats.syncStatus}
+        </span>
         <button
           type="button"
           onClick={() => setOptionsOpen((v) => !v)}
@@ -988,12 +1024,16 @@ export function AssistantPanel() {
             <div
               key={`${message.role}-${index}`}
               className={`rounded-md border px-2.5 py-2 ${
-                isUser
-                  ? "border-border bg-raised/50 ml-3"
-                  : "border-border/70 bg-bg/40"
+                message.isCompactionSummary
+                  ? "border-accent/40 bg-accent/5"
+                  : isUser
+                    ? "border-border bg-raised/50 ml-3"
+                    : "border-border/70 bg-bg/40"
               }`}
             >
-              <div className="text-[10px] uppercase tracking-wide text-muted mb-1">{message.role}</div>
+              <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wide text-muted mb-1">
+                <span>{message.isCompactionSummary ? "compacted history" : message.role}</span>
+              </div>
               {isUser && message.attachments && message.attachments.length > 0 && (
                 <div className="flex flex-wrap gap-1 mb-1.5">
                   {message.attachments.map((att, attIdx) => (
@@ -1196,6 +1236,34 @@ export function AssistantPanel() {
           </div>
         )}
         {error && <div className="text-xs text-red-400 break-words">error: {error}</div>}
+        <ContextMeter
+          historyTokens={estimateMessagesTokens(messages)}
+          attachmentTokens={estimateAttachmentsTokens(
+            autoAttachActive &&
+              activeFile &&
+              !attachments.some((item) => (item.kind === "file" || item.kind === "active") && item.path === activeFile.path)
+              ? [{ id: `active:${activeFile.path}`, kind: "active", path: activeFile.path, name: activeFile.name }, ...attachments]
+              : attachments,
+            openFiles,
+            editorSelection,
+            getActiveTerminalContext(),
+          )}
+          draftTokens={estimateTokens(prompt)}
+          modelLimit={
+            models.find((m) => m.id === model)?.context_window ??
+            contextBudget?.model_context_limit ??
+            null
+          }
+          budget={contextBudget}
+          compactedCount={chats.active?.compactedCount ?? 0}
+          messageCount={messages.length}
+          compacting={chats.compactingId === chats.active?.id}
+          disabled={busy || !chats.active}
+          onCompact={async () => {
+            if (!chats.active) return;
+            await chats.compact(chats.active.id, model === AUTO_MODEL ? undefined : model);
+          }}
+        />
         <div className="flex gap-1.5 items-end">
           <textarea
             ref={promptRef}

@@ -184,6 +184,7 @@ async fn spawn_test_node(
         ide_snapshots: Arc::new(lm_swarm_daemon::ide::patch::IdeSnapshotStore::new()),
         ide_allow_remote: false,
         tool_approvals: Arc::new(lm_swarm_daemon::tools::approval::ToolApprovalGate::new()),
+        compacting_conversations: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         swarm,
     };
 
