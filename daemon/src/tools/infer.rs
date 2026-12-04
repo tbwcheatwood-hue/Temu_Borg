@@ -517,4 +517,59 @@ mod tests {
         assert!(!loopback_base("http://example.com"));
         assert!(!loopback_base("http://127.0.0.1:9@evil.example/v1"));
     }
+
+    #[tokio::test]
+    async fn swarm_gateway_signs_requests_and_sets_local_only_header() {
+        let nonces = std::sync::Arc::new(crate::auth::NonceCache::default());
+        let nonces_srv = std::sync::Arc::clone(&nonces);
+        let ident = crate::identity::NodeIdentity::generate("signer".into()).unwrap();
+        let node_client = std::sync::Arc::new(crate::control::swarm_broker::NodeClient::new(
+            ident.signing_key().unwrap(),
+            ident.id(),
+            ident.public_key_hex(),
+            Duration::from_secs(5),
+        ));
+
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                let nonces = std::sync::Arc::clone(&nonces_srv);
+                async move {
+                    let local_only = headers
+                        .get("x-swarm-local-only")
+                        .and_then(|v| v.to_str().ok());
+                    assert_eq!(local_only, Some("1"));
+                    let auth = crate::auth::NodeRequestAuth::parse(&headers).unwrap();
+                    auth.verify("POST", "/v1/chat/completions", &body, &nonces)
+                        .unwrap();
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"signed-ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = reqwest::Client::new();
+        let turn = complete(
+            &client,
+            &InferKind::SwarmGateway {
+                base: format!("http://{addr}"),
+                node_client,
+            },
+            "qwen-test",
+            &[json!({"role":"user","content":"ping"})],
+            None,
+            Duration::from_secs(10),
+            None,
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(turn.content, "signed-ok");
+    }
 }
