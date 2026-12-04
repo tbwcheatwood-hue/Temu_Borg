@@ -347,9 +347,13 @@ fn bearer(req: &Request) -> Option<&str> {
         .map(str::trim)
 }
 
+/// Marker request extension inserted after Ed25519 signature + trust verification passes.
+#[derive(Clone, Copy, Debug)]
+pub struct VerifiedPeerNode(pub crate::identity::NodeId);
+
 /// Verify either Bearer key or Ed25519 signed node request headers from a trusted peer.
 async fn verify_signed_node_request(state: &GatewayState, req: Request) -> Result<Request, Box<Response>> {
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
     let bytes = axum::body::to_bytes(body, state.max_body_bytes)
         .await
         .map_err(|_| Box::new(api_error(StatusCode::PAYLOAD_TOO_LARGE, "body too large or unreadable")))?;
@@ -363,6 +367,7 @@ async fn verify_signed_node_request(state: &GatewayState, req: Request) -> Resul
             format!("node {} is not trusted by this node", auth.node_id),
         )));
     }
+    parts.extensions.insert(VerifiedPeerNode(auth.node_id));
     Ok(Request::from_parts(parts, Body::from(bytes)))
 }
 
@@ -597,6 +602,36 @@ async fn telemetry_socket(
     }
 }
 
+fn resolve_advertised_endpoint(state: &GatewayState) -> Option<String> {
+    let bind_addr = state.swarm.config().gateway.bind_addr;
+    let port = bind_addr.port();
+    if port == 0 {
+        return None;
+    }
+    let reachable = crate::discovery::local_reachable_addresses();
+    if let Some(ts_ip) = reachable
+        .tailscale_ips
+        .first()
+        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+    {
+        return Some(crate::discovery::format_http_origin(ts_ip, port));
+    }
+    if !bind_addr.ip().is_unspecified() && !bind_addr.ip().is_loopback() {
+        return Some(crate::discovery::format_http_origin(bind_addr.ip(), port));
+    }
+    if let Some(lan_ip) = reachable
+        .lan_ips
+        .first()
+        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+    {
+        return Some(crate::discovery::format_http_origin(lan_ip, port));
+    }
+    if !bind_addr.ip().is_unspecified() {
+        return Some(crate::discovery::format_http_origin(bind_addr.ip(), port));
+    }
+    None
+}
+
 async fn node_identity(State(state): State<GatewayState>) -> Response {
     let Some(beacon) = (state.beacon)() else {
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "node identity is not available");
@@ -605,34 +640,95 @@ async fn node_identity(State(state): State<GatewayState>) -> Response {
     let identity = state.swarm.identity();
     let info = state.swarm.node_info(&identity);
     let (total_mb, used_mb, free_mb) = info.as_ref().map(|n| n.vram_mb()).unwrap_or((0, 0, 0));
-    let loaded_models = state
-        .swarm
-        .registry()
-        .read()
-        .unwrap()
-        .loaded_models_on(&identity);
-    let backend_status = if state.lms.is_installed().await {
+    let (loaded_models, models_json, tool_calling_count) = {
+        let reg_arc = state.swarm.registry();
+        let reg = reg_arc.read().unwrap();
+        let loaded = reg.loaded_models_on(&identity);
+        let all_on_node = reg.models_on_node(&identity);
+        let mut tc_count = 0usize;
+        let models_json: Vec<serde_json::Value> = all_on_node
+            .iter()
+            .map(|m| {
+                if m.capabilities.tool_calling == Some(true) {
+                    tc_count += 1;
+                }
+                serde_json::json!({
+                    "id": m.id,
+                    "loaded": m.load_state == crate::registry::LoadState::Loaded,
+                    "tool_calling": m.capabilities.tool_calling,
+                    "context_window": m.context_window,
+                    "memory_requirement_bytes": m.memory_requirement_bytes,
+                    "quantization": m.quantization.to_string(),
+                })
+            })
+            .collect();
+        (loaded, models_json, tc_count)
+    };
+    let backend_installed = tokio::time::timeout(Duration::from_millis(500), state.lms.is_installed())
+        .await
+        .unwrap_or(false);
+    let backend_status = if backend_installed {
         "online"
     } else {
         "unavailable"
     };
     let mcp_tools = state.mcp_router.local_tools();
+    let tailscale_ipv4 = info.as_ref().and_then(|n| n.tailscale_ip.clone());
+    let tailscale_ipv6 = crate::discovery::tailscale::detect_local_tailscale_ipv6();
+    let advertised_endpoint = resolve_advertised_endpoint(&state);
+    let gpus: Vec<serde_json::Value> = info
+        .as_ref()
+        .and_then(|n| n.hardware.as_ref())
+        .map(|hw| {
+            hw.gpus
+                .iter()
+                .map(|g| {
+                    let vram_avail = match (g.vram_total_bytes, g.vram_used_bytes) {
+                        (Some(t), Some(u)) => Some(t.saturating_sub(u)),
+                        _ => None,
+                    };
+                    serde_json::json!({
+                        "index": g.index,
+                        "name": g.name,
+                        "vendor": g.vendor.to_string(),
+                        "utilization_percent": g.utilization_percent,
+                        "vram_total_bytes": g.vram_total_bytes,
+                        "vram_used_bytes": g.vram_used_bytes,
+                        "vram_available_bytes": vram_avail,
+                        "temperature_c": g.temperature_c,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     if let Some(obj) = val.as_object_mut() {
         obj.insert(
             "hostname".into(),
             serde_json::json!(info.as_ref().map(|n| n.hostname.clone()).unwrap_or_default()),
         );
         obj.insert("os".into(), serde_json::json!(std::env::consts::OS));
+        obj.insert("arch".into(), serde_json::json!(std::env::consts::ARCH));
         obj.insert(
-            "tailscale_ip".into(),
-            serde_json::json!(info.as_ref().and_then(|n| n.tailscale_ip.clone())),
+            "daemon_version".into(),
+            serde_json::json!(env!("CARGO_PKG_VERSION")),
         );
+        obj.insert(
+            "advertised_endpoint".into(),
+            serde_json::json!(advertised_endpoint),
+        );
+        obj.insert("tailscale_ip".into(), serde_json::json!(tailscale_ipv4));
+        obj.insert("tailscale_ipv4".into(), serde_json::json!(tailscale_ipv4));
+        obj.insert("tailscale_ipv6".into(), serde_json::json!(tailscale_ipv6));
+        obj.insert("gpus".into(), serde_json::json!(gpus));
         obj.insert(
             "vram".into(),
             serde_json::json!({
                 "total_mb": total_mb,
                 "used_mb": used_mb,
                 "free_mb": free_mb,
+                "available_mb": free_mb,
+                "telemetry_available": total_mb > 0,
             }),
         );
         obj.insert(
@@ -648,6 +744,15 @@ async fn node_identity(State(state): State<GatewayState>) -> Response {
             }),
         );
         obj.insert("loaded_models".into(), serde_json::json!(loaded_models));
+        obj.insert("model_details".into(), serde_json::json!(models_json));
+        obj.insert(
+            "model_capabilities".into(),
+            serde_json::json!({
+                "total_models": models_json.len(),
+                "loaded_models": loaded_models.len(),
+                "tool_calling_models": tool_calling_count,
+            }),
+        );
         obj.insert("mcp_tools".into(), serde_json::json!(mcp_tools));
         obj.insert(
             "role_tags".into(),
@@ -714,7 +819,10 @@ async fn health(State(state): State<GatewayState>) -> axum::Json<serde_json::Val
         .read()
         .unwrap()
         .loaded_models_on(&identity);
-    let backend_status = if state.lms.is_installed().await {
+    let backend_installed = tokio::time::timeout(Duration::from_millis(500), state.lms.is_installed())
+        .await
+        .unwrap_or(false);
+    let backend_status = if backend_installed {
         "online"
     } else {
         "unavailable"
@@ -870,5 +978,154 @@ mod tests {
         // Remote IDE opt-in allows private/Tailscale peers & local origins while blocking public origins.
         assert!(check_ide_access(true, Some(ts), Some("http://100.64.0.20:5173"), None).is_ok());
         assert!(check_ide_access(true, Some(lan), Some("https://evil.example"), None).is_err());
+    }
+
+    #[tokio::test]
+    async fn node_identity_endpoint_reports_runtime_fields_without_unspecified_endpoint() {
+        use crate::control::{SchedulingEngine, VramBroker};
+        use crate::hardware::traits::{GpuInfo, GpuVendor, HardwareSnapshot};
+        use crate::identity::NodeIdentity;
+        use crate::lms::MockLmsAdapter;
+        use crate::registry::{LoadState, ModelEntry, ModelRegistry};
+        use crate::store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("id.db")).unwrap());
+        let ident = NodeIdentity::generate("id-node".into()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.gateway.bind_addr = "0.0.0.0:8080".parse().unwrap();
+        cfg.tools.workspace = Some(dir.path().join("ws").display().to_string());
+        cfg.tools.mcp.clear();
+        let mut reg = ModelRegistry::new();
+        let mut m = ModelEntry::new("qwen-local".into(), "qwen-local".into());
+        m.host_node = Some(ident.id());
+        m.load_state = LoadState::Loaded;
+        m.capabilities.tool_calling = Some(true);
+        reg.upsert(m);
+        let reg = Arc::new(std::sync::RwLock::new(reg));
+        let swarm = Arc::new(SwarmControl::new(
+            cfg.clone(),
+            ident.id(),
+            Arc::new(SchedulingEngine::new()),
+            Arc::new(VramBroker::new(cfg.vram.clone())),
+            store.clone(),
+            Arc::clone(&reg),
+        ));
+        swarm.register_self("id-node".into(), std::env::consts::OS.into(), std::env::consts::ARCH.into(), 8080);
+        swarm.update_hardware(
+            ident.id(),
+            HardwareSnapshot {
+                gpus: vec![GpuInfo {
+                    index: 0,
+                    vendor: GpuVendor::Nvidia,
+                    name: Some("RTX 4090".into()),
+                    vram_total_bytes: Some(24 * 1024 * 1024 * 1024),
+                    vram_used_bytes: Some(4 * 1024 * 1024 * 1024),
+                    utilization_percent: Some(37.5),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let node_id = ident.id();
+        let pub_key = ident.public_key_hex();
+        let signing = ident.signing_key().unwrap();
+        let beacon: Arc<dyn Fn() -> Option<Beacon> + Send + Sync> = Arc::new(move || {
+            crate::discovery::build_own_beacon(
+                node_id,
+                pub_key.clone(),
+                "id-node".into(),
+                8080,
+                vec!["qwen-local".into()],
+                Some("nvidia".into()),
+                Some(24 * 1024 * 1024 * 1024),
+                Some(4 * 1024 * 1024 * 1024),
+                0,
+                1234,
+                &signing,
+            )
+            .ok()
+        });
+        let router = Arc::new(crate::data::routing::Router::new(
+            Arc::clone(&swarm),
+            swarm.scheduler(),
+        ));
+        let proxy = Arc::new(ProxyClient::new(Duration::from_secs(5)));
+        let node_client = Arc::new(NodeClient::new(
+            ident.signing_key().unwrap(),
+            ident.id(),
+            ident.public_key_hex(),
+            Duration::from_secs(5),
+        ));
+        let tools = Arc::new(crate::tools::ToolService::bootstrap(&cfg.tools, dir.path()).await);
+        let mcp_router = Arc::new(crate::mcp::distributed::SwarmToolRouter::new(
+            Arc::clone(&swarm),
+            Arc::clone(&tools),
+            Arc::clone(&node_client),
+        ));
+        let pipelines = Arc::new(crate::pipeline::PipelineExecutor::new(
+            Arc::clone(&swarm),
+            Arc::clone(&router),
+            Arc::clone(&proxy),
+            Arc::clone(&node_client),
+            Arc::clone(&mcp_router),
+        ));
+        let state = GatewayState {
+            swarm,
+            router,
+            proxy,
+            node_client,
+            lms: Arc::new(MockLmsAdapter::default()),
+            hardware: Arc::new(crate::hardware::CommonHardwareAdapter::new()),
+            auth: Arc::new(GatewayAuth {
+                enabled: false,
+                api_key: None,
+                admin_key: None,
+            }),
+            max_body_bytes: 1024 * 1024,
+            request_timeout: Duration::from_secs(5),
+            nonces: Arc::new(NonceCache::default()),
+            telemetry: Arc::new(TelemetryHub::new()),
+            tools,
+            mcp_router,
+            pipelines,
+            limiter: Arc::new(RateLimiter::new(0)),
+            probe_limiter: Arc::new(RateLimiter::new(10)),
+            beacon,
+            llama: Arc::new(LlamaRuntime::new(false, LlamaBins { server: None, rpc: None }, 0, None, None)),
+            orchestrator: crate::orchestrator::Orchestrator::new(cfg.orchestrator.clone(), Some(store)),
+            ide_workspace: dir.path().join("ws"),
+            ide_snapshots: Arc::new(crate::ide::patch::IdeSnapshotStore::new()),
+            ide_allow_remote: false,
+            tool_approvals: Arc::new(crate::tools::approval::ToolApprovalGate::new()),
+            compacting_conversations: Arc::new(Mutex::new(HashSet::new())),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router_app = app(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router_app.into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+
+        let body: serde_json::Value = reqwest::get(format!("http://{addr}/api/node/identity"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(body["arch"], std::env::consts::ARCH);
+        assert_eq!(body["daemon_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(body["state"], "online");
+        if let Some(ep) = body["advertised_endpoint"].as_str() {
+            assert!(!ep.contains("0.0.0.0"), "unexpected unspecified endpoint: {ep}");
+        }
+        assert_eq!(body["gpus"].as_array().unwrap().len(), 1);
+        assert_eq!(body["gpus"][0]["utilization_percent"], 37.5);
+        assert_eq!(body["vram"]["telemetry_available"], true);
+        assert_eq!(body["models"], serde_json::json!(["qwen-local"]));
+        assert_eq!(body["model_details"].as_array().unwrap().len(), 1);
+        assert_eq!(body["model_details"][0]["id"], "qwen-local");
+        assert!(body["mcp_tools"].is_array());
+        assert!(crate::discovery::Beacon::from_bytes(&serde_json::to_vec(&body).unwrap()).unwrap().verify());
     }
 }

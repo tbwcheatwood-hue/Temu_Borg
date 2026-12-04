@@ -107,16 +107,33 @@ async fn chat_completions_local_only(
         .to_string();
     let is_stream = req.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
     let self_id = state.swarm.identity();
-    if state.swarm.node_info(&self_id).is_some_and(|n| n.draining) {
+    let self_info = state.swarm.node_info(&self_id);
+    if self_info
+        .as_ref()
+        .is_some_and(|n| n.draining || !n.accepting_workloads || n.suspended)
+    {
         return Err(openai_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "node is draining; refusing new dispatches",
         )
         .into_response());
     }
-    let api_port = state
+    let node_limit = self_info
+        .as_ref()
+        .and_then(|n| n.max_concurrency)
+        .unwrap_or_else(|| state.swarm.scheduler().concurrency_limit());
+    let guard = state
         .swarm
-        .node_info(&self_id)
+        .vram_broker()
+        .try_acquire_request_guard(self_id, model.clone(), node_limit)
+        .ok_or_else(|| {
+            openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "local node concurrency limit reached",
+            )
+            .into_response()
+        })?;
+    let api_port = self_info
         .map(|n| n.api_port)
         .filter(|&p| p != 0)
         .unwrap_or_else(|| state.swarm.config().gateway.bind_addr.port());
@@ -136,8 +153,10 @@ async fn chat_completions_local_only(
         affinity_hit: false,
         warm: true,
     };
-    ensure_loaded(state, &target, &model).await?;
-    let guard = state.swarm.vram_broker().acquire_request_guard(self_id, model);
+    if let Err(resp) = ensure_loaded(state, &target, &model).await {
+        drop(guard);
+        return Err(resp);
+    }
     if is_stream {
         let body = state
             .proxy
@@ -219,15 +238,15 @@ async fn chat_completions_inner(
             exclude_nodes: exclude_nodes.clone(),
             ..Default::default()
         };
-        let target = state
+        let routed = state
             .router
-            .route_with_options(&model, opts)
+            .route_and_reserve(&model, opts)
             .await
             .map_err(|e| {
                 openai_error(StatusCode::INTERNAL_SERVER_ERROR, format!("routing error: {e}")).into_response()
             })?;
 
-        let Some(target) = target else {
+        let Some((target, guard)) = routed else {
             if let Some(resp) = last_err_resp {
                 return Err(resp);
             }
@@ -239,6 +258,7 @@ async fn chat_completions_inner(
         };
 
         if let Err(err_resp) = ensure_loaded(state, &target, &model).await {
+            drop(guard);
             state.swarm.record_failure(target.node_id);
             state.router.clear_affinity_for_node(&target.node_id);
             exclude_nodes.push(target.node_id);
@@ -274,10 +294,6 @@ async fn chat_completions_inner(
             }
         });
 
-        let guard = state
-            .swarm
-            .vram_broker()
-            .acquire_request_guard(target.node_id, model.clone());
         let failover_flag = if attempt > 0 { "true" } else { "false" };
         let aff_flag = if target.affinity_hit { "true" } else { "false" };
         let node_hex = target.node_id.to_hex();
@@ -419,6 +435,7 @@ async fn llama_chat(
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/event-stream")
             .header(header::CACHE_CONTROL, "no-cache")
+            .header("x-accel-buffering", "no")
             .body(body)
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
     } else {
@@ -428,6 +445,7 @@ async fn llama_chat(
 }
 
 pub(super) async fn embeddings(
+    headers: axum::http::HeaderMap,
     State(state): State<GatewayState>,
     axum::extract::Json(mut req): axum::extract::Json<serde_json::Value>,
 ) -> Response {
@@ -445,6 +463,68 @@ pub(super) async fn embeddings(
         None => requested,
     };
     req["model"] = serde_json::json!(model);
+
+    if headers.contains_key("x-swarm-local-only") {
+        let self_id = state.swarm.identity();
+        let self_info = state.swarm.node_info(&self_id);
+        if self_info
+            .as_ref()
+            .is_some_and(|n| n.draining || !n.accepting_workloads || n.suspended)
+        {
+            return openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "node is draining; refusing new dispatches",
+            )
+            .into_response();
+        }
+        let node_limit = self_info
+            .as_ref()
+            .and_then(|n| n.max_concurrency)
+            .unwrap_or_else(|| state.swarm.scheduler().concurrency_limit());
+        let Some(_guard) = state
+            .swarm
+            .vram_broker()
+            .try_acquire_request_guard(self_id, model.clone(), node_limit)
+        else {
+            return openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "local node concurrency limit reached",
+            )
+            .into_response();
+        };
+        let api_port = self_info
+            .map(|n| n.api_port)
+            .filter(|&p| p != 0)
+            .unwrap_or_else(|| state.swarm.config().gateway.bind_addr.port());
+        let api_addr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), api_port);
+        let target = RouteTarget {
+            node_id: self_id,
+            inference_addr: state.swarm.config().node.effective_inference_base(),
+            api_addr,
+            backup_inference_addrs: Vec::new(),
+            backup_api_addrs: Vec::new(),
+            selected_endpoint: Some(api_addr),
+            model: model.clone(),
+            mode: crate::data::routing::RoutingMode::ModelAffinity,
+            score: 1.0,
+            reason: "local-only embeddings proxy".into(),
+            via_gateway: false,
+            affinity_hit: false,
+            warm: true,
+        };
+        if let Err(response) = ensure_loaded(&state, &target, &model).await {
+            return response;
+        }
+        return match state
+            .proxy
+            .embeddings_reporting(&target, &req, state.swarm.as_ref())
+            .await
+        {
+            Ok(value) => axum::Json(value).into_response(),
+            Err(e) => gateway_error(e),
+        };
+    }
+
     if let Some(plan) = state.llama.plan_for(&model, &state.swarm) {
         let argv = match plan.argv.as_ref() {
             Some(argv) => argv.clone(),
@@ -473,8 +553,8 @@ pub(super) async fn embeddings(
             Err(e) => gateway_error(e),
         };
     }
-    let target = match state.router.route(&model).await {
-        Ok(Some(target)) => target,
+    let (target, _guard) = match state.router.route_and_reserve(&model, Default::default()).await {
+        Ok(Some(pair)) => pair,
         Ok(None) => {
             return openai_error(StatusCode::NOT_FOUND, format!("no trusted node has model '{model}'")).into_response()
         }
@@ -483,15 +563,18 @@ pub(super) async fn embeddings(
     if let Err(response) = ensure_loaded(&state, &target, &model).await {
         return response;
     }
-    let _guard = state
-        .swarm
-        .vram_broker()
-        .acquire_request_guard(target.node_id, model.clone());
-    match state
-        .proxy
-        .embeddings_reporting(&target, &req, state.swarm.as_ref())
-        .await
-    {
+    let res = if target.via_gateway {
+        state
+            .proxy
+            .embeddings_via(&target, &req, state.swarm.as_ref(), state.node_client.as_ref())
+            .await
+    } else {
+        state
+            .proxy
+            .embeddings_reporting(&target, &req, state.swarm.as_ref())
+            .await
+    };
+    match res {
         Ok(value) => axum::Json(value).into_response(),
         Err(e) => gateway_error(e),
     }
@@ -547,10 +630,7 @@ pub async fn ensure_loaded(state: &GatewayState, target: &RouteTarget, model: &s
                 // The tick that refreshes load state may be seconds away.
                 let registry = state.swarm.registry();
                 let mut reg = registry.write().unwrap();
-                if let Some(entry) = reg.get_mut(model) {
-                    entry.load_state = LoadState::Loaded;
-                    entry.host_node = Some(target.node_id);
-                }
+                reg.set_load_state(model, target.node_id, LoadState::Loaded);
                 return Ok(());
             }
             Err(e @ BrokerError::Unavailable(_)) if idx + 1 < addrs.len() => {

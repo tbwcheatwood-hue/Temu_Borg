@@ -21,8 +21,8 @@ use crate::link::{DiscoverySource, EndpointTrust};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tracing::{debug, info};
@@ -230,6 +230,52 @@ pub fn detect_local_tailscale_ip() -> Option<String> {
     reachable.tailscale_ips.first().cloned()
 }
 
+/// Detect the local machine's Tailscale IPv6 address (`fd7a:115c:a1e0::/48`)
+/// via local network interfaces without blocking on external subprocesses.
+pub fn detect_local_tailscale_ipv6() -> Option<String> {
+    enumerate_interfaces().into_iter().find_map(|iface| {
+        if !iface.is_up || iface.is_loopback {
+            return None;
+        }
+        match iface.addr {
+            IpAddr::V6(v6) if (u128::from(v6) >> 80) == 0xfd7a_115c_a1e0 => Some(v6.to_string()),
+            _ => None,
+        }
+    })
+}
+
+type TailscaleCacheEntry = (Instant, Vec<TailscaleCandidate>);
+static TAILSCALE_STATUS_CACHE: OnceLock<Mutex<Option<TailscaleCacheEntry>>> = OnceLock::new();
+const TAILSCALE_CACHE_FRESH_TTL: Duration = Duration::from_secs(10);
+const TAILSCALE_CACHE_STALE_FALLBACK_TTL: Duration = Duration::from_secs(60);
+
+async fn poll_tailscale_status_cached() -> Result<Vec<TailscaleCandidate>, PollError> {
+    let cache = TAILSCALE_STATUS_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((ts, ref cached)) = *guard
+        && ts.elapsed() < TAILSCALE_CACHE_FRESH_TTL
+    {
+        return Ok(cached.clone());
+    }
+    match poll_tailscale_status().await {
+        Ok(candidates) => {
+            if let Ok(mut guard) = cache.lock() {
+                *guard = Some((Instant::now(), candidates.clone()));
+            }
+            Ok(candidates)
+        }
+        Err(err) => {
+            if let Ok(guard) = cache.lock()
+                && let Some((ts, ref cached)) = *guard
+                && ts.elapsed() < TAILSCALE_CACHE_STALE_FALLBACK_TTL
+            {
+                return Ok(cached.clone());
+            }
+            Err(err)
+        }
+    }
+}
+
 /// Asynchronous Tailscale IPv4 detection: checks local interfaces first,
 /// falling back to `tailscale ip -4` via `tokio::process::Command` with timeout.
 pub async fn detect_local_tailscale_ip_async() -> Option<String> {
@@ -262,7 +308,7 @@ pub async fn discover_tailscale_peers_once(
     swarm: &Arc<SwarmControl>,
     port: u16,
 ) -> TailscaleDiscoveryResult {
-    let candidates = match poll_tailscale_status().await {
+    let candidates = match poll_tailscale_status_cached().await {
         Ok(c) => c,
         Err(err) => {
             return TailscaleDiscoveryResult {
@@ -288,15 +334,20 @@ pub async fn discover_tailscale_peers_once(
     };
     let local_ifaces = Arc::new(enumerate_interfaces());
     let self_id = swarm.identity();
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES));
     let mut join_set = JoinSet::new();
     for candidate in candidates {
         let ip = IpAddr::V4(candidate.ip);
         if !swarm.subnet_filter().allows_ip(ip) {
             continue;
         }
+        let Ok(permit) = sem.clone().acquire_owned().await else {
+            break;
+        };
         let client = client.clone();
         let ifaces = Arc::clone(&local_ifaces);
         join_set.spawn(async move {
+            let _permit = permit;
             let peer = probe_candidate(&client, &candidate, port, self_id, &ifaces).await;
             (candidate, peer)
         });

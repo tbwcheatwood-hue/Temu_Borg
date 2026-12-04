@@ -14,13 +14,15 @@ use crate::tools::registry::ToolSafety;
 use crate::tools::ToolService;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 pub const DEFAULT_MCP_TIMEOUT_MS: u64 = 30_000;
+pub const MAX_MCP_TIMEOUT_MS: u64 = 180_000;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 32_768;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,14 +218,43 @@ struct PendingApproval {
 struct ApprovedGrant {
     tool: String,
     node_id: String,
+    args_digest: String,
     expires_at: Instant,
 }
 
 const APPROVAL_GRANT_TTL: Duration = Duration::from_secs(300);
 
+fn canonicalize_value(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let ordered: BTreeMap<String, Value> = map
+                .iter()
+                .map(|(k, v)| (k.clone(), canonicalize_value(v)))
+                .collect();
+            let mut out = serde_json::Map::new();
+            for (k, v) in ordered {
+                out.insert(k, v);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_value).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Deterministic SHA-256 digest over canonicalized JSON arguments.
+pub fn canonical_args_digest(args: &Value) -> String {
+    let canonical = canonicalize_value(args);
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    hex::encode(hasher.finalize())
+}
+
 pub struct ApprovalBroker {
     pending: std::sync::Mutex<HashMap<String, PendingApproval>>,
     approved_grants: std::sync::Mutex<HashMap<String, ApprovedGrant>>,
+    consumed_peer_grants: std::sync::Mutex<HashMap<String, Instant>>,
 }
 
 impl Default for ApprovalBroker {
@@ -237,6 +268,7 @@ impl ApprovalBroker {
         Self {
             pending: std::sync::Mutex::new(HashMap::new()),
             approved_grants: std::sync::Mutex::new(HashMap::new()),
+            consumed_peer_grants: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -286,8 +318,8 @@ impl ApprovalBroker {
         approval_id
     }
 
-    /// Mint a server-side single-use approval grant for trusted internal policy exemptions.
-    pub fn issue_internal_grant(&self, tool: String, node_id: String) -> String {
+    /// Mint a server-side single-use approval grant bound to `(tool, node_id, args)`.
+    pub fn issue_internal_grant(&self, tool: String, node_id: String, args: &Value) -> String {
         let grant_id = uuid::Uuid::new_v4().to_string();
         let mut grants = self.approved_grants.lock().unwrap();
         let now = Instant::now();
@@ -297,6 +329,7 @@ impl ApprovalBroker {
             ApprovedGrant {
                 tool,
                 node_id,
+                args_digest: canonical_args_digest(args),
                 expires_at: now + APPROVAL_GRANT_TTL,
             },
         );
@@ -314,6 +347,7 @@ impl ApprovalBroker {
                     ApprovedGrant {
                         tool: entry.info.tool,
                         node_id: entry.info.node_id,
+                        args_digest: canonical_args_digest(&entry.info.args),
                         expires_at: now + APPROVAL_GRANT_TTL,
                     },
                 );
@@ -327,18 +361,49 @@ impl ApprovalBroker {
         }
     }
 
-    /// Atomically verify and consume a single-use server-approved grant for `(tool, node_id)`.
-    pub fn consume_approved_grant(&self, approval_id: &str, tool: &str, node_id: &str) -> bool {
+    /// Atomically verify and consume a single-use server-approved grant bound to `(tool, node_id, args)`.
+    pub fn consume_approved_grant(
+        &self,
+        approval_id: &str,
+        tool: &str,
+        node_id: &str,
+        args: &Value,
+    ) -> bool {
         let mut grants = self.approved_grants.lock().unwrap();
         let now = Instant::now();
         grants.retain(|_, g| g.expires_at > now);
         let Some(grant) = grants.get(approval_id) else {
             return false;
         };
-        if grant.tool != tool || grant.node_id != node_id || grant.expires_at <= now {
+        let digest = canonical_args_digest(args);
+        if grant.tool != tool
+            || grant.node_id != node_id
+            || grant.args_digest != digest
+            || grant.expires_at <= now
+        {
             return false;
         }
         let _ = grants.remove(approval_id);
+        true
+    }
+
+    /// Record a signed-peer approval grant as single-use so replaying the same `approval_id` fails.
+    pub fn consume_peer_grant_once(&self, approval_id: &str, tool: &str, args: &Value) -> bool {
+        let trimmed = approval_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let digest = canonical_args_digest(args);
+        let key = format!("{trimmed}:{tool}:{digest}");
+        let mut seen = self.consumed_peer_grants.lock().unwrap();
+        let now = Instant::now();
+        seen.retain(|_, exp| *exp > now);
+        // Reject any reuse of `approval_id` even if tool or args were altered.
+        let prefix = format!("{trimmed}:");
+        if seen.keys().any(|k| k.starts_with(&prefix)) {
+            return false;
+        }
+        seen.insert(key, now + APPROVAL_GRANT_TTL);
         true
     }
 
@@ -604,6 +669,23 @@ impl SwarmToolRouter {
         let self_id = self.swarm.identity();
         let self_hex = self_id.to_hex();
         let self_info = self.swarm.node_info(&self_id);
+        if self_info
+            .as_ref()
+            .is_some_and(|n| n.draining || !n.accepting_workloads || n.suspended)
+        {
+            return McpExecuteResult {
+                ok: false,
+                status: "draining".into(),
+                exit_code: 503,
+                output: "node is draining or paused and cannot accept new MCP tool calls".into(),
+                truncated: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                node_id: self_hex,
+                tool: req.tool,
+                permission_tier: PermissionTier::ReadOnly,
+                approval_id: None,
+            };
+        }
         let allowlist = self_info
             .as_ref()
             .map(|n| n.mcp_allowlist.clone())
@@ -674,13 +756,13 @@ impl SwarmToolRouter {
             let local_grant_ok = req
                 .approval_id
                 .as_deref()
-                .is_some_and(|id| self.approvals.consume_approved_grant(id, &tool_def.name, &self_hex));
+                .is_some_and(|id| self.approvals.consume_approved_grant(id, &tool_def.name, &self_hex, &req.args));
             let peer_grant_ok = trusted_signed_peer
                 && req.approved
                 && req
                     .approval_id
                     .as_deref()
-                    .is_some_and(|id| !id.trim().is_empty());
+                    .is_some_and(|id| self.approvals.consume_peer_grant_once(id, &tool_def.name, &req.args));
             if !(local_grant_ok || peer_grant_ok) {
                 let approval_id = self.approvals.create_pending_request(
                     tool_def.name.clone(),
@@ -709,7 +791,7 @@ impl SwarmToolRouter {
         let timeout_ms = req
             .timeout_ms
             .unwrap_or_else(|| self.default_timeout_ms_for_tool(&server))
-            .max(100);
+            .clamp(100, MAX_MCP_TIMEOUT_MS);
         let max_bytes = self.max_output_for_tool(&server);
         let res = self
             .tools
@@ -777,7 +859,7 @@ impl SwarmToolRouter {
             let target_hex = target_id.to_hex();
             let grant_ok = approval_id
                 .as_deref()
-                .is_some_and(|id| self.approvals.consume_approved_grant(id, &tool_name, &target_hex));
+                .is_some_and(|id| self.approvals.consume_approved_grant(id, &tool_name, &target_hex, &args));
             if !grant_ok {
                 let pending_id = self.approvals.create_pending_request(
                     tool_name.clone(),
@@ -1069,6 +1151,70 @@ mod tests {
         assert!(!replay.ok);
         assert_eq!(replay.status, "approval_required");
 
+        // Argument tampering with a valid approved approval_id is rejected and does not consume the grant.
+        let pending_tamper = router
+            .execute_local(
+                McpExecuteRequest {
+                    tool: "write_file".into(),
+                    args: serde_json::json!({"path": "safe.txt", "content": "hello"}),
+                    timeout_ms: None,
+                    approved: false,
+                    approval_id: None,
+                    caller_node_id: None,
+                },
+                false,
+            )
+            .await;
+        let tamper_id = pending_tamper.approval_id.unwrap();
+        assert!(router.approvals.resolve(&tamper_id, true));
+        let tampered = router
+            .execute_local(
+                McpExecuteRequest {
+                    tool: "write_file".into(),
+                    args: serde_json::json!({"path": "pwned.txt", "content": "evil"}),
+                    timeout_ms: None,
+                    approved: false,
+                    approval_id: Some(tamper_id),
+                    caller_node_id: None,
+                },
+                false,
+            )
+            .await;
+        assert!(!tampered.ok);
+        assert_eq!(tampered.status, "approval_required");
+
+        // Replaying a signed-peer approval_id twice on a worker is rejected.
+        let peer_aid = uuid::Uuid::new_v4().to_string();
+        let peer_first = router
+            .execute_local(
+                McpExecuteRequest {
+                    tool: "write_file".into(),
+                    args: serde_json::json!({"path": "peer.txt", "content": "ok"}),
+                    timeout_ms: None,
+                    approved: true,
+                    approval_id: Some(peer_aid.clone()),
+                    caller_node_id: None,
+                },
+                true,
+            )
+            .await;
+        assert!(peer_first.ok, "{}", peer_first.output);
+        let peer_replay = router
+            .execute_local(
+                McpExecuteRequest {
+                    tool: "write_file".into(),
+                    args: serde_json::json!({"path": "peer.txt", "content": "ok"}),
+                    timeout_ms: None,
+                    approved: true,
+                    approval_id: Some(peer_aid),
+                    caller_node_id: None,
+                },
+                true,
+            )
+            .await;
+        assert!(!peer_replay.ok);
+        assert_eq!(peer_replay.status, "approval_required");
+
         // Invalid arguments are rejected before execution against input_schema.
         let bad_args = router
             .execute_local(
@@ -1086,5 +1232,24 @@ mod tests {
         assert!(!bad_args.ok);
         assert_eq!(bad_args.status, "invalid_args");
         assert_eq!(bad_args.exit_code, 400);
+
+        // Draining local node rejects new MCP executions with 503 status.
+        swarm.set_draining(swarm.identity(), true);
+        let drained = router
+            .execute_local(
+                McpExecuteRequest {
+                    tool: "read_file".into(),
+                    args: serde_json::json!({"path": "a.txt"}),
+                    timeout_ms: None,
+                    approved: false,
+                    approval_id: None,
+                    caller_node_id: None,
+                },
+                false,
+            )
+            .await;
+        assert!(!drained.ok);
+        assert_eq!(drained.status, "draining");
+        assert_eq!(drained.exit_code, 503);
     }
 }

@@ -11,12 +11,29 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum InferKind {
     /// Base URL with no `/v1` suffix, for example `http://127.0.0.1:1234`.
     OpenAi { base: String },
+    /// Remote swarm worker gateway URL requiring Ed25519 request signing and `x-swarm-local-only: 1`.
+    SwarmGateway {
+        base: String,
+        node_client: std::sync::Arc<crate::control::swarm_broker::NodeClient>,
+    },
     /// Ollama origin, for example `http://127.0.0.1:11434`.
     Ollama { base: String },
+}
+
+impl std::fmt::Debug for InferKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InferKind::OpenAi { base } => f.debug_struct("OpenAi").field("base", base).finish(),
+            InferKind::SwarmGateway { base, .. } => {
+                f.debug_struct("SwarmGateway").field("base", base).finish()
+            }
+            InferKind::Ollama { base } => f.debug_struct("Ollama").field("base", base).finish(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -54,7 +71,10 @@ pub async fn complete(
 ) -> Result<ModelTurn, String> {
     match kind {
         InferKind::OpenAi { base } => {
-            openai_turn(client, base, model, messages, tools, timeout, temperature, max_tokens, &mut on_delta).await
+            openai_turn(client, base, None, model, messages, tools, timeout, temperature, max_tokens, &mut on_delta).await
+        }
+        InferKind::SwarmGateway { base, node_client } => {
+            openai_turn(client, base, Some(node_client.as_ref()), model, messages, tools, timeout, temperature, max_tokens, &mut on_delta).await
         }
         InferKind::Ollama { base } => {
             ollama_turn(client, base, model, messages, tools, timeout, temperature, max_tokens, &mut on_delta).await
@@ -66,6 +86,7 @@ pub async fn complete(
 async fn openai_turn(
     client: &reqwest::Client,
     base: &str,
+    signer: Option<&crate::control::swarm_broker::NodeClient>,
     model: &str,
     messages: &[Value],
     tools: Option<&[Value]>,
@@ -91,10 +112,20 @@ async fn openai_turn(
     }
     let started = Instant::now();
     let url = format!("{}/v1/chat/completions", base.trim_end_matches('/'));
-    let response = client
+    let body_bytes = serde_json::to_vec(&body).map_err(|e| format!("serialize inference body: {e}"))?;
+    let mut req = client
         .post(&url)
         .timeout(timeout)
-        .json(&body)
+        .header(reqwest::header::CONTENT_TYPE, "application/json");
+    if let Some(nc) = signer {
+        req = req.header("x-swarm-local-only", "1");
+        let sig_headers = nc
+            .sign_headers("POST", "/v1/chat/completions", &body_bytes)
+            .map_err(|e| format!("sign inference request: {e}"))?;
+        req = req.headers(sig_headers);
+    }
+    let response = req
+        .body(body_bytes)
         .send()
         .await
         .map_err(|e| format!("inference request failed: {e}"))?;

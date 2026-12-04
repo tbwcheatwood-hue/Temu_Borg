@@ -169,7 +169,11 @@ pub fn score_endpoint(ep: &PeerEndpoint, pref: RoutePreference) -> f32 {
     if ep.metrics.sample_count > 0 && ep.metrics.quality_tier == LinkQualityTier::Unavailable {
         return 0.0;
     }
-    let cost_adj = network_type_bonus(ep.network_type);
+    let cost_adj = if ep.source == DiscoverySource::Tailscale || crate::discovery::is_tailscale_ip(ep.address) {
+        0.10
+    } else {
+        network_type_bonus(ep.network_type)
+    };
     if ep.metrics.sample_count == 0 {
         return (0.50 + cost_adj).clamp(0.05, 0.99);
     }
@@ -411,5 +415,40 @@ mod tests {
         .unwrap();
         assert_eq!(sel.primary, wifi.socket_addr());
         assert!(sel.switched);
+    }
+
+    #[test]
+    fn prefers_verified_tailscale_endpoint_over_lan_and_fails_over() {
+        let mut ts = verified_ep("100.64.0.10", NetworkType::Virtual, 2.0, Some(900.0), true);
+        ts.source = DiscoverySource::Tailscale;
+        ts.interface = Some("tailscale0".into());
+
+        let lan = verified_ep("192.168.1.10", NetworkType::Ethernet, 2.0, Some(900.0), true);
+
+        let sel = select_best_route(
+            &[lan.clone(), ts.clone()],
+            None,
+            None,
+            RoutePreference::Balanced,
+            &RouteSelectionPolicy::default(),
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(sel.primary, ts.socket_addr());
+        assert_eq!(sel.backups, vec![lan.socket_addr()]);
+
+        // When Tailscale becomes unavailable, fails over to LAN immediately.
+        let ts_down = verified_ep("100.64.0.10", NetworkType::Virtual, 2.0, None, false);
+        let failover = select_best_route(
+            &[ts_down, lan.clone()],
+            Some(ts.socket_addr()),
+            Some(Instant::now() - Duration::from_secs(1)),
+            RoutePreference::Balanced,
+            &RouteSelectionPolicy::default(),
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(failover.primary, lan.socket_addr());
+        assert!(failover.switched);
     }
 }

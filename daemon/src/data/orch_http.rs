@@ -89,6 +89,7 @@ pub async fn maybe_chat(state: &GatewayState, body: &mut serde_json::Value) -> R
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "text/event-stream")
                 .header(header::CACHE_CONTROL, "no-cache")
+                .header("x-accel-buffering", "no")
                 .body(axum::body::Body::from(body))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         ));
@@ -138,10 +139,17 @@ impl Completer for GatewayCompleter {
 
 impl GatewayCompleter {
     async fn complete_text(&self, request: &CompleteRequest) -> Result<CompleteResponse, String> {
-        let target = self
+        let aff_key = format!("wf:{}:{}", request.workflow_id, request.role.as_str());
+        let (target, _guard) = self
             .state
             .router
-            .route(&request.model)
+            .route_and_reserve(
+                &request.model,
+                crate::data::routing::RouteOptions {
+                    affinity_key: Some(aff_key),
+                    ..Default::default()
+                },
+            )
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("no trusted node has model '{}'", request.model))?;
@@ -156,7 +164,18 @@ impl GatewayCompleter {
             "temperature": 0.2,
             "stream": false
         });
-        let value = self.state.proxy.chat_completion(&target, &body).await.map_err(|error| error.to_string())?;
+        let value = if target.via_gateway {
+            self.state
+                .proxy
+                .chat_completion_via(&target, &body, self.state.swarm.as_ref(), self.state.node_client.as_ref())
+                .await
+        } else {
+            self.state
+                .proxy
+                .chat_completion_reporting(&target, &body, self.state.swarm.as_ref())
+                .await
+        }
+        .map_err(|error| error.to_string())?;
         let text = value.pointer("/choices/0/message/content").and_then(|content| content.as_str()).unwrap_or("").to_string();
         if text.is_empty() {
             return Err("model returned an empty completion".into());
@@ -166,7 +185,8 @@ impl GatewayCompleter {
     }
 
     async fn complete_with_tools(&self, request: &CompleteRequest) -> Result<CompleteResponse, String> {
-        let resolved = crate::data::agent::resolve(&self.state, "swarm", &request.model, None)
+        let aff_key = format!("wf:{}:{}", request.workflow_id, request.role.as_str());
+        let resolved = crate::data::agent::resolve_with_affinity(&self.state, "swarm", &request.model, None, Some(&aff_key))
             .await
             .map_err(|response| format!("tool runtime could not route the model: HTTP {}", response.status()))?;
         let child = format!("wf-{}", request.workflow_id.chars().filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-').take(40).collect::<String>());

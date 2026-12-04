@@ -191,6 +191,31 @@ impl Router {
         model: &str,
         opts: RouteOptions,
     ) -> Result<Option<RouteTarget>> {
+        Ok(self
+            .route_internal(model, opts, false)
+            .await?
+            .map(|(target, _)| target))
+    }
+
+    /// Atomically select a node AND acquire its `ActiveRequestGuard` slot in
+    /// one operation so concurrent dispatches cannot exceed `max_concurrency`.
+    pub async fn route_and_reserve(
+        &self,
+        model: &str,
+        opts: RouteOptions,
+    ) -> Result<Option<(RouteTarget, crate::control::vram_broker::ActiveRequestGuard)>> {
+        Ok(self
+            .route_internal(model, opts, true)
+            .await?
+            .and_then(|(target, guard)| guard.map(|g| (target, g))))
+    }
+
+    async fn route_internal(
+        &self,
+        model: &str,
+        opts: RouteOptions,
+        reserve: bool,
+    ) -> Result<Option<(RouteTarget, Option<crate::control::vram_broker::ActiveRequestGuard>)>> {
         let mode = *self.mode.read().unwrap();
         let cfg = self.swarm.config().clone();
         let global_limit = self.scheduling.concurrency_limit();
@@ -201,15 +226,31 @@ impl Router {
             return Ok(None);
         }
 
-        // Helper closure to check whether a node currently has a free concurrency slot.
-        let has_slot = |node_id: &NodeId, queue_depth: u32| -> bool {
-            let node_limit = self
-                .swarm
+        let node_limit_for = |node_id: &NodeId| -> usize {
+            self.swarm
                 .node_info(node_id)
                 .and_then(|n| n.max_concurrency)
-                .unwrap_or(global_limit);
-            node_limit == 0 || (queue_depth as usize) < node_limit
+                .unwrap_or(global_limit)
         };
+
+        let try_take_slot =
+            |node_id: &NodeId| -> (bool, Option<crate::control::vram_broker::ActiveRequestGuard>) {
+                let limit = node_limit_for(node_id);
+                if reserve {
+                    match self.swarm.vram_broker().try_acquire_request_guard(
+                        *node_id,
+                        model.to_string(),
+                        limit,
+                    ) {
+                        Some(guard) => (true, Some(guard)),
+                        None => (false, None),
+                    }
+                } else {
+                    let depth = self.swarm.vram_broker().in_flight_count(*node_id);
+                    let ok = limit == 0 || (depth as usize) < limit;
+                    (ok, None)
+                }
+            };
 
         // 1. Sticky KV-Cache Affinity check.
         if let Some(ref aff_key) = opts.affinity_key
@@ -218,8 +259,12 @@ impl Router {
             && !opts.exclude_nodes.contains(&pinned_id)
             && let Some(pinned_cand) = all_candidates.iter().find(|c| c.node_id == pinned_id)
         {
-            let mut current_depth = self.swarm.vram_broker().in_flight_count(pinned_id);
-            if !has_slot(&pinned_id, current_depth) && opts.allow_cold_wait && !wait_window.is_zero() {
+            let mut acquired = if self.swarm.execution_ready(&pinned_id) {
+                try_take_slot(&pinned_id)
+            } else {
+                (false, None)
+            };
+            if !acquired.0 && opts.allow_cold_wait && !wait_window.is_zero() {
                 let deadline = Instant::now() + wait_window;
                 loop {
                     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -230,18 +275,21 @@ impl Router {
                     let notified = broker.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
-                    current_depth = self.swarm.vram_broker().in_flight_count(pinned_id);
-                    if has_slot(&pinned_id, current_depth) {
+                    acquired = try_take_slot(&pinned_id);
+                    if acquired.0 {
                         break;
                     }
                     let _ = tokio::time::timeout(remaining, notified).await;
-                    current_depth = self.swarm.vram_broker().in_flight_count(pinned_id);
-                    if has_slot(&pinned_id, current_depth) {
+                    if !self.swarm.execution_ready(&pinned_id) {
+                        break;
+                    }
+                    acquired = try_take_slot(&pinned_id);
+                    if acquired.0 {
                         break;
                     }
                 }
             }
-            if self.swarm.execution_ready(&pinned_id) && has_slot(&pinned_id, current_depth) {
+            if acquired.0 && self.swarm.execution_ready(&pinned_id) {
                 let score = self.scheduling.score(pinned_cand);
                 if let Some(target) = self.build_route_target(
                     pinned_cand,
@@ -253,7 +301,7 @@ impl Router {
                     true,
                     pinned_cand.model_loaded,
                 ) {
-                    return Ok(Some(target));
+                    return Ok(Some((target, acquired.1)));
                 }
             }
         }
@@ -302,60 +350,52 @@ impl Router {
 
         // 3. Warm-node first: if warm candidates exist, check if any is free;
         //    if all warm candidates are busy, wait up to `warm_wait_window_ms` before cold failover.
-        let selected: Option<(crate::control::scheduler::NodeScore, NodeCandidate)> =
-            if !warm_candidates.is_empty() {
-                let mut chosen = warm_candidates
-                    .iter()
-                    .find(|(_, c)| has_slot(&c.node_id, self.swarm.vram_broker().in_flight_count(c.node_id)))
-                    .cloned();
-
-                if chosen.is_none() && opts.allow_cold_wait && !wait_window.is_zero() {
-                    let deadline = Instant::now() + wait_window;
-                    loop {
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            break;
-                        }
-                        let broker = self.swarm.vram_broker();
-                        let notified = broker.notified();
-                        tokio::pin!(notified);
-                        notified.as_mut().enable();
-                        chosen = warm_candidates
-                            .iter()
-                            .find(|(_, c)| {
-                                self.swarm.execution_ready(&c.node_id)
-                                    && has_slot(&c.node_id, self.swarm.vram_broker().in_flight_count(c.node_id))
-                            })
-                            .cloned();
-                        if chosen.is_some() {
-                            break;
-                        }
-                        let _ = tokio::time::timeout(remaining, notified).await;
-                        chosen = warm_candidates
-                            .iter()
-                            .find(|(_, c)| {
-                                self.swarm.execution_ready(&c.node_id)
-                                    && has_slot(&c.node_id, self.swarm.vram_broker().in_flight_count(c.node_id))
-                            })
-                            .cloned();
-                        if chosen.is_some() {
-                            break;
-                        }
+        let try_pick_from =
+            |list: &[(crate::control::scheduler::NodeScore, NodeCandidate)], check_ready: bool| {
+                for (score, cand) in list {
+                    if check_ready && !self.swarm.execution_ready(&cand.node_id) {
+                        continue;
+                    }
+                    let (ok, guard) = try_take_slot(&cand.node_id);
+                    if ok {
+                        return Some((score.clone(), cand.clone(), guard));
                     }
                 }
-
-                chosen.or_else(|| {
-                    cold_candidates
-                        .into_iter()
-                        .find(|(_, c)| has_slot(&c.node_id, self.swarm.vram_broker().in_flight_count(c.node_id)))
-                })
-            } else {
-                cold_candidates
-                    .into_iter()
-                    .find(|(_, c)| has_slot(&c.node_id, self.swarm.vram_broker().in_flight_count(c.node_id)))
+                None
             };
 
-        let Some((score, cand)) = selected else {
+        let selected = if !warm_candidates.is_empty() {
+            let mut chosen = try_pick_from(&warm_candidates, false);
+
+            if chosen.is_none() && opts.allow_cold_wait && !wait_window.is_zero() {
+                let deadline = Instant::now() + wait_window;
+                loop {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let broker = self.swarm.vram_broker();
+                    let notified = broker.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    chosen = try_pick_from(&warm_candidates, true);
+                    if chosen.is_some() {
+                        break;
+                    }
+                    let _ = tokio::time::timeout(remaining, notified).await;
+                    chosen = try_pick_from(&warm_candidates, true);
+                    if chosen.is_some() {
+                        break;
+                    }
+                }
+            }
+
+            chosen.or_else(|| try_pick_from(&cold_candidates, true))
+        } else {
+            try_pick_from(&cold_candidates, false)
+        };
+
+        let Some((score, cand, guard)) = selected else {
             return Ok(None);
         };
 
@@ -373,7 +413,7 @@ impl Router {
             false,
             cand.model_loaded,
         );
-        Ok(target)
+        Ok(target.map(|t| (t, guard)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -956,5 +996,47 @@ mod tests {
             "should wake up without sleeping the full wait window: {:?}",
             started.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_route_and_reserve_never_exceeds_node_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (swarm, scheduler) = swarm_with(1234);
+        scheduler.set_concurrency_limit(2);
+        let id = swarm.identity();
+        let mut entry = crate::registry::ModelEntry::new("m-conc".into(), "m-conc".into());
+        entry.host_node = Some(id);
+        swarm.registry().write().unwrap().upsert(entry);
+        let router = Arc::new(Router::new(Arc::clone(&swarm), Arc::clone(&scheduler)));
+
+        let max_observed = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let r = Arc::clone(&router);
+            let s = Arc::clone(&swarm);
+            let max_obs = Arc::clone(&max_observed);
+            handles.push(tokio::spawn(async move {
+                let res = r
+                    .route_and_reserve(
+                        "m-conc",
+                        RouteOptions {
+                            allow_cold_wait: false,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                if let Some((_target, _guard)) = res {
+                    let depth = s.vram_broker().in_flight_count(id) as usize;
+                    max_obs.fetch_max(depth, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert!(max_observed.load(Ordering::SeqCst) <= 2);
+        assert_eq!(swarm.vram_broker().in_flight_count(id), 0);
     }
 }

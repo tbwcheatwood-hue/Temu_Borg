@@ -4,8 +4,11 @@
 //! vendor tooling that is probed at runtime; missing tooling yields `None`.
 
 use crate::hardware::traits::{GpuInfo, GpuVendor, HardwareAdapter, HardwareSnapshot};
+use std::sync::atomic::{AtomicBool, Ordering};
 use sysinfo::System;
 use tracing::warn;
+
+static WARNED_NVIDIA_SMI: AtomicBool = AtomicBool::new(false);
 
 pub struct CommonHardwareAdapter;
 
@@ -25,8 +28,8 @@ impl Default for CommonHardwareAdapter {
 impl HardwareAdapter for CommonHardwareAdapter {
     async fn snapshot(&self) -> HardwareSnapshot {
         // Probing spawns `nvidia-smi` and walks /proc: keep that off the
-        // async worker threads.
-        tokio::task::block_in_place(|| {
+        // async worker threads without requiring multi-thread runtime panic guards.
+        tokio::task::spawn_blocking(|| {
             let mut sys = System::new_all();
             sys.refresh_all();
             let cpu_util = sys.global_cpu_usage();
@@ -46,6 +49,8 @@ impl HardwareAdapter for CommonHardwareAdapter {
                 uptime_seconds: None,
             }
         })
+        .await
+        .unwrap_or_default()
     }
 
     fn name(&self) -> &'static str {
@@ -59,14 +64,6 @@ fn probe_gpus() -> Vec<GpuInfo> {
     let mut out = probe_nvidia_smi();
     #[cfg(target_os = "windows")]
     merge_unnamed(&mut out, probe_windows_cim());
-    #[cfg(target_os = "linux")]
-    {
-        // rocm-smi text is not parsed. A failed or empty NVIDIA probe stays empty
-        // rather than inventing an AMD card from an unparsed listing.
-        let _ = std::process::Command::new("rocm-smi")
-            .args(["--showproductname", "--showmeminfo", "vram", "--showuse", "--showtemp"])
-            .output();
-    }
     #[cfg(target_os = "macos")]
     if out.is_empty() {
         out.extend(probe_macos_gpu());
@@ -84,11 +81,15 @@ fn probe_nvidia_smi() -> Vec<GpuInfo> {
         ])
         .output()
     else {
-        warn!("nvidia-smi not found or not executable; GPU telemetry will be unavailable");
+        if !WARNED_NVIDIA_SMI.swap(true, Ordering::Relaxed) {
+            warn!("nvidia-smi not found or not executable; GPU telemetry will be unavailable");
+        }
         return Vec::new();
     };
     if !output.status.success() {
-        warn!("nvidia-smi exited with status {:?}; GPU telemetry will be unavailable", output.status);
+        if !WARNED_NVIDIA_SMI.swap(true, Ordering::Relaxed) {
+            warn!("nvidia-smi exited with status {:?}; GPU telemetry will be unavailable", output.status);
+        }
         return Vec::new();
     }
     String::from_utf8_lossy(&output.stdout)

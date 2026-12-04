@@ -114,6 +114,9 @@ impl SwarmControl {
     pub fn heartbeat(&self, node_id: NodeId) {
         let mut nodes = self.nodes.write().unwrap();
         if let Some(n) = nodes.get_mut(&node_id) {
+            if n.suspended {
+                return;
+            }
             n.online = true;
             n.last_seen = Instant::now();
             n.last_heartbeat = Instant::now();
@@ -428,8 +431,10 @@ impl SwarmControl {
             if status.tailscale_ip.is_some() {
                 n.tailscale_ip = status.tailscale_ip.clone();
             }
-            n.draining = status.draining;
-            n.accepting_workloads = !status.draining;
+            if status.draining {
+                n.draining = true;
+                n.accepting_workloads = false;
+            }
             n.lock_loaded_model = status.lock_loaded_model;
             if !status.pinned_models.is_empty() {
                 n.pinned_models = status.pinned_models.clone();

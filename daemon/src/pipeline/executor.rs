@@ -6,7 +6,7 @@ use crate::control::SwarmControl;
 use crate::data::routing::{RouteOptions, RouteTarget, Router};
 use crate::data::streaming::ProxyClient;
 use crate::identity::NodeId;
-use crate::mcp::distributed::SwarmToolRouter;
+use crate::mcp::distributed::{PermissionTier, SwarmToolRouter};
 use crate::pipeline::preflight::run_preflight;
 use crate::pipeline::schema::{
     clip_str, PipelineContext, PipelineEvent, PipelineSpec, PipelineStep, StageArtifact, StageSpec,
@@ -14,7 +14,6 @@ use crate::pipeline::schema::{
 };
 use crate::registry::LoadState;
 use async_trait::async_trait;
-use futures_util::future::join_all;
 use futures_util::StreamExt;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -22,6 +21,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinSet;
 
 #[derive(Debug, Clone)]
 pub struct StageCompletionOutput {
@@ -272,7 +272,24 @@ impl PipelineExecutor {
             }),
             tx: tx.clone(),
         });
-        self.runs.write().unwrap().insert(run_id.clone(), Arc::clone(&record));
+        {
+            let mut runs = self.runs.write().unwrap();
+            runs.insert(run_id.clone(), Arc::clone(&record));
+            if runs.len() > 128 {
+                let removable: Vec<String> = runs
+                    .iter()
+                    .filter(|(k, r)| {
+                        k.as_str() != run_id.as_str()
+                            && r.snapshot.read().unwrap().status != "running"
+                    })
+                    .map(|(k, _)| k.clone())
+                    .take(runs.len().saturating_sub(128))
+                    .collect();
+                for key in removable {
+                    runs.remove(&key);
+                }
+            }
+        }
 
         let exec = Arc::clone(self);
         let rid = run_id.clone();
@@ -301,13 +318,26 @@ impl PipelineExecutor {
     fn emit(&self, record: &PipelineRunRecord, event: PipelineEvent) {
         {
             let mut snap = record.snapshot.write().unwrap();
-            snap.events.push(event.clone());
+            let is_token = matches!(event, PipelineEvent::TokenChunk { .. });
+            if !is_token || snap.events.len() < 1024 {
+                if snap.events.len() >= 2048
+                    && let Some(pos) = snap
+                        .events
+                        .iter()
+                        .position(|ev| matches!(ev, PipelineEvent::TokenChunk { .. }))
+                {
+                    snap.events.remove(pos);
+                }
+                if snap.events.len() < 2048 {
+                    snap.events.push(event.clone());
+                }
+            }
         }
         let _ = record.tx.send(event);
     }
 
     async fn execute_run(
-        &self,
+        self: &Arc<Self>,
         run_id: String,
         spec: PipelineSpec,
         record: Arc<PipelineRunRecord>,
@@ -440,46 +470,59 @@ impl PipelineExecutor {
                     }
                 }
                 PipelineStep::Parallel(group) => {
-                    let futs = group.parallel.iter().map(|stage| {
-                        let ctx_clone = ctx.clone();
+                    let mut join_set = JoinSet::new();
+                    let spec_arc = Arc::new(spec.clone());
+                    for stage in &group.parallel {
+                        let exec = Arc::clone(self);
+                        let spec_ref = Arc::clone(&spec_arc);
+                        let stage_owned = stage.clone();
+                        let mut local_ctx = ctx.clone();
                         let rid = run_id.clone();
                         let rec = Arc::clone(&record);
-                        let spec_ref = &spec;
                         let branch_timeout = Duration::from_millis(stage.timeout_ms.max(100).saturating_add(5_000));
-                        async move {
-                            let mut local_ctx = ctx_clone;
+                        join_set.spawn(async move {
+                            let sid = stage_owned.stage_id.clone();
                             let res = match tokio::time::timeout(
                                 branch_timeout,
-                                self.run_single_stage(&rid, spec_ref, stage, 1, &mut local_ctx, &rec),
+                                exec.run_single_stage(&rid, &spec_ref, &stage_owned, 1, &mut local_ctx, &rec),
                             )
                             .await
                             {
                                 Ok(r) => r,
                                 Err(_) => Err(format!(
                                     "parallel branch '{}' timed out after {}ms",
-                                    stage.stage_id,
+                                    sid,
                                     branch_timeout.as_millis()
                                 )),
                             };
-                            (stage.stage_id.clone(), res, local_ctx.tool_outputs)
-                        }
-                    });
-                    let results = join_all(futs).await;
+                            (sid, res, local_ctx.tool_outputs)
+                        });
+                    }
                     let mut any_ok = false;
-                    for (sid, res, tools) in results {
-                        ctx.tool_outputs.extend(tools);
-                        match res {
-                            Ok(art) => {
-                                any_ok = true;
-                                ctx.summaries.push(format!(
-                                    "[{}::{} on {}] {}",
-                                    group.group_id, sid, art.node_name, art.summary
-                                ));
-                                ctx.artifacts.insert(sid, art.clone());
-                                last_artifact = Some(art);
+                    while let Some(joined) = join_set.join_next().await {
+                        match joined {
+                            Ok((sid, res, tools)) => {
+                                ctx.tool_outputs.extend(tools);
+                                match res {
+                                    Ok(art) => {
+                                        any_ok = true;
+                                        ctx.summaries.push(format!(
+                                            "[{}::{} on {}] {}",
+                                            group.group_id, sid, art.node_name, art.summary
+                                        ));
+                                        ctx.artifacts.insert(sid, art.clone());
+                                        last_artifact = Some(art);
+                                    }
+                                    Err(err) => {
+                                        ctx.summaries.push(format!("[{}::{} failed] {}", group.group_id, sid, err));
+                                    }
+                                }
                             }
-                            Err(err) => {
-                                ctx.summaries.push(format!("[{}::{} failed] {}", group.group_id, sid, err));
+                            Err(join_err) => {
+                                ctx.summaries.push(format!(
+                                    "[{} branch panicked] {}",
+                                    group.group_id, join_err
+                                ));
                             }
                         }
                     }
@@ -568,9 +611,9 @@ impl PipelineExecutor {
                 exclude_nodes: excluded.clone(),
                 ..Default::default()
             };
-            let target = self
+            let (target, req_guard) = self
                 .router
-                .route_with_options(&model, opts)
+                .route_and_reserve(&model, opts)
                 .await
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("no eligible node for stage '{}' model '{}'", stage.stage_id, model))?;
@@ -604,10 +647,7 @@ impl PipelineExecutor {
 
             let started = Instant::now();
             let comp_res = {
-                let _req_guard = self
-                    .swarm
-                    .vram_broker()
-                    .acquire_request_guard(target.node_id, model.clone());
+                let _req_guard = req_guard;
 
                 let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel();
                 let rec_ref = record;
@@ -702,7 +742,9 @@ impl PipelineExecutor {
                                 },
                             );
 
-                            let (approved, approval_id) = if tier.requires_approval() && spec.require_approval_for_mutating {
+                            let must_prompt = tier == PermissionTier::Restricted
+                                || (tier.requires_approval() && spec.require_approval_for_mutating);
+                            let (approved, approval_id) = if must_prompt {
                                 let (aid, rx) = self.mcp_router.approvals.request_approval(
                                     resolved_tool.clone(),
                                     target_node.to_hex(),
@@ -728,10 +770,11 @@ impl PipelineExecutor {
                                     .unwrap_or(false);
                                 (ok, ok.then_some(aid))
                             } else if tier.requires_approval() {
-                                let grant = self
-                                    .mcp_router
-                                    .approvals
-                                    .issue_internal_grant(resolved_tool.clone(), target_node.to_hex());
+                                let grant = self.mcp_router.approvals.issue_internal_grant(
+                                    resolved_tool.clone(),
+                                    target_node.to_hex(),
+                                    &args,
+                                );
                                 (true, Some(grant))
                             } else {
                                 (true, None)
@@ -1414,5 +1457,160 @@ mod tests {
         assert!(ok);
         assert!(loop_limit_reached);
         assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn preflight_rejects_zero_max_iterations_and_invalid_loop_target() {
+        let (swarm, _router, mcp_router) = setup_test_swarm(4096).await;
+        let mut spec = crate::pipeline::architect_coder_critic_preset();
+        spec.max_iterations = 0;
+        if let PipelineStep::Stage(ref mut s) = spec.stages[2] {
+            s.loop_back_to = Some("nonexistent-stage".into());
+        }
+        let report = run_preflight(&spec, &swarm, &mcp_router);
+        assert!(!report.ok);
+        assert!(report.missing_capabilities.iter().any(|m| m.kind == "invalid_config"));
+        assert!(report.missing_capabilities.iter().any(|m| m.kind == "invalid_loop_target"));
+    }
+
+    #[tokio::test]
+    async fn critique_loop_with_max_iterations_one_sets_loop_limit_reached_without_retry() {
+        let (swarm, router, mcp_router) = setup_test_swarm(4096).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen_nodes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let completer = Arc::new(MockCompleter {
+            always_revise: true,
+            calls: Arc::clone(&calls),
+            seen_nodes,
+        });
+        let exec = Arc::new(PipelineExecutor::with_completer(
+            Arc::clone(&swarm),
+            router,
+            mcp_router,
+            completer,
+        ));
+        let mut spec = crate::pipeline::architect_coder_critic_preset();
+        spec.max_iterations = 1;
+        if let PipelineStep::Stage(ref mut s) = spec.stages[2] {
+            s.max_iterations = Some(1);
+        }
+        let (_run_id, mut rx) = exec.start_run(spec, "one iteration only".into());
+        let mut finished = None;
+        let mut retries = 0;
+        while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+            match ev {
+                PipelineEvent::LoopRetry { .. } => retries += 1,
+                PipelineEvent::PipelineFinished {
+                    ok,
+                    loop_limit_reached,
+                    ..
+                } => {
+                    finished = Some((ok, loop_limit_reached));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let (ok, loop_limit_reached) = finished.expect("pipeline should finish");
+        assert!(ok);
+        assert!(loop_limit_reached);
+        assert_eq!(retries, 0);
+        // 1 architect + 1 coder + 1 critic = 3 calls
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn parallel_fanout_isolates_branch_panic_and_completes_sibling() {
+        struct PanicBranchCompleter;
+        #[async_trait]
+        impl StageCompleter for PanicBranchCompleter {
+            async fn complete_stage(
+                &self,
+                _target: &RouteTarget,
+                _model: &str,
+                messages: &[Value],
+                _max_tokens: u64,
+                _timeout: Duration,
+                on_chunk: mpsc::UnboundedSender<String>,
+            ) -> Result<StageCompletionOutput, String> {
+                let sys = messages
+                    .first()
+                    .and_then(|m| m.get("content"))
+                    .and_then(|c| c.as_str())
+                    .unwrap_or("");
+                if sys.contains("PANIC_BRANCH") {
+                    panic!("simulated branch panic");
+                }
+                let _ = on_chunk.send("sibling-ok".into());
+                Ok(StageCompletionOutput {
+                    text: "sibling-ok".into(),
+                    tool_calls: Vec::new(),
+                })
+            }
+        }
+
+        let (swarm, router, mcp_router) = setup_test_swarm(4096).await;
+        let exec = Arc::new(PipelineExecutor::with_completer(
+            Arc::clone(&swarm),
+            router,
+            mcp_router,
+            Arc::new(PanicBranchCompleter),
+        ));
+        let spec = PipelineSpec {
+            name: "parallel-panic-isolation".into(),
+            max_iterations: 3,
+            require_approval_for_mutating: true,
+            strict_roles: false,
+            stages: vec![PipelineStep::Parallel(crate::pipeline::schema::ParallelGroup {
+                group_id: "fanout".into(),
+                parallel: vec![
+                    StageSpec {
+                        stage_id: "ok-branch".into(),
+                        role: String::new(),
+                        preferred_model: Some("qwen-coder".into()),
+                        required_mcp_tools: vec![],
+                        required_os: None,
+                        system_prompt: "OK_BRANCH".into(),
+                        input_template: "{{goal}}".into(),
+                        timeout_ms: 5000,
+                        max_tokens: 128,
+                        loop_back_to: None,
+                        max_iterations: None,
+                    },
+                    StageSpec {
+                        stage_id: "panic-branch".into(),
+                        role: String::new(),
+                        preferred_model: Some("qwen-coder".into()),
+                        required_mcp_tools: vec![],
+                        required_os: None,
+                        system_prompt: "PANIC_BRANCH".into(),
+                        input_template: "{{goal}}".into(),
+                        timeout_ms: 5000,
+                        max_tokens: 128,
+                        loop_back_to: None,
+                        max_iterations: None,
+                    },
+                ],
+            })],
+        };
+
+        let (_run_id, mut rx) = exec.start_run(spec, "test panic isolation".into());
+        let mut finished = None;
+        while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+            if let PipelineEvent::PipelineFinished {
+                ok,
+                final_artifact,
+                context,
+                ..
+            } = ev
+            {
+                finished = Some((ok, final_artifact, context));
+                break;
+            }
+        }
+        let (ok, final_artifact, context) = finished.expect("pipeline should recover from branch panic");
+        assert!(ok);
+        assert_eq!(final_artifact.unwrap().output, "sibling-ok");
+        assert!(context.summaries.iter().any(|s| s.contains("branch panicked")));
     }
 }

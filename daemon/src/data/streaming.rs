@@ -78,17 +78,17 @@ impl ProxyClient {
         let mut had_connect_failure = false;
         for (idx, (base, ep_addr)) in attempts.iter().enumerate() {
             let url = format!("{base}{suffix}");
-            let mut req = client
-                .post(&url)
-                .header(reqwest::header::CONTENT_TYPE, "application/json");
-            if target.via_gateway {
-                req = req.header("x-swarm-local-only", "1");
-                if let Some(nc) = node_client
-                    && let Ok(sig_headers) = nc.sign_headers("POST", suffix, &body_bytes)
-                {
-                    req = req.headers(sig_headers);
-                }
+        let mut req = client
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        if target.via_gateway {
+            req = req.header("x-swarm-local-only", "1");
+            if let Some(nc) = node_client
+                && let Ok(sig_headers) = nc.sign_headers("POST", suffix, &body_bytes)
+            {
+                req = req.headers(sig_headers);
             }
+        }
             match req.body(body_bytes.clone()).send().await {
                 Ok(resp) => {
                     if had_connect_failure
@@ -251,25 +251,13 @@ impl ProxyClient {
             return Err(LmsError::ApiError(status.as_u16(), text));
         }
 
-        // Pass the upstream content type through so the client sees
-        // `text/event-stream` exactly as LM Studio declared it.
-        let content_type = resp
+        let _ = resp
             .headers()
-            .get(header::CONTENT_TYPE)
-            .cloned()
-            .unwrap_or_else(|| header::HeaderValue::from_static("text/event-stream"));
+            .get(header::CONTENT_TYPE);
         let upstream = resp
             .bytes_stream()
             .map_err(std::io::Error::other);
-        let mut response = axum::http::Response::new(Body::from_stream(upstream));
-        response
-            .headers_mut()
-            .insert(header::CONTENT_TYPE, content_type);
-        response.headers_mut().insert(
-            header::CACHE_CONTROL,
-            header::HeaderValue::from_static("no-cache"),
-        );
-        Ok(response.into_body())
+        Ok(Body::from_stream(upstream))
     }
 
     /// Forward an embeddings request unchanged and return the upstream JSON.
@@ -279,7 +267,7 @@ impl ProxyClient {
         target: &RouteTarget,
         req: &ChatCompletionRequest,
     ) -> LmsResult<serde_json::Value> {
-        self.embeddings_inner(target, req, None).await
+        self.embeddings_inner(target, req, None, None).await
     }
 
     /// Forward an embeddings request, reporting connect failover outcomes
@@ -290,7 +278,18 @@ impl ProxyClient {
         req: &ChatCompletionRequest,
         swarm: &SwarmControl,
     ) -> LmsResult<serde_json::Value> {
-        self.embeddings_inner(target, req, Some(swarm)).await
+        self.embeddings_inner(target, req, Some(swarm), None).await
+    }
+
+    /// Forward an embeddings request, signing `:8080` gateway hops when `target.via_gateway` is set.
+    pub async fn embeddings_via(
+        &self,
+        target: &RouteTarget,
+        req: &ChatCompletionRequest,
+        swarm: &SwarmControl,
+        node_client: &NodeClient,
+    ) -> LmsResult<serde_json::Value> {
+        self.embeddings_inner(target, req, Some(swarm), Some(node_client)).await
     }
 
     async fn embeddings_inner(
@@ -298,8 +297,9 @@ impl ProxyClient {
         target: &RouteTarget,
         req: &ChatCompletionRequest,
         swarm: Option<&SwarmControl>,
+        node_client: Option<&NodeClient>,
     ) -> LmsResult<serde_json::Value> {
-        let resp = Self::post_with_connect_failover(&self.client, target, "/v1/embeddings", req, swarm, None).await?;
+        let resp = Self::post_with_connect_failover(&self.client, target, "/v1/embeddings", req, swarm, node_client).await?;
         let status = resp.status();
         let text = read_capped(resp, UPSTREAM_BODY_CAP).await?;
         if !status.is_success() {
@@ -438,6 +438,78 @@ mod tests {
             .await;
         assert!(result.is_err(), "a silent upstream stream was treated as open");
         assert!(started.elapsed() < Duration::from_secs(2), "waited {:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn sse_proxy_forwards_first_chunk_incrementally_before_stream_ends() {
+        let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        let notify_srv = std::sync::Arc::clone(&notify);
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move || {
+                let gate = std::sync::Arc::clone(&notify_srv);
+                async move {
+                    let s = async_stream_chunks(gate);
+                    axum::http::Response::builder()
+                        .status(axum::http::StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from_stream(s))
+                        .unwrap()
+                }
+            }),
+        );
+        fn async_stream_chunks(
+            gate: std::sync::Arc<tokio::sync::Notify>,
+        ) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send + 'static
+        {
+            futures_util::stream::unfold((0u8, Some(gate)), |(step, gate)| async move {
+                match step {
+                    0 => Some((
+                        Ok(axum::body::Bytes::from("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")),
+                        (1, gate),
+                    )),
+                    1 => {
+                        if let Some(g) = gate {
+                            g.notified().await;
+                        }
+                        Some((
+                            Ok(axum::body::Bytes::from("data: [DONE]\n\n")),
+                            (2, None),
+                        ))
+                    }
+                    _ => None,
+                }
+            })
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let proxy = ProxyClient::new(Duration::from_secs(5));
+        let body = proxy
+            .stream_chat_completion(&target(addr), &serde_json::json!({"model": "m", "messages": []}))
+            .await
+            .unwrap();
+        let mut stream = body.into_data_stream();
+
+        // First chunk MUST arrive immediately while upstream is still blocked on `notify`.
+        let first = tokio::time::timeout(Duration::from_millis(500), stream.next())
+            .await
+            .expect("first SSE chunk must stream without buffering")
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&first).contains("\"content\":\"hi\""));
+
+        notify.notify_one();
+        let second = tokio::time::timeout(Duration::from_millis(500), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&second).contains("[DONE]"));
     }
 
     fn target(addr: std::net::SocketAddr) -> RouteTarget {

@@ -184,9 +184,9 @@ fn node_json(
         if bind_addr.ip().is_unspecified() {
             let reachable = crate::discovery::local_reachable_addresses();
             let preferred = reachable
-                .lan_ips
+                .tailscale_ips
                 .first()
-                .or_else(|| reachable.tailscale_ips.first())
+                .or_else(|| reachable.lan_ips.first())
                 .cloned()
                 .unwrap_or_else(|| n.address.to_string());
             (preferred, serde_json::Value::String(bind_str), reachable.lan_ips, reachable.tailscale_ips)
@@ -1114,14 +1114,16 @@ pub(super) async fn list_local_mcp_tools(State(state): State<GatewayState>) -> R
 }
 
 pub(super) async fn execute_local_mcp_tool(
-    headers: axum::http::HeaderMap,
+    verified_peer: Option<axum::Extension<super::VerifiedPeerNode>>,
     State(state): State<GatewayState>,
     axum::Json(req): axum::Json<crate::mcp::distributed::McpExecuteRequest>,
 ) -> Response {
-    let trusted_signed_peer = headers.contains_key(crate::auth::HDR_NODE_ID);
+    let trusted_signed_peer = verified_peer.is_some();
     let res = state.mcp_router.execute_local(req, trusted_signed_peer).await;
     let status = if res.ok {
         StatusCode::OK
+    } else if res.status == "draining" {
+        StatusCode::SERVICE_UNAVAILABLE
     } else if res.status == "denied_by_policy" || res.status == "approval_required" {
         StatusCode::FORBIDDEN
     } else if res.status == "invalid_args" {

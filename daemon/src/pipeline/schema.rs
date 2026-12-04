@@ -12,7 +12,7 @@ pub struct PipelineSpec {
     pub name: String,
     #[serde(default = "default_max_iterations")]
     pub max_iterations: u32,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub require_approval_for_mutating: bool,
     #[serde(default)]
     pub strict_roles: bool,
@@ -25,6 +25,9 @@ fn default_pipeline_name() -> String {
 }
 fn default_max_iterations() -> u32 {
     3
+}
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

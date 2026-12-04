@@ -326,3 +326,40 @@ use std::time::Instant;
         let c = test_control();
         assert!(!c.remove_node(c.identity));
     }
+
+    #[test]
+    fn heartbeat_does_not_resurrect_suspended_peer() {
+        let c = test_control();
+        let id = NodeId::from_bytes([2u8; 32]);
+        c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(peer(2)));
+        c.set_trust(id, TrustState::Trusted);
+        c.set_connection_state(id, ConnectionState::Connected);
+        assert!(c.suspend(id));
+        c.heartbeat(id);
+        let info = c.node_info(&id).unwrap();
+        assert!(info.suspended);
+        assert!(!info.online);
+        assert_eq!(info.connection_state, ConnectionState::Disconnected);
+    }
+
+    #[test]
+    fn remote_status_false_draining_does_not_clear_coordinator_drain() {
+        let c = test_control();
+        let id = NodeId::from_bytes([2u8; 32]);
+        c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(peer(2)));
+        c.set_trust(id, TrustState::Trusted);
+        c.set_connection_state(id, ConnectionState::Connected);
+        assert_eq!(c.set_draining(id, true), Some(true));
+
+        let status = crate::control::swarm_broker::NodeStatus {
+            node_id: id.to_hex(),
+            draining: false,
+            ..Default::default()
+        };
+        c.apply_remote_status(id, &status);
+
+        let info = c.node_info(&id).unwrap();
+        assert!(info.draining);
+        assert!(!info.accepting_workloads);
+        assert!(!c.execution_ready(&id));
+    }

@@ -91,7 +91,7 @@ pub async fn run_with_session(
         None => requested,
     };
 
-    let resolved = match resolve(&state, &backend, &model, body.get("openai_base").and_then(|v| v.as_str())).await {
+    let resolved = match resolve_with_affinity(&state, &backend, &model, body.get("openai_base").and_then(|v| v.as_str()), Some(&session_id)).await {
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
@@ -130,6 +130,7 @@ pub async fn run_with_session(
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/event-stream")
             .header(header::CACHE_CONTROL, "no-cache")
+            .header("x-accel-buffering", "no")
             .body(Body::from_stream(Sse { rx, closed: false }))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
@@ -248,23 +249,22 @@ pub(crate) struct Resolved {
     pub(crate) name: String,
     pub(crate) node_id: Option<String>,
     pub(crate) node_name: Option<String>,
-    guard: Option<ActiveModel>,
-}
-
-struct ActiveModel {
-    swarm: Arc<crate::control::SwarmControl>,
-    node_id: crate::identity::NodeId,
-    model: String,
-}
-
-impl Drop for ActiveModel {
-    fn drop(&mut self) {
-        self.swarm.vram_broker().release_active_request(self.node_id, &self.model);
-    }
+    guard: Option<crate::control::vram_broker::ActiveRequestGuard>,
 }
 
 #[allow(clippy::result_large_err)]
 pub(crate) async fn resolve(state: &GatewayState, backend: &str, model: &str, requested_base: Option<&str>) -> Result<Resolved, Response> {
+    resolve_with_affinity(state, backend, model, requested_base, None).await
+}
+
+#[allow(clippy::result_large_err)]
+pub(crate) async fn resolve_with_affinity(
+    state: &GatewayState,
+    backend: &str,
+    model: &str,
+    requested_base: Option<&str>,
+    affinity_key: Option<&str>,
+) -> Result<Resolved, Response> {
     match backend {
         "ollama" => Ok(Resolved {
             kind: InferKind::Ollama { base: state.tools.ollama_base().trim_end_matches('/').to_string() },
@@ -291,13 +291,13 @@ pub(crate) async fn resolve(state: &GatewayState, backend: &str, model: &str, re
                 guard: None,
             })
         }
-        "swarm" => resolve_swarm(state, model).await,
+        "swarm" => resolve_swarm(state, model, affinity_key).await,
         other => Err(openai(StatusCode::BAD_REQUEST, format!("unknown backend `{other}`"))),
     }
 }
 
 #[allow(clippy::result_large_err)]
-async fn resolve_swarm(state: &GatewayState, model: &str) -> Result<Resolved, Response> {
+async fn resolve_swarm(state: &GatewayState, model: &str, affinity_key: Option<&str>) -> Result<Resolved, Response> {
     if let Some(plan) = state.llama.plan_for(model, &state.swarm) {
         if let Some(argv) = plan.argv.as_ref() {
             match state.llama.ensure_started(argv) {
@@ -316,22 +316,36 @@ async fn resolve_swarm(state: &GatewayState, model: &str) -> Result<Resolved, Re
             warn!(reason = %plan.reason, "llama.cpp plan has no argv for {model}, falling through to router");
         }
     }
-    let target = state.router.route(model).await.map_err(|e| openai(StatusCode::INTERNAL_SERVER_ERROR, format!("routing error: {e}")))?.ok_or_else(|| {
-        openai(StatusCode::NOT_FOUND, format!("no trusted node has model '{model}'"))
-    })?;
-    ensure_loaded(state, &target, model).await.map_err(|_| openai(StatusCode::SERVICE_UNAVAILABLE, format!("model could not be loaded: {model}")))?;
-    state.swarm.vram_broker().record_active_request(target.node_id, model.to_string());
+    let opts = crate::data::routing::RouteOptions {
+        affinity_key: affinity_key.map(str::to_string),
+        ..Default::default()
+    };
+    let (target, guard) = state
+        .router
+        .route_and_reserve(model, opts)
+        .await
+        .map_err(|e| openai(StatusCode::INTERNAL_SERVER_ERROR, format!("routing error: {e}")))?
+        .ok_or_else(|| openai(StatusCode::NOT_FOUND, format!("no trusted node has model '{model}'")))?;
+    if let Err(err) = ensure_loaded(state, &target, model).await {
+        drop(guard);
+        return Err(err);
+    }
     let node_name = state.swarm.node_info(&target.node_id).map(|n| n.name);
+    let base = target.inference_addr.trim_end_matches('/').trim_end_matches("/v1").to_string();
+    let kind = if target.via_gateway {
+        InferKind::SwarmGateway {
+            base,
+            node_client: Arc::clone(&state.node_client),
+        }
+    } else {
+        InferKind::OpenAi { base }
+    };
     Ok(Resolved {
-        kind: InferKind::OpenAi { base: target.inference_addr.trim_end_matches('/').trim_end_matches("/v1").to_string() },
+        kind,
         name: "swarm".into(),
         node_id: Some(target.node_id.to_hex()),
         node_name,
-        guard: Some(ActiveModel {
-            swarm: Arc::clone(&state.swarm),
-            node_id: target.node_id,
-            model: model.to_string(),
-        }),
+        guard: Some(guard),
     })
 }
 

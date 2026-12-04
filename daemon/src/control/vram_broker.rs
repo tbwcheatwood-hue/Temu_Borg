@@ -250,6 +250,35 @@ impl VramBroker {
         }
     }
 
+    /// Atomically reserve an active-request slot iff current in-flight requests
+    /// on `node_id` are strictly below `limit` (`limit == 0` is unlimited).
+    pub fn try_acquire_request_guard(
+        &self,
+        node_id: NodeId,
+        model: String,
+        limit: usize,
+    ) -> Option<ActiveRequestGuard> {
+        let mut map = self.active_requests.write().unwrap();
+        let in_flight: u32 = map
+            .iter()
+            .filter(|((n, _), _)| *n == node_id)
+            .map(|(_, c)| c.load(Ordering::SeqCst))
+            .sum();
+        if limit > 0 && (in_flight as usize) >= limit {
+            return None;
+        }
+        let counter = map
+            .entry((node_id, model.clone()))
+            .or_insert_with(|| Arc::new(AtomicU32::new(0)));
+        counter.fetch_add(1, Ordering::SeqCst);
+        Some(ActiveRequestGuard {
+            active_requests: Arc::clone(&self.active_requests),
+            slot_notify: Arc::clone(&self.slot_notify),
+            node_id,
+            model,
+        })
+    }
+
     pub fn record_active_request(&self, node_id: NodeId, model: String) {
         let mut map = self.active_requests.write().unwrap();
         let counter = map.entry((node_id, model.clone())).or_insert_with(|| Arc::new(AtomicU32::new(0)));
@@ -460,7 +489,7 @@ impl VramBroker {
 
     async fn finish_load(&self, node_id: NodeId, target: &str, gpu: &str, lms: &dyn LmsAdapter, evicted: Vec<String>) -> Result<EnsureOutcome, EnsureError> {
         let load_fut = lms.load_model(target, Some(gpu));
-        match tokio::time::timeout(Duration::from_secs(self.config.load_timeout_secs), load_fut).await {
+        match tokio::time::timeout(Duration::from_secs(self.config.load_timeout_secs.max(1)), load_fut).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(e.into()),
             Err(_) => return Err(LmsError::TimedOut.into()),
@@ -490,7 +519,7 @@ impl VramBroker {
             return Err(EnsureError::Busy(model.to_string()));
         }
         let unload_fut = lms.unload_model(model);
-        match tokio::time::timeout(Duration::from_secs(self.config.unload_timeout_secs), unload_fut).await {
+        match tokio::time::timeout(Duration::from_secs(self.config.unload_timeout_secs.max(1)), unload_fut).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(LmsError::UnloadFailed(format!("{model}: {e}")).into()),
             Err(_) => return Err(LmsError::TimedOut.into()),

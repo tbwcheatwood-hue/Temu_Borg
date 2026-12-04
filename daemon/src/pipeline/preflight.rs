@@ -9,7 +9,7 @@ use crate::data::routing::vram_floor_bytes;
 use crate::mcp::distributed::SwarmToolRouter;
 use crate::pipeline::schema::{PipelineSpec, PipelineStep, StageSpec};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MissingCapability {
@@ -63,7 +63,43 @@ pub fn run_preflight(
     let mut missing = Vec::new();
     let mut stage_assignments = HashMap::new();
 
+    if spec.max_iterations == 0 {
+        missing.push(MissingCapability {
+            stage_id: "pipeline".into(),
+            kind: "invalid_config".into(),
+            detail: "max_iterations must be at least 1".into(),
+        });
+    }
+
+    let sequential_stage_ids: HashSet<&str> = spec
+        .stages
+        .iter()
+        .filter_map(|step| match step {
+            PipelineStep::Stage(s) => Some(s.stage_id.as_str()),
+            PipelineStep::Parallel(_) => None,
+        })
+        .collect();
+
     for stage in flatten_stages(spec) {
+        if stage.max_iterations == Some(0) {
+            missing.push(MissingCapability {
+                stage_id: stage.stage_id.clone(),
+                kind: "invalid_config".into(),
+                detail: "stage max_iterations must be at least 1".into(),
+            });
+            continue;
+        }
+        if let Some(ref target) = stage.loop_back_to
+            && !sequential_stage_ids.contains(target.as_str())
+        {
+            missing.push(MissingCapability {
+                stage_id: stage.stage_id.clone(),
+                kind: "invalid_loop_target".into(),
+                detail: format!("loop_back_to target '{target}' does not exist"),
+            });
+            continue;
+        }
+
         if eligible.is_empty() {
             missing.push(MissingCapability {
                 stage_id: stage.stage_id.clone(),
