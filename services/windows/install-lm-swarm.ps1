@@ -16,6 +16,8 @@
   Optional gateway API key written to auth.gateway_api_key.
 .PARAMETER AdminKey
   Optional admin API key written to auth.admin_api_key.
+.PARAMETER InferenceUrl
+  Optional local OpenAI-compatible inference base URL written to node.inference_url (e.g. http://127.0.0.1:1234/v1).
 .NOTES
   The daemon binds the gateway on gateway.bind_addr (default 0.0.0.0:8080) and UDP
   discovery on discovery.broadcast_port (default :9101). There is no :9100 listener.
@@ -32,7 +34,8 @@ param(
   [switch]$Loopback,
   [string[]]$Seed = @(),
   [string]$GatewayKey = "",
-  [string]$AdminKey = ""
+  [string]$AdminKey = "",
+  [string]$InferenceUrl = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -111,14 +114,16 @@ function Update-TomlConfig {
     [string]$AllowLan,
     [string[]]$NormalizedSeeds,
     [string]$GwKey,
-    [string]$AdmKey
+    [string]$AdmKey,
+    [string]$InfUrl
   )
 
   $hasSeeds = ($NormalizedSeeds.Count -gt 0)
   $hasGwKey = (-not [string]::IsNullOrEmpty($GwKey))
   $hasAdmKey = (-not [string]::IsNullOrEmpty($AdmKey))
+  $hasInfUrl = (-not [string]::IsNullOrEmpty($InfUrl))
 
-  if (-not $ApplyBind -and -not $hasSeeds -and -not $hasGwKey -and -not $hasAdmKey) {
+  if (-not $ApplyBind -and -not $hasSeeds -and -not $hasGwKey -and -not $hasAdmKey -and -not $hasInfUrl) {
     return
   }
 
@@ -132,6 +137,7 @@ function Update-TomlConfig {
   $wrotePeers = $false
   $wroteGw = $false
   $wroteAdm = $false
+  $wroteInf = $false
   $inPeersMultiline = $false
   $peersBuf = ""
 
@@ -148,7 +154,9 @@ function Update-TomlConfig {
     }
 
     if ($line -match '^\s*\[([a-zA-Z0-9_.-]+)\]\s*(?:#.*)?$') {
-      if ($section -eq "gateway" -and $ApplyBind) {
+      if ($section -eq "node" -and $hasInfUrl -and -not $wroteInf) {
+        $out.Add("inference_url = " + (ConvertTo-TomlString $InfUrl)); $wroteInf = $true
+      } elseif ($section -eq "gateway" -and $ApplyBind) {
         if (-not $wroteBind) { $out.Add("bind_addr = " + (ConvertTo-TomlString $BindAddr)); $wroteBind = $true }
         if (-not $wroteLan) { $out.Add("allow_plaintext_lan = " + $AllowLan); $wroteLan = $true }
       } elseif ($section -eq "discovery" -and $hasSeeds -and -not $wrotePeers) {
@@ -163,7 +171,17 @@ function Update-TomlConfig {
       continue
     }
 
-    if ($section -eq "gateway" -and $ApplyBind) {
+    if ($section -eq "node" -and $hasInfUrl) {
+      if ($line -match '^\s*inference_url\s*=') {
+        $out.Add("inference_url = " + (ConvertTo-TomlString $InfUrl))
+        $wroteInf = $true
+        continue
+      }
+    }
+
+    if ($section -eq "node" -and $hasInfUrl -and -not $wroteInf) {
+    $out.Add("inference_url = " + (ConvertTo-TomlString $InfUrl)); $wroteInf = $true
+  } elseif ($section -eq "gateway" -and $ApplyBind) {
       if ($line -match '^\s*bind_addr\s*=') {
         $out.Add("bind_addr = " + (ConvertTo-TomlString $BindAddr))
         $wroteBind = $true
@@ -205,7 +223,9 @@ function Update-TomlConfig {
     $out.Add($line)
   }
 
-  if ($section -eq "gateway" -and $ApplyBind) {
+  if ($section -eq "node" -and $hasInfUrl -and -not $wroteInf) {
+    $out.Add("inference_url = " + (ConvertTo-TomlString $InfUrl)); $wroteInf = $true
+  } elseif ($section -eq "gateway" -and $ApplyBind) {
     if (-not $wroteBind) { $out.Add("bind_addr = " + (ConvertTo-TomlString $BindAddr)); $wroteBind = $true }
     if (-not $wroteLan) { $out.Add("allow_plaintext_lan = " + $AllowLan); $wroteLan = $true }
   } elseif ($section -eq "discovery" -and $hasSeeds -and -not $wrotePeers) {
@@ -216,6 +236,11 @@ function Update-TomlConfig {
     if ($hasAdmKey -and -not $wroteAdm) { $out.Add("admin_api_key = " + (ConvertTo-TomlString $AdmKey)); $wroteAdm = $true }
   }
 
+  if ($hasInfUrl -and -not $wroteInf) {
+    $out.Add("")
+    $out.Add("[node]")
+    $out.Add("inference_url = " + (ConvertTo-TomlString $InfUrl))
+  }
   if ($ApplyBind -and (-not $wroteBind -or -not $wroteLan)) {
     $out.Add("")
     $out.Add("[gateway]")
@@ -310,7 +335,7 @@ if ($Loopback) {
   $applyBind = $true
 }
 
-Update-TomlConfig -Path $ConfigPath -ApplyBind $applyBind -BindAddr $bindAddr -AllowLan $allowLan -NormalizedSeeds $normalizedSeeds.ToArray() -GwKey $GatewayKey -AdmKey $AdminKey
+Update-TomlConfig -Path $ConfigPath -ApplyBind $applyBind -BindAddr $bindAddr -AllowLan $allowLan -NormalizedSeeds $normalizedSeeds.ToArray() -GwKey $GatewayKey -AdmKey $AdminKey -InfUrl $InferenceUrl
 
 # Configure Windows Defender Firewall (idempotent) when not in -Loopback mode
 if (-not $Loopback) {

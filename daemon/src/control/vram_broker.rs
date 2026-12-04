@@ -9,12 +9,12 @@ use crate::config::VramConfig;
 use crate::hardware::traits::HardwareAdapter;
 use crate::identity::NodeId;
 use crate::lms::{LmsAdapter, LmsError};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
-use tokio::sync::Mutex as TokioMutex;
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex as TokioMutex, Notify};
 use tracing::info;
 
 /// Per-node lifecycle lock serializing load/unload operations.
@@ -28,6 +28,12 @@ type ActiveRefs = Arc<RwLock<HashMap<(NodeId, String), Arc<AtomicU32>>>>;
 pub enum EnsureError {
     /// A resident model is serving requests and cannot be evicted.
     Busy(String),
+    /// Node has `lock_loaded_model = true` or eviction would touch a pinned model.
+    ModelLocked(String),
+    /// Per-node model-swap cooldown is still active.
+    CooldownActive { remaining_secs: u64 },
+    /// Free VRAM is below the configured floor.
+    VramFloorBreached { free_mb: u64, required_floor_mb: u64 },
     /// Even with every idle resident evicted, the target does not fit.
     DoesNotFit { required: u64, available: u64 },
     /// Larger than the whole accelerator: no amount of eviction could help.
@@ -42,6 +48,14 @@ impl std::fmt::Display for EnsureError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             EnsureError::Busy(m) => write!(f, "node is serving '{m}'; cannot evict it right now"),
+            EnsureError::ModelLocked(m) => write!(f, "model swap refused: '{m}' is locked or pinned on this node"),
+            EnsureError::CooldownActive { remaining_secs } => {
+                write!(f, "model swap cooldown active ({remaining_secs}s remaining)")
+            }
+            EnsureError::VramFloorBreached { free_mb, required_floor_mb } => write!(
+                f,
+                "free VRAM ({free_mb} MB) is below the required floor ({required_floor_mb} MB)"
+            ),
             EnsureError::DoesNotFit { required, available } => write!(
                 f,
                 "model needs {required} bytes including the safety margin but only {available} bytes of VRAM are free"
@@ -71,10 +85,39 @@ pub enum EnsureOutcome {
     Loaded { evicted: Vec<String> },
 }
 
+/// RAII guard that tracks an active request in `VramBroker` and decrements it
+/// cleanly on scope exit, early return, future cancellation, or panic unwind.
+pub struct ActiveRequestGuard {
+    active_requests: ActiveRefs,
+    slot_notify: Arc<Notify>,
+    node_id: NodeId,
+    model: String,
+}
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        {
+            let map = self.active_requests.read().unwrap();
+            if let Some(counter) = map.get(&(self.node_id, self.model.clone())) {
+                let _ = counter.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                    Some(v.saturating_sub(1))
+                });
+            }
+        }
+        self.slot_notify.notify_waiters();
+    }
+}
+
 pub struct VramBroker {
     config: VramConfig,
     locks: RwLock<HashMap<NodeId, NodeLock>>,
     active_requests: ActiveRefs,
+    locked_nodes: RwLock<HashSet<NodeId>>,
+    pinned_models: RwLock<HashMap<NodeId, Vec<String>>>,
+    last_swap: RwLock<HashMap<NodeId, Instant>>,
+    vram_floor_percent: RwLock<f32>,
+    vram_floor_min_mb: RwLock<u64>,
+    slot_notify: Arc<Notify>,
 }
 
 impl VramBroker {
@@ -83,12 +126,119 @@ impl VramBroker {
             config,
             locks: RwLock::new(HashMap::new()),
             active_requests: Arc::new(RwLock::new(HashMap::new())),
+            locked_nodes: RwLock::new(HashSet::new()),
+            pinned_models: RwLock::new(HashMap::new()),
+            last_swap: RwLock::new(HashMap::new()),
+            vram_floor_percent: RwLock::new(15.0),
+            vram_floor_min_mb: RwLock::new(1536),
+            slot_notify: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn set_vram_floor(&self, percent: f32, min_mb: u64) {
+        *self.vram_floor_percent.write().unwrap() = percent;
+        *self.vram_floor_min_mb.write().unwrap() = min_mb;
+    }
+
+    pub fn vram_floor(&self) -> (f32, u64) {
+        (
+            *self.vram_floor_percent.read().unwrap(),
+            *self.vram_floor_min_mb.read().unwrap(),
+        )
+    }
+
+    fn check_vram_floor(&self, vram_total: u64, vram_used: u64) -> Result<(), EnsureError> {
+        if vram_total == 0 {
+            return Ok(());
+        }
+        let (pct, min_mb) = self.vram_floor();
+        let floor = crate::data::routing::vram_floor_bytes(vram_total, pct, min_mb);
+        let free = vram_total.saturating_sub(vram_used);
+        if free < floor {
+            return Err(EnsureError::VramFloorBreached {
+                free_mb: free / (1024 * 1024),
+                required_floor_mb: floor / (1024 * 1024),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn set_node_locked(&self, node_id: NodeId, locked: bool) {
+        let mut set = self.locked_nodes.write().unwrap();
+        if locked {
+            set.insert(node_id);
+        } else {
+            set.remove(&node_id);
+        }
+    }
+
+    pub fn is_node_locked(&self, node_id: NodeId) -> bool {
+        self.locked_nodes.read().unwrap().contains(&node_id)
+    }
+
+    pub fn set_pinned_models(&self, node_id: NodeId, models: Vec<String>) {
+        self.pinned_models.write().unwrap().insert(node_id, models);
+    }
+
+    pub fn pinned_models(&self, node_id: NodeId) -> Vec<String> {
+        self.pinned_models
+            .read()
+            .unwrap()
+            .get(&node_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn is_model_pinned(&self, node_id: NodeId, model: &str) -> bool {
+        self.pinned_models
+            .read()
+            .unwrap()
+            .get(&node_id)
+            .is_some_and(|list| list.iter().any(|m| m == model))
+    }
+
+    pub fn cooldown_remaining(&self, node_id: NodeId) -> Option<Duration> {
+        let secs = self.config.model_swap_cooldown_secs;
+        if secs == 0 {
+            return None;
+        }
+        let cooldown = Duration::from_secs(secs);
+        let guard = self.last_swap.read().unwrap();
+        let last = guard.get(&node_id)?;
+        cooldown.checked_sub(last.elapsed()).filter(|rem| !rem.is_zero())
+    }
+
+    pub fn record_swap(&self, node_id: NodeId) {
+        self.last_swap.write().unwrap().insert(node_id, Instant::now());
+    }
+
+    pub fn in_flight_count(&self, node_id: NodeId) -> u32 {
+        self.active_requests
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|((n, _), _)| *n == node_id)
+            .map(|(_, c)| c.load(Ordering::SeqCst))
+            .sum()
+    }
+
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.slot_notify.notified()
     }
 
     fn node_lock(&self, node_id: NodeId) -> NodeLock {
         let mut locks = self.locks.write().unwrap();
         locks.entry(node_id).or_insert_with(|| Arc::new(TokioMutex::new(()))).clone()
+    }
+
+    pub fn acquire_request_guard(&self, node_id: NodeId, model: String) -> ActiveRequestGuard {
+        self.record_active_request(node_id, model.clone());
+        ActiveRequestGuard {
+            active_requests: Arc::clone(&self.active_requests),
+            slot_notify: Arc::clone(&self.slot_notify),
+            node_id,
+            model,
+        }
     }
 
     pub fn record_active_request(&self, node_id: NodeId, model: String) {
@@ -98,10 +248,15 @@ impl VramBroker {
     }
 
     pub fn release_active_request(&self, node_id: NodeId, model: &str) {
-        let map = self.active_requests.write().unwrap();
-        if let Some(counter) = map.get(&(node_id, model.to_string())) {
-            counter.fetch_sub(1, Ordering::SeqCst);
+        {
+            let map = self.active_requests.read().unwrap();
+            if let Some(counter) = map.get(&(node_id, model.to_string())) {
+                let _ = counter.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                    Some(v.saturating_sub(1))
+                });
+            }
         }
+        self.slot_notify.notify_waiters();
     }
 
     pub fn active_request_count(&self, node_id: NodeId, model: &str) -> u32 {
@@ -164,6 +319,22 @@ impl VramBroker {
             return Ok(EnsureOutcome::AlreadyLoaded);
         }
 
+        if self.is_node_locked(node_id) {
+            if !status.models_loaded.is_empty() {
+                return Err(EnsureError::ModelLocked(status.models_loaded[0].clone()));
+            }
+            let pinned = self.pinned_models(node_id);
+            if !pinned.is_empty() && !pinned.iter().any(|m| m == target) {
+                return Err(EnsureError::ModelLocked(pinned[0].clone()));
+            }
+        }
+
+        if let Some(remaining) = self.cooldown_remaining(node_id) {
+            return Err(EnsureError::CooldownActive {
+                remaining_secs: remaining.as_secs().max(1),
+            });
+        }
+
         let model_mem = lms.estimate_model_memory(target).await?;
         let Some(model_mem) = model_mem else {
             return Err(EnsureError::UnknownSize(target.to_string()));
@@ -180,8 +351,9 @@ impl VramBroker {
             let budget = free.saturating_sub(self.safety_margin());
             let overflow = model_mem.saturating_sub(budget);
             if host_room(&snapshot, self.ram_reserve()).is_some_and(|room| room >= overflow) {
+                self.check_vram_floor(vram_total, vram_used)?;
                 let arg = crate::orchestrator::gpu::GpuScheduler::gpu_offload_arg(budget, model_mem);
-                return self.finish_load(target, &arg, lms, Vec::new()).await;
+                return self.finish_load(node_id, target, &arg, lms, Vec::new()).await;
             }
             return Err(EnsureError::TooLargeForNode {
                 required: model_mem.saturating_add(self.config.safety_margin_bytes),
@@ -206,22 +378,30 @@ impl VramBroker {
                 .saturating_sub(vram_total.saturating_sub(vram_used));
             let mut idle_free = 0u64;
             let mut first_busy: Option<String> = None;
+            let mut first_pinned: Option<String> = None;
             for resident in &residents {
                 if self.has_active_requests(node_id, resident) {
                     first_busy.get_or_insert_with(|| resident.clone());
+                } else if self.is_model_pinned(node_id, resident) {
+                    first_pinned.get_or_insert_with(|| resident.clone());
                 } else {
                     idle_free = idle_free.saturating_add(
                         lms.estimate_model_memory(resident).await?.unwrap_or(0),
                     );
                 }
             }
-            if idle_free < needed
-                && let Some(busy) = first_busy {
+            if idle_free < needed {
+                if let Some(pinned) = first_pinned {
+                    return Err(EnsureError::ModelLocked(pinned));
+                }
+                if let Some(busy) = first_busy {
                     if let Some(arg) = self.spill_arg(hardware, model_mem).await {
-                        return self.finish_load(target, &arg, lms, Vec::new()).await;
+                        self.check_vram_floor(vram_total, vram_used)?;
+                        return self.finish_load(node_id, target, &arg, lms, Vec::new()).await;
                     }
                     return Err(EnsureError::Busy(busy));
                 }
+            }
         }
 
         while !residents.is_empty() {
@@ -231,7 +411,7 @@ impl VramBroker {
                 break;
             }
             let resident = residents.remove(0);
-            if self.has_active_requests(node_id, &resident) {
+            if self.has_active_requests(node_id, &resident) || self.is_model_pinned(node_id, &resident) {
                 continue; // never touched; the pre-check made sure the idle ones suffice
             }
             self.unload_verified(node_id, &resident, lms).await?;
@@ -241,7 +421,8 @@ impl VramBroker {
         let (vram_total, vram_used) = accelerator_vram(hardware).await;
         if vram_total > 0 && !self.can_fit(vram_total, vram_used, model_mem) {
             if let Some(arg) = self.spill_arg(hardware, model_mem).await {
-                return self.finish_load(target, &arg, lms, evicted).await;
+                self.check_vram_floor(vram_total, vram_used)?;
+                return self.finish_load(node_id, target, &arg, lms, evicted).await;
             }
             return Err(EnsureError::DoesNotFit {
                 required: model_mem.saturating_add(self.config.safety_margin_bytes),
@@ -249,7 +430,8 @@ impl VramBroker {
             });
         }
 
-        self.finish_load(target, "max", lms, evicted).await
+        self.check_vram_floor(vram_total, vram_used)?;
+        self.finish_load(node_id, target, "max", lms, evicted).await
     }
 
     async fn spill_arg(&self, hardware: &dyn HardwareAdapter, model_mem: u64) -> Option<String> {
@@ -267,7 +449,7 @@ impl VramBroker {
         }
     }
 
-    async fn finish_load(&self, target: &str, gpu: &str, lms: &dyn LmsAdapter, evicted: Vec<String>) -> Result<EnsureOutcome, EnsureError> {
+    async fn finish_load(&self, node_id: NodeId, target: &str, gpu: &str, lms: &dyn LmsAdapter, evicted: Vec<String>) -> Result<EnsureOutcome, EnsureError> {
         let load_fut = lms.load_model(target, Some(gpu));
         match tokio::time::timeout(Duration::from_secs(self.config.load_timeout_secs), load_fut).await {
             Ok(Ok(())) => {}
@@ -277,6 +459,7 @@ impl VramBroker {
         if !lms.is_loaded(target).await.unwrap_or(false) {
             return Err(LmsError::LoadFailed(format!("{target} not available after load")).into());
         }
+        self.record_swap(node_id);
         info!(model = %target, gpu, evicted = ?evicted, "model loaded");
         Ok(EnsureOutcome::Loaded { evicted })
     }
@@ -591,5 +774,124 @@ mod tests {
         let id = NodeId::from_bytes([8u8; 32]);
         let out = b.ensure_model(id, "model-b", &lms, &no_gpu).await;
         assert_eq!(out, Ok(EnsureOutcome::Loaded { evicted: vec![] }));
+    }
+
+    #[tokio::test]
+    async fn locked_node_refuses_model_swap_and_pinned_model_is_protected() {
+        let b = VramBroker::new(VramConfig {
+            safety_margin_bytes: GB,
+            model_swap_cooldown_secs: 0,
+            ..Default::default()
+        });
+        let id = NodeId::from_bytes([9u8; 32]);
+        let lms = mock_with(&[("model-a", 4 * GB), ("model-b", 4 * GB)], &["model-a"]);
+        let hw = FixedGpu { available: None, total: 8 * GB, used: Arc::new(AtomicU64::new(4 * GB)) };
+
+        // Lock node: already loaded model succeeds, swapping to model-b is refused.
+        b.set_node_locked(id, true);
+        assert_eq!(b.ensure_model(id, "model-a", &lms, &hw).await, Ok(EnsureOutcome::AlreadyLoaded));
+        assert_eq!(
+            b.ensure_model(id, "model-b", &lms, &hw).await,
+            Err(EnsureError::ModelLocked("model-a".into()))
+        );
+
+        // Unlock node, but pin model-a: eviction of model-a is refused.
+        b.set_node_locked(id, false);
+        b.set_pinned_models(id, vec!["model-a".into()]);
+        assert_eq!(
+            b.ensure_model(id, "model-b", &lms, &hw).await,
+            Err(EnsureError::ModelLocked("model-a".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_cooldown_blocks_rapid_alternating_swaps() {
+        let b = VramBroker::new(VramConfig {
+            safety_margin_bytes: GB,
+            model_swap_cooldown_secs: 120,
+            ..Default::default()
+        });
+        let id = NodeId::from_bytes([10u8; 32]);
+        let inner = mock_with(&[("model-a", 3 * GB), ("model-b", 3 * GB)], &[]);
+        let used = Arc::new(AtomicU64::new(0));
+        let hw = FixedGpu { available: None, total: 12 * GB, used: Arc::clone(&used) };
+        let lms = EvictingMock { inner, used };
+
+        assert_eq!(
+            b.ensure_model(id, "model-a", &lms, &hw).await,
+            Ok(EnsureOutcome::Loaded { evicted: vec![] })
+        );
+        // Immediate swap to model-b is blocked by 120s cooldown.
+        match b.ensure_model(id, "model-b", &lms, &hw).await {
+            Err(EnsureError::CooldownActive { remaining_secs }) => assert!(remaining_secs > 0),
+            other => panic!("expected CooldownActive, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn active_request_guard_decrements_on_drop_and_panic() {
+        let b = Arc::new(VramBroker::new(Default::default()));
+        let id = NodeId::from_bytes([11u8; 32]);
+        {
+            let _g1 = b.acquire_request_guard(id, "model-a".into());
+            let _g2 = b.acquire_request_guard(id, "model-a".into());
+            assert_eq!(b.in_flight_count(id), 2);
+        }
+        assert_eq!(b.in_flight_count(id), 0);
+
+        let b2 = Arc::clone(&b);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = b2.acquire_request_guard(id, "model-a".into());
+            assert_eq!(b2.in_flight_count(id), 1);
+            panic!("simulated stream panic");
+        }));
+        assert!(res.is_err());
+        assert_eq!(b.in_flight_count(id), 0);
+    }
+
+    #[tokio::test]
+    async fn vram_floor_blocks_load_atomically() {
+        let b = VramBroker::new(VramConfig {
+            safety_margin_bytes: 256 * 1024 * 1024,
+            model_swap_cooldown_secs: 0,
+            ..Default::default()
+        });
+        b.set_vram_floor(15.0, 1536);
+        let id = NodeId::from_bytes([12u8; 32]);
+        // 8 GiB total, 7 GiB used -> 1024 MiB free < 1536 MiB required floor.
+        let lms = mock_with(&[("model-small", 512 * 1024 * 1024)], &[]);
+        let hw = FixedGpu {
+            available: None,
+            total: 8 * GB,
+            used: Arc::new(AtomicU64::new(7 * GB)),
+        };
+        let err = b.ensure_model(id, "model-small", &lms, &hw).await.unwrap_err();
+        assert_eq!(
+            err,
+            EnsureError::VramFloorBreached {
+                free_mb: 1024,
+                required_floor_mb: 1536
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn locked_node_cannot_be_overridden_even_with_ram_spill() {
+        let b = VramBroker::new(VramConfig {
+            safety_margin_bytes: GB,
+            ram_reserve_bytes: GB,
+            model_swap_cooldown_secs: 0,
+            ..Default::default()
+        });
+        let id = NodeId::from_bytes([13u8; 32]);
+        let lms = mock_with(&[("model-a", 4 * GB), ("model-huge", 12 * GB)], &["model-a"]);
+        let hw = FixedGpu {
+            available: Some(32 * GB),
+            total: 8 * GB,
+            used: Arc::new(AtomicU64::new(4 * GB)),
+        };
+        b.set_node_locked(id, true);
+        let err = b.ensure_model(id, "model-huge", &lms, &hw).await.unwrap_err();
+        assert_eq!(err, EnsureError::ModelLocked("model-a".into()));
     }
 }

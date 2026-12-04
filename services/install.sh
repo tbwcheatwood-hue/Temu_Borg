@@ -10,13 +10,15 @@
 #
 # Usage: install.sh [OPTIONS] [BINARY]
 #   BINARY defaults to ./target/release/lm-swarm.
-#   --user              install as a systemd user unit (Linux only)
-#   --config FILE       config to run with (created by --init-config if missing).
-#                       Default: <repo>/lm-swarm.toml for --user, /etc/lm-swarm/lm-swarm.toml otherwise.
-#   --loopback          bind 127.0.0.1:8080 (default: 0.0.0.0:8080 with allow_plaintext_lan=true)
-#   --seed PEER         add seed peer host:port / ip:port to discovery.manual_peers (repeatable/comma-separated)
-#   --gateway-key KEY   set auth.gateway_api_key in the config
-#   --admin-key KEY     set auth.admin_api_key in the config
+#   --user                  install as a systemd user unit (Linux only)
+#   --build                 run `cargo build --release` before installing
+#   --config FILE           config to run with (created by --init-config if missing).
+#                           Default: <repo>/lm-swarm.toml for --user, /etc/lm-swarm/lm-swarm.toml otherwise.
+#   --inference-url URL     set node.inference_url (e.g. http://127.0.0.1:1234/v1)
+#   --loopback              bind 127.0.0.1:8080 (default: 0.0.0.0:8080 with allow_plaintext_lan=true)
+#   --seed PEER             add seed peer host:port / ip:port to discovery.manual_peers (repeatable/comma-separated)
+#   --gateway-key KEY       set auth.gateway_api_key in the config
+#   --admin-key KEY         set auth.admin_api_key in the config
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -53,6 +55,8 @@ normalize_peer() {
 MODE="system"
 BINARY=""
 CONFIG=""
+INFERENCE_URL=""
+BUILD_RELEASE=0
 LOOPBACK=0
 SEEDS=()
 GATEWAY_KEY=""
@@ -61,9 +65,15 @@ ADMIN_KEY=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --user) MODE="user" ;;
+    --build) BUILD_RELEASE=1 ;;
     --config)
       [ $# -ge 2 ] || { echo "--config needs a file argument" >&2; exit 2; }
       CONFIG="$2"
+      shift
+      ;;
+    --inference-url)
+      [ $# -ge 2 ] || { echo "--inference-url needs a URL argument" >&2; exit 2; }
+      INFERENCE_URL="$2"
       shift
       ;;
     --loopback|--local-only)
@@ -89,7 +99,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     -*) echo "unknown option: $1" >&2; exit 2 ;;
@@ -98,8 +108,13 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+if [ "$BUILD_RELEASE" -eq 1 ]; then
+  echo "[lm-swarm-install] building release binary (cargo build --release)"
+  (cd "$ROOT" && cargo build --release)
+fi
+
 BINARY="${BINARY:-$ROOT/target/release/lm-swarm}"
-[ -x "$BINARY" ] || { echo "binary not found or not executable: $BINARY" >&2; exit 1; }
+[ -x "$BINARY" ] || { echo "binary not found or not executable: $BINARY (pass --build or build with cargo build --release)" >&2; exit 1; }
 BINARY="$(cd "$(dirname "$BINARY")" && pwd)/$(basename "$BINARY")"
 
 if [ "$MODE" = "user" ] && [ "$(uname -s)" != "Linux" ]; then
@@ -144,7 +159,7 @@ configure_toml() {
     seeds_joined="$(printf '%s\n' "${SEEDS[@]}" | awk '!seen[$0]++' | paste -sd ',' -)"
   fi
 
-  if [ "$apply_bind" -eq 0 ] && [ -z "$seeds_joined" ] && [ -z "$GATEWAY_KEY" ] && [ -z "$ADMIN_KEY" ]; then
+  if [ "$apply_bind" -eq 0 ] && [ -z "$seeds_joined" ] && [ -z "$GATEWAY_KEY" ] && [ -z "$ADMIN_KEY" ] && [ -z "$INFERENCE_URL" ]; then
     return 0
   fi
 
@@ -163,7 +178,8 @@ configure_toml() {
     -v allow_lan="$allow_lan" \
     -v seeds_csv="$seeds_joined" \
     -v gw_key="$GATEWAY_KEY" \
-    -v adm_key="$ADMIN_KEY" '
+    -v adm_key="$ADMIN_KEY" \
+    -v inf_url="$INFERENCE_URL" '
     function toml_escape(s,    r) {
       r = s
       gsub(/\\/, "\\\\", r)
@@ -176,7 +192,10 @@ configure_toml() {
       return s
     }
     function emit_missing_in_section(sec) {
-      if (sec == "gateway" && apply_bind == 1) {
+      if (sec == "node" && inf_url != "" && !wrote_inf) {
+        print "inference_url = \"" toml_escape(inf_url) "\""
+        wrote_inf = 1
+      } else if (sec == "gateway" && apply_bind == 1) {
         if (!wrote_bind) print "bind_addr = \"" toml_escape(bind_addr) "\""
         if (!wrote_lan) print "allow_plaintext_lan = " allow_lan
         wrote_bind = 1; wrote_lan = 1
@@ -244,7 +263,7 @@ configure_toml() {
     }
     BEGIN {
       section = ""
-      wrote_bind = 0; wrote_lan = 0; wrote_peers = 0; wrote_gw = 0; wrote_adm = 0
+      wrote_bind = 0; wrote_lan = 0; wrote_peers = 0; wrote_gw = 0; wrote_adm = 0; wrote_inf = 0
       in_peers_multiline = 0; peers_buf = ""
     }
     {
@@ -267,6 +286,14 @@ configure_toml() {
         section = line
         print $0
         next
+      }
+
+      if (section == "node" && inf_url != "") {
+        if ($0 ~ /^[[:space:]]*inference_url[[:space:]]*=/) {
+          print "inference_url = \"" toml_escape(inf_url) "\""
+          wrote_inf = 1
+          next
+        }
       }
 
       if (section == "gateway" && apply_bind == 1) {
@@ -312,6 +339,11 @@ configure_toml() {
     }
     END {
       emit_missing_in_section(section)
+      if (inf_url != "" && !wrote_inf) {
+        print ""
+        print "[node]"
+        print "inference_url = \"" toml_escape(inf_url) "\""
+      }
       if (apply_bind == 1 && (!wrote_bind || !wrote_lan)) {
         print ""
         print "[gateway]"
@@ -462,6 +494,9 @@ case "$(uname -s)" in
       UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
       mkdir -p "$BIN_DIR" "$UNIT_DIR"
       install -m 755 "$BINARY" "$BIN_DIR/lm-swarm"
+      if [ -f "${HOME}/.cargo/bin/lm-swarm" ] && [ -w "${HOME}/.cargo/bin/lm-swarm" ]; then
+        install -m 755 "$BINARY" "${HOME}/.cargo/bin/lm-swarm"
+      fi
       init_config_if_missing "$BIN_DIR/lm-swarm" "$CONFIG" "" "600"
       configure_toml "$CONFIG" "" "600" ""
       CONFIG="$(cd "$(dirname "$CONFIG")" && pwd)/$(basename "$CONFIG")"

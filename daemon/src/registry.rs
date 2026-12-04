@@ -5,7 +5,7 @@
 
 use crate::identity::NodeId;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Capabilities reported for a model. Unknown fields are explicitly `None`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -131,6 +131,8 @@ pub struct ModelRegistry {
     models: HashMap<String, ModelEntry>,
     /// node id -> set of model ids present on that node
     node_models: HashMap<NodeId, Vec<String>>,
+    /// node id -> set of model ids currently loaded in VRAM on that node
+    loaded_on_node: HashMap<NodeId, HashSet<String>>,
     /// role -> list of model ids tagged with that role
     role_models: HashMap<String, Vec<String>>,
     /// role -> selection policy overrides
@@ -145,6 +147,7 @@ impl ModelRegistry {
     pub fn upsert(&mut self, entry: ModelEntry) {
         let id = entry.id.clone();
         let node = entry.host_node;
+        let entry_load_state = entry.load_state;
         // A second node reporting the same model id adds to the inventory. It
         // must not take over the first node's load state, which describes where
         // the model is resident right now. A refresh writes a fresh entry with
@@ -170,6 +173,11 @@ impl ModelRegistry {
         entry.host_nodes = host_nodes;
         entry.roles = roles;
         self.models.insert(id.clone(), entry);
+        if let Some(n) = node
+            && entry_load_state == LoadState::Loaded
+        {
+            self.loaded_on_node.entry(n).or_default().insert(id.clone());
+        }
         let roles = self.models[&id].roles.clone();
         let nodes = self.models[&id].host_nodes.clone();
         for node in nodes {
@@ -193,6 +201,9 @@ impl ModelRegistry {
             for node in old.host_nodes.iter().copied().chain(old.host_node) {
                 if let Some(list) = self.node_models.get_mut(&node) {
                     list.retain(|m| m != id);
+                }
+                if let Some(loaded) = self.loaded_on_node.get_mut(&node) {
+                    loaded.remove(id);
                 }
             }
         }
@@ -221,6 +232,9 @@ impl ModelRegistry {
             if let Some(list) = self.node_models.get_mut(&node) {
                 list.retain(|m| m != &id);
             }
+            if let Some(loaded) = self.loaded_on_node.get_mut(&node) {
+                loaded.remove(&id);
+            }
             let still_held = self.models.get(&id).is_some_and(|e| !e.host_nodes.is_empty());
             if !still_held {
                 self.remove(&id);
@@ -242,6 +256,11 @@ impl ModelRegistry {
     /// Record where a model is resident. Only the node that owns the LM Studio
     /// instance reports this, so a peer's inventory refresh never changes it.
     pub fn set_load_state(&mut self, id: &str, node: NodeId, state: LoadState) {
+        if state == LoadState::Loaded {
+            self.loaded_on_node.entry(node).or_default().insert(id.to_string());
+        } else if let Some(loaded) = self.loaded_on_node.get_mut(&node) {
+            loaded.remove(id);
+        }
         if let Some(entry) = self.models.get_mut(id) {
             entry.load_state = state;
             entry.host_node = Some(node);
@@ -249,6 +268,32 @@ impl ModelRegistry {
                 entry.host_nodes.push(node);
             }
         }
+    }
+
+    /// True if `id` is currently loaded in VRAM on `node`.
+    pub fn is_loaded_on(&self, id: &str, node: &NodeId) -> bool {
+        if self.loaded_on_node.get(node).is_some_and(|set| set.contains(id)) {
+            return true;
+        }
+        self.models
+            .get(id)
+            .is_some_and(|m| m.host_node == Some(*node) && m.load_state == LoadState::Loaded)
+    }
+
+    /// Identifiers of all models currently loaded in VRAM on `node`.
+    pub fn loaded_models_on(&self, node: &NodeId) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .loaded_on_node
+            .get(node)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default();
+        for m in self.models_on_node(node) {
+            if m.host_node == Some(*node) && m.load_state == LoadState::Loaded && !out.contains(&m.id) {
+                out.push(m.id.clone());
+            }
+        }
+        out.sort();
+        out
     }
 
     pub fn models_on_node(&self, node_id: &NodeId) -> Vec<&ModelEntry> {

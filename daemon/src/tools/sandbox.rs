@@ -279,25 +279,62 @@ pub async fn run_command(policy: &SandboxPolicy, command: &str) -> Result<String
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     cmd.kill_on_drop(true);
-    let started = cmd.spawn().map_err(|e| format!("failed to start command: {e}"));
-    let mut child = match started {
-        Ok(child) => child,
-        Err(e) => return Err(e),
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn().map_err(|e| format!("failed to start command: {e}"))?;
+    let child_pid = child.id();
+
+    struct ProcessGroupKillGuard {
+        #[cfg(unix)]
+        pgid: Option<i32>,
+        disarmed: bool,
+    }
+    impl Drop for ProcessGroupKillGuard {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            if !self.disarmed
+                && let Some(pgid) = self.pgid
+            {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    let mut pg_guard = ProcessGroupKillGuard {
+        #[cfg(unix)]
+        pgid: child_pid.and_then(|p| i32::try_from(p).ok()),
+        disarmed: false,
     };
-    let collect = async {
-        let mut stdout = child.stdout.take();
-        let mut stderr = child.stderr.take();
+
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let (status, bytes, truncated) = match tokio::time::timeout(policy.command_timeout, async {
         let (bytes, truncated) = drain_capped(&mut stdout, &mut stderr, policy.max_output).await;
         if truncated {
-            let _ = child.kill().await;
+            kill_child_tree(&mut child, child_pid).await;
         }
         let status = child.wait().await.map_err(|e| format!("waiting for command: {e}"))?;
         Ok::<_, String>((status, bytes, truncated))
-    };
-    let (status, bytes, truncated) = match tokio::time::timeout(policy.command_timeout, collect).await {
-        Ok(Ok(collected)) => collected,
-        Ok(Err(e)) => return Err(e),
-        Err(_) => return Err(format!("command timed out after {}s", policy.command_timeout.as_secs())),
+    })
+    .await
+    {
+        Ok(Ok(collected)) => {
+            pg_guard.disarmed = true;
+            collected
+        }
+        Ok(Err(e)) => {
+            kill_child_tree(&mut child, child_pid).await;
+            pg_guard.disarmed = true;
+            return Err(e);
+        }
+        Err(_) => {
+            drop(stdout);
+            drop(stderr);
+            kill_child_tree(&mut child, child_pid).await;
+            pg_guard.disarmed = true;
+            return Err(format!("command timed out after {}s", policy.command_timeout.as_secs()));
+        }
     };
     let mut text = String::from_utf8_lossy(&bytes).into_owned();
     if text.len() > policy.max_output {
@@ -320,6 +357,19 @@ pub async fn run_command(policy: &SandboxPolicy, command: &str) -> Result<String
     } else {
         Err(format!("exit {code}\n{text}"))
     }
+}
+
+async fn kill_child_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pgid) = pid.and_then(|p| i32::try_from(p).ok()) {
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
 
 /// Read stdout and stderr together until both close or `max` bytes have arrived.
@@ -695,6 +745,35 @@ mod tests {
                 part[0] == "--bind" && part[1] == root.display().to_string() && part[2] == "/work"
             }));
             assert!(!confined.args.iter().any(|arg| arg.contains("CARGO_MANIFEST_DIR")));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_timeout_kills_process_group_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let policy = SandboxPolicy {
+            root: dir.path().to_path_buf(),
+            denied: vec![],
+            command_timeout: Duration::from_millis(250),
+            max_output: 4096,
+            max_write: 1024,
+            bwrap: false,
+            allow_host_shell: true,
+        };
+        let cmd = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
+        let started = std::time::Instant::now();
+        let err = run_command(&policy, &cmd).await.unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
+        if let Ok(pid_txt) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = pid_txt.trim().parse::<i32>()
+            && pid > 0
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let alive = unsafe { libc::kill(pid, 0) == 0 };
+            assert!(!alive, "background child {pid} survived timeout kill");
         }
     }
 }

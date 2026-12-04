@@ -25,10 +25,12 @@ struct FixedHardware;
 #[async_trait::async_trait]
 impl HardwareAdapter for FixedHardware {
     async fn snapshot(&self) -> HardwareSnapshot {
-        let mut hw = HardwareSnapshot::default();
-        hw.ram_total_bytes = Some(16 * 1024 * 1024 * 1024);
-        hw.ram_available_bytes = Some(8 * 1024 * 1024 * 1024);
-        hw.cpu_utilization_percent = Some(12.0);
+        let mut hw = HardwareSnapshot {
+            ram_total_bytes: Some(16 * 1024 * 1024 * 1024),
+            ram_available_bytes: Some(8 * 1024 * 1024 * 1024),
+            cpu_utilization_percent: Some(12.0),
+            ..HardwareSnapshot::default()
+        };
         hw.gpus.push(GpuInfo {
             index: 0,
             name: Some("Test GPU".into()),
@@ -64,7 +66,8 @@ async fn serve_node(
     let signing = identity.signing_key().unwrap();
     let pub_key = identity.public_key_hex();
     let name = "peer".to_string();
-    let config = crate::config::Config::default();
+    let mut config = crate::config::Config::default();
+    config.node.inference_port = inference_port;
     let scheduler = Arc::new(SchedulingEngine::new());
     let swarm = Arc::new(SwarmControl::new(
         config.clone(),
@@ -105,10 +108,26 @@ async fn serve_node(
         )
         .ok()
     });
+    let router = Arc::new(crate::data::routing::Router::new(Arc::clone(&swarm), scheduler));
+    let proxy = Arc::new(ProxyClient::new(Duration::from_secs(5)));
+    let node_client = Arc::new(NodeClient::new(signing, node_id, identity.public_key_hex(), Duration::from_secs(5)));
+    let tools = Arc::new(crate::tools::ToolService::bootstrap(&config.tools, &data_dir).await);
+    let mcp_router = Arc::new(crate::mcp::distributed::SwarmToolRouter::new(
+        Arc::clone(&swarm),
+        Arc::clone(&tools),
+        Arc::clone(&node_client),
+    ));
+    let pipelines = Arc::new(crate::pipeline::PipelineExecutor::new(
+        Arc::clone(&swarm),
+        Arc::clone(&router),
+        Arc::clone(&proxy),
+        Arc::clone(&node_client),
+        Arc::clone(&mcp_router),
+    ));
     let state = crate::data::GatewayState {
-        router: Arc::new(crate::data::routing::Router::new(Arc::clone(&swarm), scheduler)),
-        proxy: Arc::new(ProxyClient::new(Duration::from_secs(5))),
-        node_client: Arc::new(NodeClient::new(signing, node_id, identity.public_key_hex(), Duration::from_secs(5))),
+        router,
+        proxy,
+        node_client,
         lms: Arc::new(lms),
         hardware: Arc::new(FixedHardware),
         auth: Arc::new(GatewayAuth {
@@ -120,7 +139,9 @@ async fn serve_node(
         request_timeout: Duration::from_secs(5),
         nonces: Arc::new(NonceCache::default()),
         telemetry: swarm.telemetry(),
-        tools: Arc::new(crate::tools::ToolService::bootstrap(&config.tools, &data_dir).await),
+        tools,
+        mcp_router,
+        pipelines,
         limiter: Arc::new(RateLimiter::new(0)),
         probe_limiter: Arc::new(RateLimiter::new(10)),
         beacon,
@@ -251,7 +272,7 @@ async fn two_nodes_discover_sync_route_and_reconnect_without_duplicates() {
     assert_eq!(peer["trust"], "paired");
     assert_eq!(peer["vram_total_bytes"], 8_000_000_000u64);
     assert_eq!(peer["ram_total_bytes"], 16 * 1024 * 1024 * 1024u64);
-    assert!(peer["hostname"].as_str().unwrap().len() > 0);
+    assert!(!peer["hostname"].as_str().unwrap().is_empty());
     assert!(peer["models"].as_array().unwrap().iter().any(|model| model["id"] == "peer-model" && model["loaded"] == true));
     assert_eq!(peer["inference_url"], format!("http://127.0.0.1:{}", completion.port()));
 

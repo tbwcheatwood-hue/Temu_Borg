@@ -68,18 +68,22 @@ use std::sync::Arc;
     }
 
     fn engine() -> Arc<Orchestrator> {
-        let mut cfg = OrchestratorConfig::default();
-        cfg.agent_timeout_secs = 5;
-        cfg.max_retries = 1;
-        cfg.breaker_cooldown_secs = 0;
+        let cfg = OrchestratorConfig {
+            agent_timeout_secs: 5,
+            max_retries: 1,
+            breaker_cooldown_secs: 0,
+            ..OrchestratorConfig::default()
+        };
         Orchestrator::new(cfg, None)
     }
 
     #[tokio::test]
     async fn a_missing_node_spec_releases_the_gpu_reservation() {
-        let mut cfg = OrchestratorConfig::default();
-        cfg.vram_safety_margin_bytes = 512;
-        cfg.kv_bytes_per_token = 2;
+        let cfg = OrchestratorConfig {
+            vram_safety_margin_bytes: 512,
+            kv_bytes_per_token: 2,
+            ..OrchestratorConfig::default()
+        };
         let orch = Orchestrator::new(cfg, None);
         orch.observe_gpus(vec![GpuDevice {
             index: 0,
@@ -273,8 +277,10 @@ use std::sync::Arc;
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/orch-test");
         std::fs::create_dir_all(&dir).unwrap();
         let store = Arc::new(Store::open(&dir.join("checkpoint.db")).unwrap());
-        let mut cfg = OrchestratorConfig::default();
-        cfg.max_retries = 0;
+        let cfg = OrchestratorConfig {
+            max_retries: 0,
+            ..OrchestratorConfig::default()
+        };
         let orch = Orchestrator::new(cfg, Some(Arc::clone(&store)));
         let workflow = orch
             .run(
@@ -339,8 +345,10 @@ use std::sync::Arc;
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/orch-test");
         std::fs::create_dir_all(&dir).unwrap();
         let store = Arc::new(Store::open(&dir.join("evict.db")).unwrap());
-        let mut cfg = OrchestratorConfig::default();
-        cfg.max_retries = 0;
+        let cfg = OrchestratorConfig {
+            max_retries: 0,
+            ..OrchestratorConfig::default()
+        };
         let orch = Orchestrator::new(cfg, Some(store));
         for id in ["one", "two"] {
             orch.run(
@@ -490,9 +498,11 @@ use std::sync::Arc;
                 Ok(CompleteResponse { text: "partial but real work".into(), total_tokens: 10_000, model: request.model, tools: Vec::new() })
             }
         }
-        let mut cfg = OrchestratorConfig::default();
-        cfg.agent_timeout_secs = 5;
-        cfg.max_tokens_per_agent = 100;
+        let cfg = OrchestratorConfig {
+            agent_timeout_secs: 5,
+            max_tokens_per_agent: 100,
+            ..OrchestratorConfig::default()
+        };
         let orch = Orchestrator::new(cfg, None);
         let workflow = orch
             .run(

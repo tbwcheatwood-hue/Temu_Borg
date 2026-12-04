@@ -8,6 +8,7 @@
 //! OpenAI field the gateway does not model (tools, stop, response_format,
 //! usage, tool_calls, ...) survives the round trip.
 
+use crate::control::swarm_broker::NodeClient;
 use crate::control::SwarmControl;
 use crate::data::routing::RouteTarget;
 use crate::lms::{LmsError, LmsResult};
@@ -58,6 +59,7 @@ impl ProxyClient {
         suffix: &str,
         body: &ChatCompletionRequest,
         swarm: Option<&SwarmControl>,
+        node_client: Option<&NodeClient>,
     ) -> LmsResult<reqwest::Response> {
         let mut attempts: Vec<(&str, Option<SocketAddr>)> =
             Vec::with_capacity(1 + target.backup_inference_addrs.len());
@@ -70,11 +72,24 @@ impl ProxyClient {
                 attempts.push((backup.as_str(), target.backup_api_addrs.get(idx).copied()));
             }
         }
+        let body_bytes = serde_json::to_vec(body)
+            .map_err(|e| LmsError::CliError(format!("serialize request: {e}")))?;
         let mut last_err = None;
         let mut had_connect_failure = false;
         for (idx, (base, ep_addr)) in attempts.iter().enumerate() {
             let url = format!("{base}{suffix}");
-            match client.post(&url).json(body).send().await {
+            let mut req = client
+                .post(&url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json");
+            if target.via_gateway {
+                req = req.header("x-swarm-local-only", "1");
+                if let Some(nc) = node_client
+                    && let Ok(sig_headers) = nc.sign_headers("POST", suffix, &body_bytes)
+                {
+                    req = req.headers(sig_headers);
+                }
+            }
+            match req.body(body_bytes.clone()).send().await {
                 Ok(resp) => {
                     if had_connect_failure
                         && let (Some(swarm), Some(ep)) = (swarm, *ep_addr)
@@ -130,7 +145,7 @@ impl ProxyClient {
         target: &RouteTarget,
         req: &ChatCompletionRequest,
     ) -> LmsResult<serde_json::Value> {
-        self.chat_completion_inner(target, req, None).await
+        self.chat_completion_inner(target, req, None, None).await
     }
 
     /// Forward a non-streaming chat completion, reporting any connect failover
@@ -141,7 +156,18 @@ impl ProxyClient {
         req: &ChatCompletionRequest,
         swarm: &SwarmControl,
     ) -> LmsResult<serde_json::Value> {
-        self.chat_completion_inner(target, req, Some(swarm)).await
+        self.chat_completion_inner(target, req, Some(swarm), None).await
+    }
+
+    /// Forward a non-streaming chat completion, signing `:8080` gateway hops when `target.via_gateway` is set.
+    pub async fn chat_completion_via(
+        &self,
+        target: &RouteTarget,
+        req: &ChatCompletionRequest,
+        swarm: &SwarmControl,
+        node_client: &NodeClient,
+    ) -> LmsResult<serde_json::Value> {
+        self.chat_completion_inner(target, req, Some(swarm), Some(node_client)).await
     }
 
     async fn chat_completion_inner(
@@ -149,9 +175,18 @@ impl ProxyClient {
         target: &RouteTarget,
         req: &ChatCompletionRequest,
         swarm: Option<&SwarmControl>,
+        node_client: Option<&NodeClient>,
     ) -> LmsResult<serde_json::Value> {
         let body = Self::body(req, false);
-        let resp = Self::post_with_connect_failover(&self.client, target, "/v1/chat/completions", &body, swarm).await?;
+        let resp = Self::post_with_connect_failover(
+            &self.client,
+            target,
+            "/v1/chat/completions",
+            &body,
+            swarm,
+            node_client,
+        )
+        .await?;
         let status = resp.status();
         let text = read_capped(resp, UPSTREAM_BODY_CAP).await?;
         if !status.is_success() {
@@ -168,7 +203,7 @@ impl ProxyClient {
         target: &RouteTarget,
         req: &ChatCompletionRequest,
     ) -> LmsResult<Body> {
-        self.stream_chat_completion_inner(target, req, None).await
+        self.stream_chat_completion_inner(target, req, None, None).await
     }
 
     /// Forward a streaming chat completion, reporting connect failover outcomes
@@ -179,7 +214,18 @@ impl ProxyClient {
         req: &ChatCompletionRequest,
         swarm: &SwarmControl,
     ) -> LmsResult<Body> {
-        self.stream_chat_completion_inner(target, req, Some(swarm)).await
+        self.stream_chat_completion_inner(target, req, Some(swarm), None).await
+    }
+
+    /// Forward a streaming chat completion, signing `:8080` gateway hops when `target.via_gateway` is set.
+    pub async fn stream_chat_completion_via(
+        &self,
+        target: &RouteTarget,
+        req: &ChatCompletionRequest,
+        swarm: &SwarmControl,
+        node_client: &NodeClient,
+    ) -> LmsResult<Body> {
+        self.stream_chat_completion_inner(target, req, Some(swarm), Some(node_client)).await
     }
 
     async fn stream_chat_completion_inner(
@@ -187,9 +233,18 @@ impl ProxyClient {
         target: &RouteTarget,
         req: &ChatCompletionRequest,
         swarm: Option<&SwarmControl>,
+        node_client: Option<&NodeClient>,
     ) -> LmsResult<Body> {
         let body = Self::body(req, true);
-        let resp = Self::post_with_connect_failover(&self.stream_client, target, "/v1/chat/completions", &body, swarm).await?;
+        let resp = Self::post_with_connect_failover(
+            &self.stream_client,
+            target,
+            "/v1/chat/completions",
+            &body,
+            swarm,
+            node_client,
+        )
+        .await?;
         let status = resp.status();
         if !status.is_success() {
             let text = read_capped(resp, UPSTREAM_BODY_CAP).await?;
@@ -244,7 +299,7 @@ impl ProxyClient {
         req: &ChatCompletionRequest,
         swarm: Option<&SwarmControl>,
     ) -> LmsResult<serde_json::Value> {
-        let resp = Self::post_with_connect_failover(&self.client, target, "/v1/embeddings", req, swarm).await?;
+        let resp = Self::post_with_connect_failover(&self.client, target, "/v1/embeddings", req, swarm, None).await?;
         let status = resp.status();
         let text = read_capped(resp, UPSTREAM_BODY_CAP).await?;
         if !status.is_success() {
@@ -328,6 +383,9 @@ mod tests {
             mode: crate::data::routing::RoutingMode::ModelAffinity,
             score: 1.0,
             reason: "test".into(),
+            via_gateway: false,
+            affinity_hit: false,
+            warm: true,
         };
         let got = proxy
             .embeddings(&target, &serde_json::json!({"model": "embed", "input": "hi"}))
@@ -394,6 +452,9 @@ mod tests {
             mode: crate::data::routing::RoutingMode::ModelAffinity,
             score: 1.0,
             reason: "test".into(),
+            via_gateway: false,
+            affinity_hit: false,
+            warm: true,
         }
     }
 }

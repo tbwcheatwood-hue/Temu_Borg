@@ -4,6 +4,8 @@
 //! Content-Length framed JSON-RPC. HTTP servers speak JSON-RPC over POST.
 //! Discovered tools are registered with the tool service under `mcp_<server>_<tool>`.
 
+pub mod distributed;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -94,6 +96,17 @@ impl McpHost {
     }
 
     pub async fn call(&self, server: &str, tool: &str, arguments: Value) -> Result<String, String> {
+        self.call_with_timeout(server, tool, arguments, Duration::from_secs(30))
+            .await
+    }
+
+    pub async fn call_with_timeout(
+        &self,
+        server: &str,
+        tool: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> Result<String, String> {
         let session = self
             .sessions
             .lock()
@@ -101,7 +114,7 @@ impl McpHost {
             .get(server)
             .cloned()
             .ok_or_else(|| format!("MCP server `{server}` is not connected"))?;
-        session.call_tool(tool, arguments).await
+        session.call_tool_with_timeout(tool, arguments, timeout).await
     }
 }
 
@@ -116,6 +129,16 @@ trait McpSession: Send + Sync {
     async fn initialize(&self) -> Result<(), String>;
     async fn list_tools(&self) -> Result<Vec<Value>, String>;
     async fn call_tool(&self, name: &str, arguments: Value) -> Result<String, String>;
+    async fn call_tool_with_timeout(
+        &self,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        tokio::time::timeout(timeout, self.call_tool(name, arguments))
+            .await
+            .map_err(|_| format!("MCP request timed out after {}s", timeout.as_secs()))?
+    }
 }
 
 struct StdioSession {
@@ -162,6 +185,17 @@ impl StdioSession {
     }
 
     async fn rpc(&self, method: &str, params: Value, notify: bool) -> Result<Value, String> {
+        self.rpc_with_timeout(method, params, notify, Duration::from_secs(30))
+            .await
+    }
+
+    async fn rpc_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        notify: bool,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         if self.closed.load(Ordering::SeqCst) {
             return Err("MCP server closed its output".into());
         }
@@ -178,7 +212,7 @@ impl StdioSession {
             self.pending.lock().unwrap().remove(&id);
             return Err(error);
         }
-        let message = take_reply(&self.pending, id, rx, Duration::from_secs(30)).await?;
+        let message = take_reply(&self.pending, id, rx, timeout).await?;
         if let Some(error) = message.get("error") {
             return Err(error.to_string());
         }
@@ -265,7 +299,18 @@ impl McpSession for StdioSession {
         Ok(tools)
     }
     async fn call_tool(&self, name: &str, arguments: Value) -> Result<String, String> {
-        let result = self.rpc("tools/call", json!({"name": name, "arguments": arguments}), false).await?;
+        self.call_tool_with_timeout(name, arguments, Duration::from_secs(30))
+            .await
+    }
+    async fn call_tool_with_timeout(
+        &self,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let result = self
+            .rpc_with_timeout("tools/call", json!({"name": name, "arguments": arguments}), false, timeout)
+            .await?;
         render_tool_result(&result)
     }
 }
@@ -358,6 +403,16 @@ impl McpSession for HttpSession {
     async fn call_tool(&self, name: &str, arguments: Value) -> Result<String, String> {
         let result = self.rpc("tools/call", json!({"name": name, "arguments": arguments}), false).await?;
         render_tool_result(&result)
+    }
+    async fn call_tool_with_timeout(
+        &self,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        tokio::time::timeout(timeout, self.call_tool(name, arguments))
+            .await
+            .map_err(|_| format!("MCP request timed out after {}s", timeout.as_secs()))?
     }
 }
 
@@ -526,12 +581,11 @@ mod tests {
         let session = StdioSession::spawn("python3", &["-c".into(), code], &HashMap::new(), || {}).unwrap();
         let started = std::time::Instant::now();
         let grandchild = loop {
-            if let Ok(text) = std::fs::read_to_string(&pid_path) {
-                if let Ok(pid) = text.trim().parse::<u32>() {
-                    if pid != 0 {
-                        break pid;
-                    }
-                }
+            if let Ok(text) = std::fs::read_to_string(&pid_path)
+                && let Ok(pid) = text.trim().parse::<u32>()
+                && pid != 0
+            {
+                break pid;
             }
             assert!(started.elapsed() < Duration::from_secs(2), "child pid was not written");
             std::thread::sleep(Duration::from_millis(20));

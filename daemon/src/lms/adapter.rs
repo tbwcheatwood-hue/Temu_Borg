@@ -13,9 +13,13 @@ pub struct LmsAdapterImpl {
 
 impl LmsAdapterImpl {
     pub fn new() -> Self {
+        Self::with_base(None)
+    }
+
+    pub fn with_base(base: Option<&str>) -> Self {
         Self {
             cli: LmsCli::detect(),
-            rest: LmsRest::new(None),
+            rest: LmsRest::new(base),
         }
     }
 
@@ -37,11 +41,24 @@ impl Default for LmsAdapterImpl {
 #[async_trait]
 impl LmsAdapter for LmsAdapterImpl {
     async fn is_installed(&self) -> bool {
-        self.cli.is_installed()
+        if self.cli.is_installed() {
+            return true;
+        }
+        self.rest.list_models().await.is_ok()
     }
 
     async fn status(&self) -> LmsResult<LmsStatus> {
-        self.cli.status().await
+        match self.cli.status().await {
+            Ok(status) => Ok(status),
+            Err(_) => {
+                let models = self.rest.list_models().await?;
+                Ok(LmsStatus {
+                    server_running: true,
+                    models_loaded: models.into_iter().map(|m| m.identifier).collect(),
+                    ..Default::default()
+                })
+            }
+        }
     }
 
     async fn list_models(&self) -> LmsResult<Vec<LmsModel>> {
@@ -66,7 +83,7 @@ impl LmsAdapter for LmsAdapterImpl {
     }
 
     async fn is_loaded(&self, identifier: &str) -> LmsResult<bool> {
-        let status = self.cli.status().await?;
+        let status = self.status().await?;
         Ok(status.models_loaded.iter().any(|m| m == identifier))
     }
 

@@ -84,7 +84,7 @@ pub struct ToolsConfig {
     pub mcp: Vec<McpServerConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct McpServerConfig {
     pub name: String,
     /// `stdio` or `http`.
@@ -98,6 +98,18 @@ pub struct McpServerConfig {
     pub url: Option<String>,
     #[serde(default)]
     pub env: HashMap<String, String>,
+    /// Default permission tier for tools on this server: `read_only` | `mutating` | `restricted`.
+    #[serde(default)]
+    pub permission_tier: Option<String>,
+    /// Per-tool permission tier overrides (`tool_name` -> `read_only` | `mutating` | `restricted`).
+    #[serde(default)]
+    pub tool_tiers: HashMap<String, String>,
+    /// Execution timeout in seconds (defaults to 30s).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// Max output bytes before safe truncation (defaults to 32768).
+    #[serde(default)]
+    pub max_output_bytes: Option<usize>,
 }
 
 fn default_tools_enabled() -> bool {
@@ -383,6 +395,31 @@ pub struct NodeConfig {
     /// and used for local inference. Peers use the port from their beacon.
     #[serde(default = "default_inference_port")]
     pub inference_port: u16,
+    /// Configurable local inference backend base URL (e.g. `http://127.0.0.1:1234/v1` or `http://127.0.0.1:11434/v1`).
+    #[serde(default)]
+    pub inference_base_url: Option<String>,
+}
+
+impl NodeConfig {
+    /// Returns the local inference origin without trailing `/` or `/v1`.
+    pub fn effective_inference_base(&self) -> String {
+        if let Some(raw) = self
+            .inference_base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let trimmed = raw.trim_end_matches('/');
+            let base = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+            return base.trim_end_matches('/').to_string();
+        }
+        let port = if self.inference_port == 0 {
+            default_inference_port()
+        } else {
+            self.inference_port
+        };
+        format!("http://127.0.0.1:{port}")
+    }
 }
 
 fn default_inference_port() -> u16 {
@@ -404,9 +441,12 @@ pub struct GatewayConfig {
     #[serde(default)]
     pub tls_key: Option<String>,
     /// Plaintext on a non-loopback address refuses to start unless this is set.
-    /// New configs leave it false and bind `127.0.0.1`.
     #[serde(default)]
     pub allow_plaintext_lan: bool,
+    /// Proxy remote `/v1/chat/completions` through peer `:8080` so only `:8080` is required over Tailscale.
+    /// When false, dispatches directly to the peer's inference port (`:1234`).
+    #[serde(default = "default_true")]
+    pub proxy_via_gateway: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -506,6 +546,25 @@ pub struct SchedulingConfig {
     pub concurrency_limit_per_node: usize,
     pub excluded_nodes: Vec<String>,
     pub manual_priorities: Vec<ManualNodePriority>,
+    /// Minimum free VRAM percentage floor (default 15%).
+    #[serde(default = "default_vram_floor_percent")]
+    pub vram_floor_percent: f32,
+    /// Minimum free VRAM floor in MiB (default 1536 MiB).
+    #[serde(default = "default_vram_floor_min_mb")]
+    pub vram_floor_min_mb: u64,
+    /// Wait window in ms for a busy warm node before failing over to a cold node (default 5000ms).
+    #[serde(default = "default_warm_wait_window_ms")]
+    pub warm_wait_window_ms: u64,
+}
+
+fn default_vram_floor_percent() -> f32 {
+    15.0
+}
+fn default_vram_floor_min_mb() -> u64 {
+    1536
+}
+fn default_warm_wait_window_ms() -> u64 {
+    5000
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -615,7 +674,7 @@ pub struct ManualNodePriority {
     pub priority: i32,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VramConfig {
     pub safety_margin_bytes: u64,
     pub load_timeout_secs: u64,
@@ -623,6 +682,25 @@ pub struct VramConfig {
     /// System RAM left for the OS and desktop. `0` uses 2 GiB.
     #[serde(default)]
     pub ram_reserve_bytes: u64,
+    /// Per-node model-swap cooldown in seconds (default 120s).
+    #[serde(default = "default_model_swap_cooldown_secs")]
+    pub model_swap_cooldown_secs: u64,
+}
+
+fn default_model_swap_cooldown_secs() -> u64 {
+    120
+}
+
+impl Default for VramConfig {
+    fn default() -> Self {
+        Self {
+            safety_margin_bytes: 0,
+            load_timeout_secs: 0,
+            unload_timeout_secs: 0,
+            ram_reserve_bytes: 0,
+            model_swap_cooldown_secs: default_model_swap_cooldown_secs(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -664,15 +742,17 @@ impl Default for Config {
                 name: hostname::get().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|_| "lm-swarm-node".to_string()),
                 data_dir: None,
                 inference_port: default_inference_port(),
+                inference_base_url: None,
             },
             gateway: GatewayConfig {
-                bind_addr: "127.0.0.1:8080".parse().unwrap(),
+                bind_addr: "0.0.0.0:8080".parse().unwrap(),
                 request_timeout_secs: 300,
                 max_request_body_bytes: 16 * 1024 * 1024,
                 rate_limit_rps: 0,
                 tls_cert: None,
                 tls_key: None,
-                allow_plaintext_lan: false,
+                allow_plaintext_lan: true,
+                proxy_via_gateway: true,
             },
             discovery: DiscoveryConfig {
                 enabled: true,
@@ -700,15 +780,19 @@ impl Default for Config {
             },
             scheduling: SchedulingConfig {
                 profile: SchedulingProfile::Balanced,
-                concurrency_limit_per_node: 4,
+                concurrency_limit_per_node: 1,
                 excluded_nodes: Vec::new(),
                 manual_priorities: Vec::new(),
+                vram_floor_percent: default_vram_floor_percent(),
+                vram_floor_min_mb: default_vram_floor_min_mb(),
+                warm_wait_window_ms: default_warm_wait_window_ms(),
             },
             vram: VramConfig {
                 safety_margin_bytes: 2 * 1024 * 1024 * 1024, // 2 GiB
                 load_timeout_secs: 300,
                 unload_timeout_secs: 120,
                 ram_reserve_bytes: 0,
+                model_swap_cooldown_secs: default_model_swap_cooldown_secs(),
             },
             auth: AuthConfig {
                 enabled: true,
@@ -925,6 +1009,37 @@ impl Config {
             && port > 0
         {
             self.discovery.tailscale_peer_port = Some(port);
+        }
+        if let Some(val) = get("LM_SWARM_BIND_ADDR")
+            && let Ok(addr) = val.trim().parse::<SocketAddr>()
+        {
+            self.gateway.bind_addr = addr;
+        }
+        if let Some(val) = get("LM_SWARM_ALLOW_PLAINTEXT_LAN") {
+            match val.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => self.gateway.allow_plaintext_lan = true,
+                "0" | "false" | "no" | "off" => self.gateway.allow_plaintext_lan = false,
+                _ => {}
+            }
+        }
+        if let Some(val) = get("LM_SWARM_INFERENCE_URL") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                self.node.inference_base_url = Some(trimmed.to_string());
+            }
+        }
+        if let Some(val) = get("LM_SWARM_INFERENCE_PORT")
+            && let Ok(port) = val.trim().parse::<u16>()
+            && port > 0
+        {
+            self.node.inference_port = port;
+        }
+        if let Some(val) = get("LM_SWARM_PROXY_VIA_GATEWAY") {
+            match val.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => self.gateway.proxy_via_gateway = true,
+                "0" | "false" | "no" | "off" => self.gateway.proxy_via_gateway = false,
+                _ => {}
+            }
         }
         if let Some(val) = get("LM_SWARM_IDE_ALLOW_REMOTE") {
             match val.trim().to_ascii_lowercase().as_str() {
@@ -1173,7 +1288,9 @@ mod tests {
         Config::write_default(&path).unwrap();
         let loaded = Config::load(&path).unwrap();
         assert!(!loaded.node.name.is_empty());
-        assert_eq!(loaded.gateway.bind_addr.to_string(), "127.0.0.1:8080");
+        assert_eq!(loaded.gateway.bind_addr.to_string(), "0.0.0.0:8080");
+        assert!(loaded.gateway.allow_plaintext_lan);
+        assert!(loaded.gateway.proxy_via_gateway);
         assert!(loaded.auth.enabled);
         let gateway_key = loaded.auth.gateway_api_key.as_deref().unwrap_or("");
         let admin_key = loaded.auth.admin_api_key.as_deref().unwrap_or("");
@@ -1328,6 +1445,7 @@ telemetry_interval_ms = 1000
         cfg.gateway.tls_cert = None;
         cfg.gateway.tls_key = None;
         cfg.gateway.bind_addr = "0.0.0.0:8080".parse().unwrap();
+        cfg.gateway.allow_plaintext_lan = false;
         assert!(cfg.validate().is_err());
         cfg.gateway.allow_plaintext_lan = true;
         assert!(cfg.validate().is_ok());

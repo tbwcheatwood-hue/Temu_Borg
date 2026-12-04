@@ -142,6 +142,18 @@ export interface NodeGpu {
   temperature_c?: number | null;
 }
 
+export interface McpToolInfo {
+  name: string;
+  server: string;
+  description: string;
+  input_schema?: unknown;
+  permission_tier: "read_only" | "mutating" | "restricted";
+  node_id: string;
+  node_name: string;
+  os: string;
+  roles?: string[];
+}
+
 export interface NodeInfo {
   node_id: string;
   name: string;
@@ -151,13 +163,26 @@ export interface NodeInfo {
   bind_addr?: string | null;
   lan_ips?: string[];
   tailscale_ips?: string[];
+  tailscale_ip?: string | null;
   api_port: number;
   os?: string;
   arch?: string;
   trust: string;
   connection_state: string;
+  state?: "online" | "draining" | "degraded" | string;
   availability?: string;
   accepting_workloads?: boolean;
+  draining?: boolean;
+  lock_loaded_model?: boolean;
+  pinned_models?: string[];
+  roles?: string[];
+  mcp_allowlist?: string[];
+  mcp_denylist?: string[];
+  mcp_tools?: McpToolInfo[];
+  in_flight_requests?: number;
+  max_concurrency?: number;
+  circuit_open?: boolean;
+  consecutive_failures?: number;
   active_endpoint?: string | null;
   suspended?: boolean;
   online: boolean;
@@ -169,6 +194,9 @@ export interface NodeInfo {
   ram_available_bytes?: number | null;
   vram_total_bytes: number | null;
   vram_used_bytes: number | null;
+  vram_total_mb?: number;
+  vram_used_mb?: number;
+  vram_free_mb?: number;
   gpus?: NodeGpu[];
   models?: NodeModel[];
   capabilities?: string[];
@@ -392,16 +420,20 @@ export async function agentCompletion(
       // ignore a partial event
     }
   };
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() ?? "";
-    lines.forEach(handle);
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      lines.forEach(handle);
+    }
+    buffer += decoder.decode();
+    if (buffer) handle(buffer);
+  } finally {
+    reader.cancel().catch(() => {});
   }
-  buffer += decoder.decode();
-  if (buffer) handle(buffer);
 }
 
 export type RunMode = "automatic" | "direct" | "swarm" | "consensus" | "resource-saver";
@@ -635,4 +667,273 @@ export function vramPercent(used: number | null | undefined, total: number | nul
   if (used == null || total == null || total === 0 || Number.isNaN(used) || Number.isNaN(total)) return "—";
   return `${Math.round((used / total) * 100)}%`;
 }
+
+// ---------------------------------------------------------------------------
+// Tailscale Discovery, Drain, Node Settings, Live Verification & Pipelines
+// ---------------------------------------------------------------------------
+
+export interface TailscaleDiscoveryResult {
+  available: boolean;
+  error: string | null;
+  total_candidates: number;
+  discovered: string[];
+}
+
+export async function discoverTailscalePeers(): Promise<TailscaleDiscoveryResult> {
+  return (await request("/api/nodes/discover-tailscale", { method: "POST" }, "admin")).json();
+}
+
+export async function toggleNodeDrain(nodeId: string, draining: boolean): Promise<NodeInfo> {
+  return (
+    await request(
+      `/api/nodes/${encodeURIComponent(nodeId)}/drain`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ draining }),
+      },
+      "admin",
+    )
+  ).json();
+}
+
+export async function updateNodeSettings(
+  nodeId: string,
+  patch: {
+    roles?: string[];
+    pinned_models?: string[];
+    lock_loaded_model?: boolean;
+    mcp_allowlist?: string[];
+    mcp_denylist?: string[];
+    draining?: boolean;
+    max_concurrency?: number;
+  },
+): Promise<NodeInfo> {
+  return (
+    await request(
+      `/api/nodes/${encodeURIComponent(nodeId)}/settings`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      },
+      "admin",
+    )
+  ).json();
+}
+
+export interface NodeProbeResult {
+  ok: boolean;
+  node_id: string;
+  node_name: string;
+  model: string | null;
+  latency_ms: number;
+  tokens_per_sec: number | null;
+  output: string;
+  error: string | null;
+}
+
+export async function testNodeInference(
+  nodeId: string,
+  prompt?: string,
+  model?: string,
+): Promise<NodeProbeResult> {
+  return (
+    await request(
+      `/api/nodes/${encodeURIComponent(nodeId)}/test-inference`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt, model }),
+      },
+      "admin",
+    )
+  ).json();
+}
+
+export interface FanoutTestResponse {
+  prompt: string;
+  tested_nodes: number;
+  results: NodeProbeResult[];
+}
+
+export async function testMultiNodeFanout(
+  prompt: string,
+  model?: string,
+): Promise<FanoutTestResponse> {
+  return (
+    await request(
+      "/api/nodes/test-fanout",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt, model }),
+      },
+      "admin",
+    )
+  ).json();
+}
+
+export async function listSwarmMcpTools(): Promise<{ tools: McpToolInfo[]; pending_approvals: unknown[] }> {
+  return (await request("/api/mcp/registry", {}, "admin")).json();
+}
+
+export async function resolveMcpApproval(approvalId: string, approved: boolean): Promise<void> {
+  await request(
+    `/api/mcp/approvals/${encodeURIComponent(approvalId)}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ approved }),
+    },
+    pipelineAuthKind(),
+  );
+}
+
+export interface PipelineStageSpec {
+  stage_id: string;
+  role: string;
+  preferred_model?: string | null;
+  required_mcp_tools?: string[];
+  required_os?: string | null;
+  system_prompt: string;
+  input_template: string;
+  timeout_ms: number;
+  max_tokens: number;
+  loop_back_to?: string | null;
+  max_iterations?: number | null;
+}
+
+export interface PipelineSpec {
+  name: string;
+  max_iterations: number;
+  require_approval_for_mutating?: boolean;
+  strict_roles?: boolean;
+  stages: (PipelineStageSpec | { group_id: string; parallel: PipelineStageSpec[] })[];
+}
+
+export interface MissingCapability {
+  stage_id: string;
+  kind: string;
+  detail: string;
+}
+
+export interface PreflightReport {
+  ok: boolean;
+  checked_nodes: number;
+  eligible_nodes: number;
+  missing_capabilities: MissingCapability[];
+  stage_assignments: Record<string, string>;
+}
+
+export interface PipelineEventPayload {
+  event: string;
+  run_id: string;
+  ok?: boolean;
+  checked_nodes?: number;
+  eligible_nodes?: number;
+  missing_capabilities?: MissingCapability[];
+  stage_assignments?: Record<string, string>;
+  name?: string;
+  max_iterations?: number;
+  stage_id?: string;
+  role?: string;
+  node_id?: string;
+  node_name?: string;
+  model?: string;
+  affinity_hit?: boolean;
+  iteration?: number;
+  tool?: string;
+  target_node_id?: string;
+  permission_tier?: string;
+  approval_id?: string;
+  args?: unknown;
+  latency_ms?: number;
+  output?: string;
+  truncated?: boolean;
+  delta?: string;
+  from_stage_id?: string;
+  to_stage_id?: string;
+  reason?: string;
+  failed_node_id?: string;
+  new_node_id?: string | null;
+  loop_limit_reached?: boolean;
+  final_artifact?: {
+    stage_id: string;
+    node_name: string;
+    model: string;
+    output: string;
+  } | null;
+  error?: string | null;
+}
+
+function pipelineAuthKind(): AuthKind {
+  return getApiKey() ? "gateway" : getAdminKey() ? "admin" : "none";
+}
+
+export async function getPipelinePresets(): Promise<PipelineSpec[]> {
+  const body = await (await request("/api/pipelines/presets", {}, pipelineAuthKind())).json();
+  return (body.presets ?? []) as PipelineSpec[];
+}
+
+export async function preflightPipeline(
+  specOrText: { spec?: PipelineSpec; spec_text?: string },
+): Promise<PreflightReport> {
+  return (
+    await request(
+      "/api/pipelines/preflight",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(specOrText),
+      },
+      pipelineAuthKind(),
+    )
+  ).json();
+}
+
+export async function runPipelineStream(
+  payload: { prompt: string; spec?: PipelineSpec; spec_text?: string },
+  onEvent: (event: PipelineEventPayload) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const res = await request(
+    "/api/pipelines/run",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...payload, stream: true }),
+      signal,
+    },
+    pipelineAuthKind(),
+  );
+  if (!res.body) throw new ApiError(res.status, "no response body");
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const handle = (line: string) => {
+    const match = line.match(/^data:\s*(.*)$/);
+    if (!match || match[1] === "[DONE]") return;
+    try {
+      onEvent(JSON.parse(match[1]) as PipelineEventPayload);
+    } catch {
+      // ignore partial SSE line
+    }
+  };
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      lines.forEach(handle);
+    }
+    buffer += decoder.decode();
+    if (buffer) handle(buffer);
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+}
+
 

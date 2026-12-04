@@ -86,6 +86,26 @@ pub struct NodeInfo {
     pub availability: PeerAvailability,
     /// Whether this node is currently accepting new workloads.
     pub accepting_workloads: bool,
+    /// Detected Tailscale IPv4 address (`100.64.0.0/10`), if present.
+    pub tailscale_ip: Option<String>,
+    /// Models pinned on this node (protected from eviction).
+    pub pinned_models: Vec<String>,
+    /// When true, never trigger a model swap on this node.
+    pub lock_loaded_model: bool,
+    /// When true, node is draining: no new tasks/stages routed; active requests finish cleanly.
+    pub draining: bool,
+    /// Per-node MCP tool allowlist (empty = allow all except denylist).
+    pub mcp_allowlist: Vec<String>,
+    /// Per-node MCP tool denylist.
+    pub mcp_denylist: Vec<String>,
+    /// Optional per-node concurrency override (`None` uses global `max_concurrency`).
+    pub max_concurrency: Option<usize>,
+    /// Last time a model swap occurred on this node.
+    pub last_model_swap: Option<Instant>,
+    /// True when the per-node circuit breaker is tripped open.
+    pub circuit_open: bool,
+    /// Advertised MCP tools reported by this peer.
+    pub mcp_tools: Vec<crate::mcp::distributed::AdvertisedMcpTool>,
 }
 
 /// Direction-agnostic connection state for a peer, tracked by the heartbeat
@@ -119,5 +139,39 @@ impl NodeInfo {
             .iter()
             .find(|ep| ep.socket_addr() == active)
             .map(|ep| &ep.metrics)
+    }
+
+    /// Operational state label exposed in identity, health, and node APIs.
+    pub fn operational_state(&self) -> &'static str {
+        if self.draining || !self.accepting_workloads {
+            "draining"
+        } else if self.circuit_open || !self.is_healthy() {
+            "degraded"
+        } else {
+            "online"
+        }
+    }
+
+    /// Returns `(total_mb, used_mb, free_mb)` from the freest/largest GPU, or `(0, 0, 0)`.
+    pub fn vram_mb(&self) -> (u64, u64, u64) {
+        let Some(hw) = self.hardware.as_ref() else {
+            return (0, 0, 0);
+        };
+        let Some(gpu) = hw
+            .gpus
+            .iter()
+            .filter(|g| g.vram_total_bytes.is_some())
+            .max_by_key(|g| {
+                g.vram_total_bytes
+                    .unwrap_or(0)
+                    .saturating_sub(g.vram_used_bytes.unwrap_or(0))
+            })
+        else {
+            return (0, 0, 0);
+        };
+        let total = gpu.vram_total_bytes.unwrap_or(0) / (1024 * 1024);
+        let used = gpu.vram_used_bytes.unwrap_or(0) / (1024 * 1024);
+        let free = total.saturating_sub(used);
+        (total, used, free)
     }
 }

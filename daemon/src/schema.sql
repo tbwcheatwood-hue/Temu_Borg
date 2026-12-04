@@ -81,3 +81,18 @@ CREATE TABLE IF NOT EXISTS peer_endpoints (
     last_seen      INTEGER NOT NULL,
     PRIMARY KEY (node_id, address, api_port)
 );
+
+CREATE TABLE IF NOT EXISTS node_settings (
+    node_id           TEXT PRIMARY KEY,
+    pinned_models     TEXT NOT NULL DEFAULT '[]',
+    lock_loaded_model INTEGER NOT NULL DEFAULT 0,
+    mcp_allowlist     TEXT NOT NULL DEFAULT '[]',
+    mcp_denylist      TEXT NOT NULL DEFAULT '[]',
+    draining          INTEGER NOT NULL DEFAULT 0,
+    max_concurrency   INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS manual_peers (
+    address  TEXT PRIMARY KEY,
+    added_at INTEGER NOT NULL
+);

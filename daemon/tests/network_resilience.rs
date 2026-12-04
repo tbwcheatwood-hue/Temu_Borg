@@ -86,6 +86,7 @@ async fn spawn_test_node(
     let pub_key = identity.public_key_hex();
     let store = Arc::new(Store::open(&data_dir.join("swarm.db")).unwrap());
     let mut config = Config::default();
+    config.node.inference_port = inference_port;
     config.auth.trusted_nodes = trusted.iter().map(|id| id.to_hex()).collect();
     let scheduler = Arc::new(SchedulingEngine::new());
     let swarm = Arc::new(SwarmControl::new(
@@ -129,15 +130,31 @@ async fn spawn_test_node(
         .ok()
     });
 
+    let router = Arc::new(Router::new(Arc::clone(&swarm), scheduler));
+    let proxy = Arc::new(ProxyClient::new(Duration::from_secs(5)));
+    let node_client = Arc::new(NodeClient::new(
+        signing,
+        node_id,
+        identity.public_key_hex(),
+        Duration::from_secs(5),
+    ));
+    let tools = Arc::new(lm_swarm_daemon::tools::ToolService::bootstrap(&config.tools, &data_dir).await);
+    let mcp_router = Arc::new(lm_swarm_daemon::mcp::distributed::SwarmToolRouter::new(
+        Arc::clone(&swarm),
+        Arc::clone(&tools),
+        Arc::clone(&node_client),
+    ));
+    let pipelines = Arc::new(lm_swarm_daemon::pipeline::PipelineExecutor::new(
+        Arc::clone(&swarm),
+        Arc::clone(&router),
+        Arc::clone(&proxy),
+        Arc::clone(&node_client),
+        Arc::clone(&mcp_router),
+    ));
     let state = GatewayState {
-        router: Arc::new(Router::new(Arc::clone(&swarm), scheduler)),
-        proxy: Arc::new(ProxyClient::new(Duration::from_secs(5))),
-        node_client: Arc::new(NodeClient::new(
-            signing,
-            node_id,
-            identity.public_key_hex(),
-            Duration::from_secs(5),
-        )),
+        router,
+        proxy,
+        node_client,
         lms: Arc::new(lms),
         hardware: Arc::new(FixedHardware),
         auth: Arc::new(GatewayAuth {
@@ -149,7 +166,9 @@ async fn spawn_test_node(
         request_timeout: Duration::from_secs(5),
         nonces: Arc::new(NonceCache::default()),
         telemetry: swarm.telemetry(),
-        tools: Arc::new(lm_swarm_daemon::tools::ToolService::bootstrap(&config.tools, &data_dir).await),
+        tools,
+        mcp_router,
+        pipelines,
         limiter: Arc::new(RateLimiter::new(0)),
         probe_limiter: Arc::new(RateLimiter::new(10)),
         beacon,
@@ -240,6 +259,7 @@ fn make_swarm() -> Arc<SwarmControl> {
     swarm
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_peer_info(
     ident: &NodeIdentity,
     ip: IpAddr,
@@ -652,7 +672,12 @@ async fn test_06_and_07_simultaneous_wifi_ethernet_and_live_failover() {
     let resp = coord
         .state
         .proxy
-        .chat_completion(&target, &serde_json::json!({"model": "test-model", "messages": [{"role": "user", "content": "hi"}]}))
+        .chat_completion_via(
+            &target,
+            &serde_json::json!({"model": "test-model", "messages": [{"role": "user", "content": "hi"}]}),
+            &coord.state.swarm,
+            &coord.state.node_client,
+        )
         .await
         .unwrap();
     assert_eq!(resp["choices"][0]["message"]["content"], "from-eth");
@@ -679,7 +704,12 @@ async fn test_06_and_07_simultaneous_wifi_ethernet_and_live_failover() {
     let resp2 = coord
         .state
         .proxy
-        .chat_completion(&target2, &serde_json::json!({"model": "test-model", "messages": [{"role": "user", "content": "hi again"}]}))
+        .chat_completion_via(
+            &target2,
+            &serde_json::json!({"model": "test-model", "messages": [{"role": "user", "content": "hi again"}]}),
+            &coord.state.swarm,
+            &coord.state.node_client,
+        )
         .await
         .unwrap();
     assert_eq!(resp2["choices"][0]["message"]["content"], "from-wifi");
@@ -1153,6 +1183,9 @@ async fn test_14_data_plane_connect_failover_and_no_duplicate_on_http_error() {
         mode: RoutingMode::ModelAffinity,
         score: 1.0,
         reason: "test".into(),
+        via_gateway: false,
+        affinity_hit: false,
+        warm: true,
     };
     let req = serde_json::json!({
         "model": "test-model",
@@ -1189,6 +1222,9 @@ async fn test_14_data_plane_connect_failover_and_no_duplicate_on_http_error() {
         mode: RoutingMode::ModelAffinity,
         score: 1.0,
         reason: "test".into(),
+        via_gateway: false,
+        affinity_hit: false,
+        warm: true,
     };
     let err = proxy.chat_completion_reporting(&target_http_err, &req, swarm.as_ref()).await.unwrap_err();
     assert!(err.to_string().contains("500"));

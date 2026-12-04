@@ -1,0 +1,1090 @@
+//! Distributed MCP tool host and cross-node tool router.
+//!
+//! Each worker `lm-swarm` daemon exposes its local MCP and sandboxed tools at
+//! `GET /api/mcp/tools` and `POST /api/mcp/execute`. The coordinator maintains
+//! a swarm-wide tool registry mapping `node::tool` and capability-routed tool
+//! names to their hosting Tailscale nodes, enforcing allowlists/denylists,
+//! execution timeouts, safe output truncation, and approval hooks for mutating
+//! or restricted tools.
+
+use crate::control::swarm_broker::NodeClient;
+use crate::control::SwarmControl;
+use crate::identity::NodeId;
+use crate::tools::registry::ToolSafety;
+use crate::tools::ToolService;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
+
+pub const DEFAULT_MCP_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 32_768;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionTier {
+    ReadOnly,
+    Mutating,
+    Restricted,
+}
+
+impl PermissionTier {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "read_only" | "readonly" | "read-only" => Some(Self::ReadOnly),
+            "mutating" | "write" => Some(Self::Mutating),
+            "restricted" | "exec" | "admin" => Some(Self::Restricted),
+            _ => None,
+        }
+    }
+
+    pub fn requires_approval(self) -> bool {
+        matches!(self, Self::Mutating | Self::Restricted)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::Mutating => "mutating",
+            Self::Restricted => "restricted",
+        }
+    }
+}
+
+impl std::fmt::Display for PermissionTier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Infer a conservative permission tier from a tool's name and safety metadata.
+pub fn infer_permission_tier(name: &str, safety: ToolSafety, configured: Option<&str>) -> PermissionTier {
+    if let Some(raw) = configured
+        && let Some(tier) = PermissionTier::parse(raw)
+    {
+        return tier;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("run_command")
+        || lower.contains("exec")
+        || lower.contains("shell")
+        || lower.contains("bash")
+        || lower.contains("powershell")
+        || lower.contains("delete")
+        || lower.contains("remove")
+        || lower.contains("kill")
+        || safety == ToolSafety::HighRisk
+        || safety == ToolSafety::Destructive
+    {
+        return PermissionTier::Restricted;
+    }
+    if lower.contains("write")
+        || lower.contains("edit")
+        || lower.contains("create")
+        || lower.contains("mkdir")
+        || lower.contains("update")
+        || lower.contains("set_")
+        || lower.contains("post")
+        || lower.contains("put")
+        || safety == ToolSafety::ModerateRisk
+    {
+        // Note: `mcp_echo` / read/list/get/search tools stay ReadOnly unless explicitly mutating.
+        if lower.contains("read")
+            || lower.contains("list")
+            || lower.contains("get_")
+            || lower.contains("search")
+            || lower.contains("echo")
+            || lower.contains("status")
+            || lower.contains("inspect")
+        {
+            return PermissionTier::ReadOnly;
+        }
+        return PermissionTier::Mutating;
+    }
+    match safety {
+        ToolSafety::ReadOnly | ToolSafety::LowRisk => PermissionTier::ReadOnly,
+        ToolSafety::ModerateRisk => {
+            if lower.contains("write") || lower.contains("edit") || lower.contains("put") {
+                PermissionTier::Mutating
+            } else {
+                PermissionTier::ReadOnly
+            }
+        }
+        ToolSafety::HighRisk | ToolSafety::Destructive => PermissionTier::Restricted,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdvertisedMcpTool {
+    pub name: String,
+    pub server: String,
+    pub description: String,
+    pub input_schema: Value,
+    pub permission_tier: PermissionTier,
+    pub node_id: String,
+    pub node_name: String,
+    pub os: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpExecuteRequest {
+    pub tool: String,
+    #[serde(default)]
+    pub args: Value,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub approved: bool,
+    #[serde(default)]
+    pub approval_id: Option<String>,
+    #[serde(default)]
+    pub caller_node_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpExecuteResult {
+    pub ok: bool,
+    pub status: String,
+    pub exit_code: i32,
+    pub output: String,
+    pub truncated: bool,
+    pub latency_ms: u64,
+    pub node_id: String,
+    pub tool: String,
+    pub permission_tier: PermissionTier,
+    #[serde(default)]
+    pub approval_id: Option<String>,
+}
+
+/// Safely truncate output at UTF-8 char boundaries and append a clear marker.
+pub fn truncate_output(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_string(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = text[..end].to_string();
+    out.push_str(&format!("\n... [TRUNCATED: output exceeded {max_bytes} bytes]"));
+    (out, true)
+}
+
+fn pattern_matches(pattern: &str, tool: &str) -> bool {
+    let p = pattern.trim();
+    if p.is_empty() {
+        return false;
+    }
+    if let Some(prefix) = p.strip_suffix('*') {
+        tool.starts_with(prefix)
+    } else {
+        p == tool
+    }
+}
+
+/// Enforce per-node allowlists and denylists. Denylist always wins; a non-empty
+/// allowlist restricts execution to matching tool names or `prefix*` patterns.
+pub fn is_tool_allowed(tool: &str, allowlist: &[String], denylist: &[String]) -> bool {
+    if denylist.iter().any(|p| pattern_matches(p, tool)) {
+        return false;
+    }
+    if allowlist.is_empty() {
+        return true;
+    }
+    allowlist.iter().any(|p| pattern_matches(p, tool))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingApprovalInfo {
+    pub approval_id: String,
+    pub tool: String,
+    pub node_id: String,
+    pub permission_tier: PermissionTier,
+    pub args: Value,
+}
+
+struct PendingApproval {
+    info: PendingApprovalInfo,
+    tx: Option<oneshot::Sender<bool>>,
+}
+
+struct ApprovedGrant {
+    tool: String,
+    node_id: String,
+    expires_at: Instant,
+}
+
+const APPROVAL_GRANT_TTL: Duration = Duration::from_secs(300);
+
+pub struct ApprovalBroker {
+    pending: std::sync::Mutex<HashMap<String, PendingApproval>>,
+    approved_grants: std::sync::Mutex<HashMap<String, ApprovedGrant>>,
+}
+
+impl Default for ApprovalBroker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ApprovalBroker {
+    pub fn new() -> Self {
+        Self {
+            pending: std::sync::Mutex::new(HashMap::new()),
+            approved_grants: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn request_approval(
+        &self,
+        tool: String,
+        node_id: String,
+        permission_tier: PermissionTier,
+        args: Value,
+    ) -> (String, oneshot::Receiver<bool>) {
+        let approval_id = uuid::Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel();
+        let info = PendingApprovalInfo {
+            approval_id: approval_id.clone(),
+            tool,
+            node_id,
+            permission_tier,
+            args,
+        };
+        self.pending.lock().unwrap().insert(
+            approval_id.clone(),
+            PendingApproval { info, tx: Some(tx) },
+        );
+        (approval_id, rx)
+    }
+
+    /// Create a stateless pending approval request (for direct HTTP calls without a stream waiter).
+    pub fn create_pending_request(
+        &self,
+        tool: String,
+        node_id: String,
+        permission_tier: PermissionTier,
+        args: Value,
+    ) -> String {
+        let approval_id = uuid::Uuid::new_v4().to_string();
+        let info = PendingApprovalInfo {
+            approval_id: approval_id.clone(),
+            tool,
+            node_id,
+            permission_tier,
+            args,
+        };
+        self.pending
+            .lock()
+            .unwrap()
+            .insert(approval_id.clone(), PendingApproval { info, tx: None });
+        approval_id
+    }
+
+    /// Mint a server-side single-use approval grant for trusted internal policy exemptions.
+    pub fn issue_internal_grant(&self, tool: String, node_id: String) -> String {
+        let grant_id = uuid::Uuid::new_v4().to_string();
+        let mut grants = self.approved_grants.lock().unwrap();
+        let now = Instant::now();
+        grants.retain(|_, g| g.expires_at > now);
+        grants.insert(
+            grant_id.clone(),
+            ApprovedGrant {
+                tool,
+                node_id,
+                expires_at: now + APPROVAL_GRANT_TTL,
+            },
+        );
+        grant_id
+    }
+
+    pub fn resolve(&self, approval_id: &str, approved: bool) -> bool {
+        if let Some(entry) = self.pending.lock().unwrap().remove(approval_id) {
+            if approved {
+                let mut grants = self.approved_grants.lock().unwrap();
+                let now = Instant::now();
+                grants.retain(|_, g| g.expires_at > now);
+                grants.insert(
+                    approval_id.to_string(),
+                    ApprovedGrant {
+                        tool: entry.info.tool,
+                        node_id: entry.info.node_id,
+                        expires_at: now + APPROVAL_GRANT_TTL,
+                    },
+                );
+            }
+            if let Some(tx) = entry.tx {
+                let _ = tx.send(approved);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Atomically verify and consume a single-use server-approved grant for `(tool, node_id)`.
+    pub fn consume_approved_grant(&self, approval_id: &str, tool: &str, node_id: &str) -> bool {
+        let mut grants = self.approved_grants.lock().unwrap();
+        let now = Instant::now();
+        grants.retain(|_, g| g.expires_at > now);
+        let Some(grant) = grants.get(approval_id) else {
+            return false;
+        };
+        if grant.tool != tool || grant.node_id != node_id || grant.expires_at <= now {
+            return false;
+        }
+        let _ = grants.remove(approval_id);
+        true
+    }
+
+    pub fn list_pending(&self) -> Vec<PendingApprovalInfo> {
+        self.pending
+            .lock()
+            .unwrap()
+            .values()
+            .map(|p| p.info.clone())
+            .collect()
+    }
+}
+
+/// Swarm-wide MCP tool registry and execution router.
+pub struct SwarmToolRouter {
+    swarm: Arc<SwarmControl>,
+    tools: Arc<ToolService>,
+    node_client: Arc<NodeClient>,
+    remote_catalog: RwLock<HashMap<NodeId, Vec<AdvertisedMcpTool>>>,
+    pub approvals: Arc<ApprovalBroker>,
+}
+
+impl SwarmToolRouter {
+    pub fn new(
+        swarm: Arc<SwarmControl>,
+        tools: Arc<ToolService>,
+        node_client: Arc<NodeClient>,
+    ) -> Self {
+        Self {
+            swarm,
+            tools,
+            node_client,
+            remote_catalog: RwLock::new(HashMap::new()),
+            approvals: Arc::new(ApprovalBroker::new()),
+        }
+    }
+
+    fn configured_tier(&self, server: &str, tool_name: &str) -> Option<String> {
+        let cfg = self.tools.config();
+        let mcp = cfg.mcp.iter().find(|m| m.name == server)?;
+        let raw_tool = tool_name
+            .strip_prefix(&format!("mcp_{server}_"))
+            .unwrap_or(tool_name);
+        mcp.tool_tiers
+            .get(tool_name)
+            .or_else(|| mcp.tool_tiers.get(raw_tool))
+            .cloned()
+            .or_else(|| mcp.permission_tier.clone())
+    }
+
+    fn max_output_for_tool(&self, server: &str) -> usize {
+        self.tools
+            .config()
+            .mcp
+            .iter()
+            .find(|m| m.name == server)
+            .and_then(|m| m.max_output_bytes)
+            .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES)
+    }
+
+    fn default_timeout_ms_for_tool(&self, server: &str) -> u64 {
+        self.tools
+            .config()
+            .mcp
+            .iter()
+            .find(|m| m.name == server)
+            .and_then(|m| m.timeout_secs)
+            .map(|s| s.saturating_mul(1000))
+            .unwrap_or(DEFAULT_MCP_TIMEOUT_MS)
+    }
+
+    /// Tools hosted locally on this worker node (filtered by local allowlist/denylist).
+    pub fn local_tools(&self) -> Vec<AdvertisedMcpTool> {
+        let self_id = self.swarm.identity();
+        let self_info = self.swarm.node_info(&self_id);
+        let node_name = self_info
+            .as_ref()
+            .map(|n| n.name.clone())
+            .unwrap_or_else(|| self.swarm.config().node.name.clone());
+        let os = self_info
+            .as_ref()
+            .map(|n| n.os.clone())
+            .unwrap_or_else(|| std::env::consts::OS.to_string());
+        let roles = self_info.as_ref().map(|n| n.roles.clone()).unwrap_or_default();
+        let allowlist = self_info
+            .as_ref()
+            .map(|n| n.mcp_allowlist.clone())
+            .unwrap_or_default();
+        let denylist = self_info
+            .as_ref()
+            .map(|n| n.mcp_denylist.clone())
+            .unwrap_or_default();
+
+        self.tools
+            .mcp_tools_metadata()
+            .into_iter()
+            .filter(|(t, _)| is_tool_allowed(&t.name, &allowlist, &denylist))
+            .map(|(t, server)| {
+                let tier_cfg = self.configured_tier(&server, &t.name);
+                let permission_tier = infer_permission_tier(&t.name, t.safety, tier_cfg.as_deref());
+                AdvertisedMcpTool {
+                    name: t.name,
+                    server,
+                    description: t.description,
+                    input_schema: t.parameters,
+                    permission_tier,
+                    node_id: self_id.to_hex(),
+                    node_name: node_name.clone(),
+                    os: os.clone(),
+                    roles: roles.clone(),
+                }
+            })
+            .collect()
+    }
+
+    /// Record advertised MCP tools received from a remote peer's status or identity endpoint.
+    pub fn update_peer_tools(&self, node_id: NodeId, mut tools: Vec<AdvertisedMcpTool>) {
+        let node_hex = node_id.to_hex();
+        let info = self.swarm.node_info(&node_id);
+        for t in &mut tools {
+            t.node_id = node_hex.clone();
+            if let Some(ref n) = info {
+                if t.node_name.is_empty() {
+                    t.node_name = n.name.clone();
+                }
+                if t.os.is_empty() {
+                    t.os = n.os.clone();
+                }
+                t.roles = n.roles.clone();
+            }
+        }
+        self.remote_catalog.write().unwrap().insert(node_id, tools);
+    }
+
+    pub fn tools_for_node(&self, node_id: &NodeId) -> Vec<AdvertisedMcpTool> {
+        if *node_id == self.swarm.identity() {
+            return self.local_tools();
+        }
+        if let Some(list) = self.remote_catalog.read().unwrap().get(node_id).cloned()
+            && !list.is_empty()
+        {
+            return list;
+        }
+        self.swarm
+            .node_info(node_id)
+            .map(|n| n.mcp_tools)
+            .unwrap_or_default()
+    }
+
+    /// All tools currently advertised across local + online, non-draining remote peers.
+    pub fn all_tools(&self) -> Vec<AdvertisedMcpTool> {
+        let mut out = Vec::new();
+        let self_id = self.swarm.identity();
+        if self.swarm.execution_ready(&self_id) {
+            out.extend(self.local_tools());
+        }
+        let remote = self.remote_catalog.read().unwrap();
+        for info in self.swarm.all_nodes() {
+            if info.node_id == self_id || !self.swarm.execution_ready(&info.node_id) {
+                continue;
+            }
+            let tools = remote
+                .get(&info.node_id)
+                .filter(|v| !v.is_empty())
+                .unwrap_or(&info.mcp_tools);
+            for t in tools {
+                if is_tool_allowed(&t.name, &info.mcp_allowlist, &info.mcp_denylist) {
+                    out.push(t.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolve a `node::tool` reference or plain `tool` name with optional OS/role hints.
+    pub fn resolve_target(
+        &self,
+        tool_ref: &str,
+        os_hint: Option<&str>,
+        role_hint: Option<&str>,
+    ) -> Result<(NodeId, String, PermissionTier), String> {
+        let catalog = self.all_tools();
+        if let Some((node_sel, tool_name)) = tool_ref.split_once("::") {
+            let sel = node_sel.trim();
+            let tool_name = tool_name.trim();
+            let target_node = self
+                .swarm
+                .all_nodes()
+                .into_iter()
+                .find(|n| {
+                    n.node_id.to_hex() == sel
+                        || n.node_id.to_hex().starts_with(sel)
+                        || n.name.eq_ignore_ascii_case(sel)
+                        || (!n.hostname.is_empty() && n.hostname.eq_ignore_ascii_case(sel))
+                })
+                .ok_or_else(|| format!("unknown node '{sel}' in tool reference '{tool_ref}'"))?;
+            if !self.swarm.execution_ready(&target_node.node_id) {
+                return Err(format!(
+                    "node '{}' is {} and cannot execute MCP tool '{}'",
+                    target_node.name,
+                    target_node.operational_state(),
+                    tool_name
+                ));
+            }
+            let tier = catalog
+                .iter()
+                .find(|t| t.node_id == target_node.node_id.to_hex() && t.name == tool_name)
+                .map(|t| t.permission_tier)
+                .ok_or_else(|| {
+                    format!(
+                        "tool '{}' is not available on node '{}'",
+                        tool_name, target_node.name
+                    )
+                })?;
+            return Ok((target_node.node_id, tool_name.to_string(), tier));
+        }
+
+        let tool_name = tool_ref.trim();
+        let mut matches: Vec<&AdvertisedMcpTool> = catalog
+            .iter()
+            .filter(|t| t.name == tool_name)
+            .filter(|t| {
+                os_hint
+                    .is_none_or(|os| t.os.eq_ignore_ascii_case(os))
+            })
+            .filter(|t| {
+                role_hint.is_none_or(|role| {
+                    t.roles.iter().any(|r| r.eq_ignore_ascii_case(role))
+                })
+            })
+            .collect();
+
+        if matches.is_empty() && (os_hint.is_some() || role_hint.is_some()) {
+            return Err(format!(
+                "no online non-draining node satisfies tool '{tool_name}' with os={os_hint:?} role={role_hint:?}"
+            ));
+        }
+
+        if matches.is_empty() {
+            return Err(format!("tool '{tool_name}' not found on any active swarm node"));
+        }
+
+        // Prefer local node if equal, otherwise first healthy match.
+        let self_hex = self.swarm.identity().to_hex();
+        matches.sort_by_key(|t| t.node_id != self_hex);
+        let chosen = matches[0];
+        let node_id = NodeId::try_from(chosen.node_id.as_str())
+            .map_err(|e| format!("invalid node id in catalog: {e}"))?;
+        Ok((node_id, chosen.name.clone(), chosen.permission_tier))
+    }
+
+    /// Execute a tool locally on this worker node with allowlist/denylist,
+    /// schema validation, server-side approval enforcement, timeout, and output truncation.
+    ///
+    /// Raw client `approved: true` flags without a verified server-issued
+    /// `approval_id` are never trusted for `mutating` / `restricted` tools.
+    pub async fn execute_local(
+        &self,
+        req: McpExecuteRequest,
+        trusted_signed_peer: bool,
+    ) -> McpExecuteResult {
+        let started = Instant::now();
+        let self_id = self.swarm.identity();
+        let self_hex = self_id.to_hex();
+        let self_info = self.swarm.node_info(&self_id);
+        let allowlist = self_info
+            .as_ref()
+            .map(|n| n.mcp_allowlist.clone())
+            .unwrap_or_default();
+        let denylist = self_info
+            .as_ref()
+            .map(|n| n.mcp_denylist.clone())
+            .unwrap_or_default();
+
+        let meta = self
+            .tools
+            .mcp_tools_metadata()
+            .into_iter()
+            .find(|(t, _)| t.name == req.tool || (req.tool == "qr" && t.name == "qr_generate"));
+
+        let Some((tool_def, server)) = meta else {
+            return McpExecuteResult {
+                ok: false,
+                status: "not_found".into(),
+                exit_code: 404,
+                output: format!("unknown tool '{}'", req.tool),
+                truncated: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                node_id: self_hex,
+                tool: req.tool,
+                permission_tier: PermissionTier::ReadOnly,
+                approval_id: None,
+            };
+        };
+
+        let tier_cfg = self.configured_tier(&server, &tool_def.name);
+        let tier = infer_permission_tier(&tool_def.name, tool_def.safety, tier_cfg.as_deref());
+
+        if !is_tool_allowed(&tool_def.name, &allowlist, &denylist) {
+            return McpExecuteResult {
+                ok: false,
+                status: "denied_by_policy".into(),
+                exit_code: 403,
+                output: format!(
+                    "tool '{}' is blocked by this node's MCP allowlist/denylist",
+                    tool_def.name
+                ),
+                truncated: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                node_id: self_hex,
+                tool: tool_def.name,
+                permission_tier: tier,
+                approval_id: None,
+            };
+        }
+
+        if let Err(err) = crate::tools::schema::validate(&tool_def.parameters, &req.args) {
+            return McpExecuteResult {
+                ok: false,
+                status: "invalid_args".into(),
+                exit_code: 400,
+                output: format!("invalid arguments for '{}': {err}", tool_def.name),
+                truncated: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                node_id: self_hex,
+                tool: tool_def.name,
+                permission_tier: tier,
+                approval_id: None,
+            };
+        }
+
+        if tier.requires_approval() {
+            let local_grant_ok = req
+                .approval_id
+                .as_deref()
+                .is_some_and(|id| self.approvals.consume_approved_grant(id, &tool_def.name, &self_hex));
+            let peer_grant_ok = trusted_signed_peer
+                && req.approved
+                && req
+                    .approval_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty());
+            if !(local_grant_ok || peer_grant_ok) {
+                let approval_id = self.approvals.create_pending_request(
+                    tool_def.name.clone(),
+                    self_hex.clone(),
+                    tier,
+                    req.args.clone(),
+                );
+                return McpExecuteResult {
+                    ok: false,
+                    status: "approval_required".into(),
+                    exit_code: 403,
+                    output: format!(
+                        "tool '{}' has permission tier '{}' and requires server-approved approval_id '{}'",
+                        tool_def.name, tier, approval_id
+                    ),
+                    truncated: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    node_id: self_hex,
+                    tool: tool_def.name,
+                    permission_tier: tier,
+                    approval_id: Some(approval_id),
+                };
+            }
+        }
+
+        let timeout_ms = req
+            .timeout_ms
+            .unwrap_or_else(|| self.default_timeout_ms_for_tool(&server))
+            .max(100);
+        let max_bytes = self.max_output_for_tool(&server);
+        let res = self
+            .tools
+            .execute_with_timeout(&tool_def.name, req.args, Duration::from_millis(timeout_ms))
+            .await;
+        let (output, truncated) = truncate_output(&res.output, max_bytes);
+
+        McpExecuteResult {
+            ok: res.ok,
+            status: if res.ok { "ok".into() } else { "error".into() },
+            exit_code: if res.ok { 0 } else { 1 },
+            output,
+            truncated,
+            latency_ms: started.elapsed().as_millis() as u64,
+            node_id: self_hex,
+            tool: tool_def.name,
+            permission_tier: tier,
+            approval_id: None,
+        }
+    }
+
+    /// Dispatch a tool call across the swarm (`node::tool` or capability-routed).
+    pub async fn dispatch(
+        &self,
+        tool_ref: &str,
+        args: Value,
+        os_hint: Option<&str>,
+        role_hint: Option<&str>,
+        approval_id: Option<String>,
+        timeout_ms: Option<u64>,
+    ) -> McpExecuteResult {
+        let started = Instant::now();
+        let self_id = self.swarm.identity();
+        let (target_id, tool_name, tier) = match self.resolve_target(tool_ref, os_hint, role_hint) {
+            Ok(resolved) => resolved,
+            Err(msg) => {
+                return McpExecuteResult {
+                    ok: false,
+                    status: "routing_failed".into(),
+                    exit_code: 404,
+                    output: msg,
+                    truncated: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    node_id: self_id.to_hex(),
+                    tool: tool_ref.to_string(),
+                    permission_tier: PermissionTier::ReadOnly,
+                    approval_id: None,
+                };
+            }
+        };
+
+        if target_id == self_id {
+            let req = McpExecuteRequest {
+                tool: tool_name,
+                args,
+                timeout_ms,
+                approved: false,
+                approval_id,
+                caller_node_id: Some(self_id.to_hex()),
+            };
+            return self.execute_local(req, false).await;
+        }
+
+        if tier.requires_approval() {
+            let target_hex = target_id.to_hex();
+            let grant_ok = approval_id
+                .as_deref()
+                .is_some_and(|id| self.approvals.consume_approved_grant(id, &tool_name, &target_hex));
+            if !grant_ok {
+                let pending_id = self.approvals.create_pending_request(
+                    tool_name.clone(),
+                    target_id.to_hex(),
+                    tier,
+                    args,
+                );
+                return McpExecuteResult {
+                    ok: false,
+                    status: "approval_required".into(),
+                    exit_code: 403,
+                    output: format!(
+                        "remote tool '{}' has permission tier '{}' and requires server-approved approval_id '{}'",
+                        tool_name, tier, pending_id
+                    ),
+                    truncated: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    node_id: target_id.to_hex(),
+                    tool: tool_name,
+                    permission_tier: tier,
+                    approval_id: Some(pending_id),
+                };
+            }
+        }
+
+        let req = McpExecuteRequest {
+            tool: tool_name.clone(),
+            args,
+            timeout_ms,
+            approved: true,
+            approval_id,
+            caller_node_id: Some(self_id.to_hex()),
+        };
+
+        let Some(target_info) = self.swarm.node_info(&target_id) else {
+            return McpExecuteResult {
+                ok: false,
+                status: "node_not_found".into(),
+                exit_code: 404,
+                output: format!("target node {target_id} vanished"),
+                truncated: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                node_id: target_id.to_hex(),
+                tool: tool_name,
+                permission_tier: tier,
+                approval_id: None,
+            };
+        };
+
+        let addr: SocketAddr = target_info
+            .active_endpoint
+            .unwrap_or_else(|| SocketAddr::new(target_info.address, target_info.api_port));
+        let body = serde_json::to_value(&req).unwrap_or(Value::Null);
+        let call_timeout = Duration::from_millis(timeout_ms.unwrap_or(DEFAULT_MCP_TIMEOUT_MS) + 5_000);
+        match self
+            .node_client
+            .post_signed_json(addr, "/api/mcp/execute", &body, call_timeout)
+            .await
+        {
+            Ok((status, val)) => {
+                if let Ok(parsed) = serde_json::from_value::<McpExecuteResult>(val.clone()) {
+                    parsed
+                } else {
+                    McpExecuteResult {
+                        ok: (200..300).contains(&status),
+                        status: format!("http_{status}"),
+                        exit_code: if (200..300).contains(&status) { 0 } else { i32::from(status) },
+                        output: val.to_string(),
+                        truncated: false,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        node_id: target_id.to_hex(),
+                        tool: tool_name,
+                        permission_tier: tier,
+                        approval_id: None,
+                    }
+                }
+            }
+            Err(e) => McpExecuteResult {
+                ok: false,
+                status: "remote_error".into(),
+                exit_code: 502,
+                output: format!("remote MCP execution on {} failed: {e}", target_info.name),
+                truncated: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                node_id: target_id.to_hex(),
+                tool: tool_name,
+                permission_tier: tier,
+                approval_id: None,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::control::{SchedulingEngine, VramBroker};
+    use crate::identity::NodeIdentity;
+    use crate::registry::ModelRegistry;
+    use crate::store::Store;
+
+    #[test]
+    fn allowlist_and_denylist_enforcement() {
+        assert!(is_tool_allowed("read_file", &[], &[]));
+        assert!(!is_tool_allowed("run_command", &[], &["run_command".into()]));
+        assert!(!is_tool_allowed("mcp_git_push", &["mcp_git_*".into()], &["mcp_git_push".into()]));
+        assert!(is_tool_allowed("mcp_git_status", &["mcp_git_*".into()], &["mcp_git_push".into()]));
+        assert!(!is_tool_allowed("write_file", &["read_file".into()], &[]));
+    }
+
+    #[test]
+    fn output_truncation_is_utf8_safe_and_marked() {
+        let input = "hello ".repeat(100);
+        let (out, truncated) = truncate_output(&input, 64);
+        assert!(truncated);
+        assert!(out.contains("[TRUNCATED: output exceeded 64 bytes]"));
+        let emoji = "🦀".repeat(30);
+        let (out2, truncated2) = truncate_output(&emoji, 10);
+        assert!(truncated2);
+        assert!(out2.is_char_boundary(out2.len()));
+    }
+
+    #[tokio::test]
+    async fn cross_node_mcp_routing_and_approval_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("mcp.db")).unwrap());
+        let ident = NodeIdentity::generate("coord".into()).unwrap();
+        let mut cfg = Config::default();
+        cfg.tools.workspace = Some(dir.path().join("ws").display().to_string());
+        cfg.tools.mcp.clear();
+        let swarm = Arc::new(SwarmControl::new(
+            cfg.clone(),
+            ident.id(),
+            Arc::new(SchedulingEngine::new()),
+            Arc::new(VramBroker::new(cfg.vram.clone())),
+            store,
+            Arc::new(RwLock::new(ModelRegistry::new())),
+        ));
+        swarm.register_self("coord".into(), "linux".into(), "x86_64".into(), 8080);
+
+        let peer_id = NodeId::from_bytes([42u8; 32]);
+        swarm.handle_discovery_event(crate::discovery::DiscoveryEvent::PeerDiscovered(
+            crate::discovery::PeerInfo {
+                node_id: peer_id,
+                name: "win-worker".into(),
+                address: "100.64.0.55".parse().unwrap(),
+                api_port: 8080,
+                models: vec![],
+                gpu_vendor: None,
+                vram_total_bytes: None,
+                vram_used_bytes: None,
+                rpc_port: 0,
+                inference_port: 1234,
+                sig: "sig-win".into(),
+                last_seen: Instant::now(),
+                source: crate::link::DiscoverySource::Tailscale,
+                interface: Some("tailscale0".into()),
+                network_type: crate::discovery::NetworkType::Virtual,
+            },
+        ));
+        swarm.set_trust(peer_id, crate::identity::TrustState::Trusted);
+        swarm.set_connection_state(peer_id, crate::control::ConnectionState::Connected);
+        swarm.update_node_settings(
+            peer_id,
+            Some(vec!["windows-tools".into()]),
+            crate::store::NodeSettings {
+                mcp_allowlist: vec!["mcp_win_screenshot".into()],
+                mcp_denylist: vec!["mcp_win_wipe".into()],
+                ..Default::default()
+            },
+        );
+        // Set peer OS to windows
+        {
+            // Simulate status update with windows OS
+            let status = crate::control::swarm_broker::NodeStatus {
+                node_id: peer_id.to_hex(),
+                os: "windows".into(),
+                hostname: "win-box".into(),
+                ..Default::default()
+            };
+            swarm.apply_remote_status(peer_id, &status);
+        }
+
+        let tools = Arc::new(ToolService::bootstrap(&cfg.tools, dir.path()).await);
+        let nc = Arc::new(NodeClient::new(
+            ident.signing_key().unwrap(),
+            ident.id(),
+            ident.public_key_hex(),
+            Duration::from_secs(5),
+        ));
+        let router = SwarmToolRouter::new(Arc::clone(&swarm), tools, nc);
+
+        router.update_peer_tools(
+            peer_id,
+            vec![
+                AdvertisedMcpTool {
+                    name: "mcp_win_screenshot".into(),
+                    server: "win".into(),
+                    description: "Capture".into(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                    permission_tier: PermissionTier::ReadOnly,
+                    node_id: peer_id.to_hex(),
+                    node_name: "win-worker".into(),
+                    os: "windows".into(),
+                    roles: vec!["windows-tools".into()],
+                },
+                AdvertisedMcpTool {
+                    name: "mcp_win_wipe".into(),
+                    server: "win".into(),
+                    description: "Blocked".into(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                    permission_tier: PermissionTier::Restricted,
+                    node_id: peer_id.to_hex(),
+                    node_name: "win-worker".into(),
+                    os: "windows".into(),
+                    roles: vec!["windows-tools".into()],
+                },
+            ],
+        );
+
+        // Capability routing by OS picks win-worker
+        let (target, tool, tier) = router
+            .resolve_target("mcp_win_screenshot", Some("windows"), None)
+            .unwrap();
+        assert_eq!(target, peer_id);
+        assert_eq!(tool, "mcp_win_screenshot");
+        assert_eq!(tier, PermissionTier::ReadOnly);
+
+        // Explicit node::tool routing works by node name
+        let (target2, tool2, _) = router
+            .resolve_target("win-worker::mcp_win_screenshot", None, None)
+            .unwrap();
+        assert_eq!(target2, peer_id);
+        assert_eq!(tool2, "mcp_win_screenshot");
+
+        // Denylisted tool is hidden and rejected
+        assert!(router.resolve_target("win-worker::mcp_win_wipe", None, None).is_err());
+
+        // Local mutating tool cannot bypass approval by setting raw approved=true without approval_id.
+        let res = router
+            .execute_local(
+                McpExecuteRequest {
+                    tool: "write_file".into(),
+                    args: serde_json::json!({"path": "a.txt", "content": "hi"}),
+                    timeout_ms: None,
+                    approved: true,
+                    approval_id: None,
+                    caller_node_id: None,
+                },
+                false,
+            )
+            .await;
+        assert!(!res.ok);
+        assert_eq!(res.status, "approval_required");
+        let approval_id = res.approval_id.expect("server must return pending approval_id");
+
+        // Resolving via ApprovalBroker enables single-use execution.
+        assert!(router.approvals.resolve(&approval_id, true));
+        let res_ok = router
+            .execute_local(
+                McpExecuteRequest {
+                    tool: "write_file".into(),
+                    args: serde_json::json!({"path": "a.txt", "content": "hi"}),
+                    timeout_ms: None,
+                    approved: false,
+                    approval_id: Some(approval_id.clone()),
+                    caller_node_id: None,
+                },
+                false,
+            )
+            .await;
+        assert!(res_ok.ok, "{}", res_ok.output);
+
+        // Reusing the same single-use approval_id a second time is rejected.
+        let replay = router
+            .execute_local(
+                McpExecuteRequest {
+                    tool: "write_file".into(),
+                    args: serde_json::json!({"path": "a.txt", "content": "hi2"}),
+                    timeout_ms: None,
+                    approved: true,
+                    approval_id: Some(approval_id),
+                    caller_node_id: None,
+                },
+                false,
+            )
+            .await;
+        assert!(!replay.ok);
+        assert_eq!(replay.status, "approval_required");
+
+        // Invalid arguments are rejected before execution against input_schema.
+        let bad_args = router
+            .execute_local(
+                McpExecuteRequest {
+                    tool: "read_file".into(),
+                    args: serde_json::json!({}),
+                    timeout_ms: None,
+                    approved: false,
+                    approval_id: None,
+                    caller_node_id: None,
+                },
+                false,
+            )
+            .await;
+        assert!(!bad_args.ok);
+        assert_eq!(bad_args.status, "invalid_args");
+        assert_eq!(bad_args.exit_code, 400);
+    }
+}

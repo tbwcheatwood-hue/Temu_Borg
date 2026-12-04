@@ -32,7 +32,7 @@ const STATUS_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 /// TCP connect timeout when probing candidate Tailscale peers.
 const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Total HTTP request timeout when fetching `/api/node/identity`.
-const PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(4);
+const PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum concurrent HTTP identity probes per poll cycle.
 const MAX_CONCURRENT_PROBES: usize = 8;
 /// Maximum backoff when Tailscale is missing, stopped, or failing.
@@ -213,6 +213,108 @@ async fn poll_tailscale_status() -> Result<Vec<TailscaleCandidate>, PollError> {
 
     let raw = String::from_utf8_lossy(&output.stdout);
     parse_tailscale_status(&raw).map_err(|e| PollError::ParseFailed(e.to_string()))
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TailscaleDiscoveryResult {
+    pub available: bool,
+    pub error: Option<String>,
+    pub total_candidates: usize,
+    pub discovered: Vec<String>,
+}
+
+/// Detect the local machine's Tailscale IPv4 address (`100.64.0.0/10`) via
+/// local network interfaces without blocking on external subprocesses.
+pub fn detect_local_tailscale_ip() -> Option<String> {
+    let reachable = crate::discovery::interfaces::local_reachable_addresses();
+    reachable.tailscale_ips.first().cloned()
+}
+
+/// Asynchronous Tailscale IPv4 detection: checks local interfaces first,
+/// falling back to `tailscale ip -4` via `tokio::process::Command` with timeout.
+pub async fn detect_local_tailscale_ip_async() -> Option<String> {
+    if let Some(ip) = detect_local_tailscale_ip() {
+        return Some(ip);
+    }
+    let output = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::process::Command::new("tailscale")
+            .args(["ip", "-4"])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines()
+        .map(str::trim)
+        .find(|line| line.parse::<Ipv4Addr>().is_ok_and(is_tailscale_cgnat))
+        .map(str::to_string)
+}
+
+/// One-shot Tailscale peer discovery via `tailscale status --json` and probing
+/// `http://<peer-ip>:<port>/api/node/identity` with a 2s timeout.
+pub async fn discover_tailscale_peers_once(
+    swarm: &Arc<SwarmControl>,
+    port: u16,
+) -> TailscaleDiscoveryResult {
+    let candidates = match poll_tailscale_status().await {
+        Ok(c) => c,
+        Err(err) => {
+            return TailscaleDiscoveryResult {
+                available: false,
+                error: Some(err.to_string()),
+                total_candidates: 0,
+                discovered: Vec::new(),
+            };
+        }
+    };
+    let total_candidates = candidates.len();
+    let Ok(client) = reqwest::Client::builder()
+        .connect_timeout(PROBE_CONNECT_TIMEOUT)
+        .timeout(PROBE_TOTAL_TIMEOUT)
+        .build()
+    else {
+        return TailscaleDiscoveryResult {
+            available: false,
+            error: Some("failed to build HTTP probe client".into()),
+            total_candidates,
+            discovered: Vec::new(),
+        };
+    };
+    let local_ifaces = Arc::new(enumerate_interfaces());
+    let self_id = swarm.identity();
+    let mut join_set = JoinSet::new();
+    for candidate in candidates {
+        let ip = IpAddr::V4(candidate.ip);
+        if !swarm.subnet_filter().allows_ip(ip) {
+            continue;
+        }
+        let client = client.clone();
+        let ifaces = Arc::clone(&local_ifaces);
+        join_set.spawn(async move {
+            let peer = probe_candidate(&client, &candidate, port, self_id, &ifaces).await;
+            (candidate, peer)
+        });
+    }
+    let mut discovered = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok((candidate, Some(peer))) = joined {
+            let label = format!("{} ({})", peer.name, candidate.ip);
+            let _ = swarm.handle_discovery_event(DiscoveryEvent::PeerDiscovered(peer));
+            discovered.push(label);
+        }
+    }
+    TailscaleDiscoveryResult {
+        available: true,
+        error: None,
+        total_candidates,
+        discovered,
+    }
 }
 
 /// Probe a Tailscale peer's `/api/node/identity` endpoint and verify its signed beacon.

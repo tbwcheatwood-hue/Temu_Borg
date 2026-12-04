@@ -24,6 +24,7 @@ pub mod mcp;
 pub mod capabilities;
 pub mod orchestrator;
 pub mod ide;
+pub mod pipeline;
 
 #[cfg(test)]
 mod node_pair_test;
@@ -133,19 +134,29 @@ pub async fn run(config: Config) -> Result<()> {
         std::env::consts::ARCH.to_string(),
         gateway_port,
     );
+    if swarm.node_info(&node_id).and_then(|n| n.tailscale_ip).is_none() {
+        let swarm_ts = Arc::clone(&swarm);
+        tokio::spawn(async move {
+            if let Some(ip) = discovery::tailscale::detect_local_tailscale_ip_async().await {
+                swarm_ts.set_local_tailscale_ip(ip);
+            }
+        });
+    }
 
     // Data-plane smart router (delegates to control-plane scheduling engine).
     let data_router: Arc<DataRouter> = Arc::new(DataRouter::new(Arc::clone(&swarm), Arc::clone(&scheduler)));
     let proxy: Arc<ProxyClient> = Arc::new(ProxyClient::new(Duration::from_secs(config.gateway.request_timeout_secs)));
 
-    // --- LM Studio adapter ---
-    let lms: Arc<dyn lms::LmsAdapter> = Arc::new(LmsAdapterImpl::new());
+    // --- LM Studio / OpenAI-compatible local inference adapter ---
+    let lms: Arc<dyn lms::LmsAdapter> = Arc::new(LmsAdapterImpl::with_base(Some(
+        &config.node.effective_inference_base(),
+    )));
     if lms.is_installed().await {
-        info!("LM Studio CLI detected");
+        info!(base = %config.node.effective_inference_base(), "local inference backend detected");
     } else {
         // Every lifecycle and inventory call will fail with LmsNotInstalled;
         // the node still serves as a gateway for its peers.
-        warn!("LM Studio CLI (lms) not found on PATH; this node cannot host models");
+        warn!("local inference backend not detected; this node serves as a gateway/worker");
     }
 
     // --- Hardware adapter ---
@@ -214,6 +225,28 @@ pub async fn run(config: Config) -> Result<()> {
         identity.public_key_hex(),
         Duration::from_secs(config.vram.load_timeout_secs),
     ));
+    let tools = {
+        let tools = Arc::new(crate::tools::ToolService::bootstrap(&config.tools, &data_dir).await);
+        let registry_for_tools = Arc::clone(&registry);
+        tools.set_registry_hook(Arc::new(move |model, native| {
+            if let Some(entry) = registry_for_tools.write().unwrap().get_mut(model) {
+                entry.capabilities.tool_calling = Some(native);
+            }
+        }));
+        tools
+    };
+    let mcp_router = Arc::new(crate::mcp::distributed::SwarmToolRouter::new(
+        Arc::clone(&swarm),
+        Arc::clone(&tools),
+        Arc::clone(&node_client),
+    ));
+    let pipelines = Arc::new(crate::pipeline::PipelineExecutor::new(
+        Arc::clone(&swarm),
+        Arc::clone(&data_router),
+        Arc::clone(&proxy),
+        Arc::clone(&node_client),
+        Arc::clone(&mcp_router),
+    ));
     let state = GatewayState {
         swarm: Arc::clone(&swarm),
         router: Arc::clone(&data_router),
@@ -230,19 +263,9 @@ pub async fn run(config: Config) -> Result<()> {
         request_timeout: Duration::from_secs(config.gateway.request_timeout_secs),
         nonces: Arc::new(Default::default()),
         telemetry: swarm.telemetry(),
-        tools: {
-            let tools = Arc::new(
-                crate::tools::ToolService::bootstrap(&config.tools, &data_dir)
-                    .await,
-            );
-            let registry_for_tools = Arc::clone(&registry);
-            tools.set_registry_hook(Arc::new(move |model, native| {
-                if let Some(entry) = registry_for_tools.write().unwrap().get_mut(model) {
-                    entry.capabilities.tool_calling = Some(native);
-                }
-            }));
-            tools
-        },
+        tools,
+        mcp_router,
+        pipelines,
         limiter: Arc::new(RateLimiter::new(config.gateway.rate_limit_rps)),
         probe_limiter: Arc::new(RateLimiter::new(crate::data::gateway::PROBE_RPS)),
         beacon: Arc::clone(&beacon_factory),
@@ -429,9 +452,15 @@ pub async fn run(config: Config) -> Result<()> {
         }));
     }
 
-    let manual_peers: Vec<crate::config::PeerAddress> = config
-        .discovery
-        .manual_peers
+    let mut manual_peer_strings = config.discovery.manual_peers.clone();
+    if let Ok(saved_manual) = store.manual_peers() {
+        for p in saved_manual {
+            if !manual_peer_strings.contains(&p) {
+                manual_peer_strings.push(p);
+            }
+        }
+    }
+    let manual_peers: Vec<crate::config::PeerAddress> = manual_peer_strings
         .iter()
         .filter_map(|peer| crate::config::parse_manual_peer(peer).ok())
         .collect();

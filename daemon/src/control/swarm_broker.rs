@@ -129,6 +129,18 @@ pub struct NodeStatus {
     pub models: Vec<RemoteModel>,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub draining: bool,
+    #[serde(default)]
+    pub lock_loaded_model: bool,
+    #[serde(default)]
+    pub pinned_models: Vec<String>,
+    #[serde(default)]
+    pub tailscale_ip: Option<String>,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub mcp_tools: Vec<crate::mcp::distributed::AdvertisedMcpTool>,
 }
 
 /// One model the peer actually has. Size is omitted when the peer does not know it.
@@ -215,6 +227,51 @@ impl NodeClient {
             pub_key_hex,
             lifecycle_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn sign_headers(
+        &self,
+        method: &str,
+        path: &str,
+        bytes: &[u8],
+    ) -> Result<axum::http::HeaderMap, BrokerError> {
+        NodeRequestAuth::headers_for(
+            &self.signing_key,
+            self.node_id,
+            &self.pub_key_hex,
+            method,
+            path,
+            bytes,
+        )
+        .map_err(|e| BrokerError::Unavailable(format!("signing request: {e}")))
+    }
+
+    pub async fn post_signed_json(
+        &self,
+        addr: SocketAddr,
+        path: &str,
+        body: &serde_json::Value,
+        timeout: Duration,
+    ) -> Result<(u16, serde_json::Value), BrokerError> {
+        let url = format!("http://{addr}{path}");
+        let bytes = serde_json::to_vec(body)
+            .map_err(|e| BrokerError::Unavailable(format!("serialize body: {e}")))?;
+        let headers = self.sign_headers("POST", path, &bytes)?;
+        let response = self
+            .client
+            .post(&url)
+            .timeout(timeout)
+            .headers(headers)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|e| BrokerError::Unavailable(format!("{url}: {e}")))?;
+        let status = response.status().as_u16();
+        let text = response.text().await.unwrap_or_default();
+        let parsed = serde_json::from_str(&text)
+            .unwrap_or_else(|_| serde_json::json!({ "raw": text }));
+        Ok((status, parsed))
     }
 
     fn lifecycle_lock(&self, node: NodeId) -> Arc<tokio::sync::Mutex<()>> {

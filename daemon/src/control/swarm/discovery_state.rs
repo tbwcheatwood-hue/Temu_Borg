@@ -57,6 +57,21 @@ impl SwarmControl {
                     }
                 }
             }
+            let persisted_roles = self.store.node_roles(&peer.node_id).unwrap_or_default();
+            let persisted_settings = self.store.get_node_settings(&peer.node_id).unwrap_or_default();
+            self.vram_broker
+                .set_node_locked(peer.node_id, persisted_settings.lock_loaded_model);
+            self.vram_broker
+                .set_pinned_models(peer.node_id, persisted_settings.pinned_models.clone());
+            let tailscale_ip = crate::discovery::is_tailscale_ip(peer.address)
+                .then(|| peer.address.to_string())
+                .or_else(|| {
+                    endpoints
+                        .iter()
+                        .find(|ep| crate::discovery::is_tailscale_ip(ep.address))
+                        .map(|ep| ep.address.to_string())
+                });
+            let draining = persisted_settings.draining;
             nodes.entry(peer.node_id).or_insert(NodeInfo {
                 node_id: peer.node_id,
                 name: peer.name,
@@ -72,7 +87,7 @@ impl SwarmControl {
                 link: None,
                 rpc_port: 0,
                 inference_port: peer.inference_port,
-                roles: Vec::new(),
+                roles: persisted_roles,
                 health_score: 0.5,
                 consecutive_failures: 0,
                 quarantined_until: None,
@@ -88,8 +103,22 @@ impl SwarmControl {
                 active_endpoint: Some(pinned_sa),
                 pinned_endpoint: Some(pinned_sa),
                 last_route_switch: None,
-                availability: PeerAvailability::Unknown,
-                accepting_workloads: true,
+                availability: if draining {
+                    PeerAvailability::NotAcceptingWorkloads
+                } else {
+                    PeerAvailability::Unknown
+                },
+                accepting_workloads: !draining,
+                tailscale_ip,
+                pinned_models: persisted_settings.pinned_models,
+                lock_loaded_model: persisted_settings.lock_loaded_model,
+                draining,
+                mcp_allowlist: persisted_settings.mcp_allowlist,
+                mcp_denylist: persisted_settings.mcp_denylist,
+                max_concurrency: persisted_settings.max_concurrency,
+                last_model_swap: None,
+                circuit_open: false,
+                mcp_tools: Vec::new(),
             });
         }
     }
@@ -280,6 +309,22 @@ impl SwarmControl {
         } else {
             EndpointTrust::Candidate
         };
+        let persisted_roles = self.store.node_roles(&peer.node_id).unwrap_or_default();
+        let persisted_settings = self.store.get_node_settings(&peer.node_id).unwrap_or_default();
+        self.vram_broker
+            .set_node_locked(peer.node_id, persisted_settings.lock_loaded_model);
+        self.vram_broker
+            .set_pinned_models(peer.node_id, persisted_settings.pinned_models.clone());
+        let tailscale_ip = previous
+            .as_ref()
+            .and_then(|n| n.tailscale_ip.clone())
+            .or_else(|| crate::discovery::is_tailscale_ip(peer.address).then(|| peer.address.to_string()));
+        let roles = previous
+            .as_ref()
+            .map(|n| n.roles.clone())
+            .filter(|r| !r.is_empty())
+            .unwrap_or(persisted_roles);
+        let draining = previous.as_ref().map_or(persisted_settings.draining, |n| n.draining);
         let mut temp_node = NodeInfo {
             node_id: peer.node_id,
             name: peer.name.clone(),
@@ -303,7 +348,7 @@ impl SwarmControl {
             link,
             rpc_port: peer.rpc_port,
             inference_port: peer.inference_port,
-            roles: previous.as_ref().map(|n| n.roles.clone()).unwrap_or_default(),
+            roles,
             health_score: previous.as_ref().map(|n| n.health_score).unwrap_or(0.5),
             consecutive_failures: previous.as_ref().map(|n| n.consecutive_failures).unwrap_or(0),
             quarantined_until: previous.as_ref().and_then(|n| n.quarantined_until),
@@ -336,7 +381,34 @@ impl SwarmControl {
                 .as_ref()
                 .map(|n| n.availability)
                 .unwrap_or(PeerAvailability::Unknown),
-            accepting_workloads: previous.as_ref().is_none_or(|n| n.accepting_workloads),
+            accepting_workloads: !draining && previous.as_ref().is_none_or(|n| n.accepting_workloads),
+            tailscale_ip,
+            pinned_models: previous
+                .as_ref()
+                .map(|n| n.pinned_models.clone())
+                .unwrap_or(persisted_settings.pinned_models),
+            lock_loaded_model: previous
+                .as_ref()
+                .map_or(persisted_settings.lock_loaded_model, |n| n.lock_loaded_model),
+            draining,
+            mcp_allowlist: previous
+                .as_ref()
+                .map(|n| n.mcp_allowlist.clone())
+                .unwrap_or(persisted_settings.mcp_allowlist),
+            mcp_denylist: previous
+                .as_ref()
+                .map(|n| n.mcp_denylist.clone())
+                .unwrap_or(persisted_settings.mcp_denylist),
+            max_concurrency: previous
+                .as_ref()
+                .and_then(|n| n.max_concurrency)
+                .or(persisted_settings.max_concurrency),
+            last_model_swap: previous.as_ref().and_then(|n| n.last_model_swap),
+            circuit_open: previous.as_ref().is_some_and(|n| n.circuit_open),
+            mcp_tools: previous
+                .as_ref()
+                .map(|n| n.mcp_tools.clone())
+                .unwrap_or_default(),
         };
         Self::upsert_endpoint_locked(
             &mut temp_node,
@@ -491,8 +563,11 @@ impl SwarmControl {
         if n.suspended {
             return PeerAvailability::Unavailable;
         }
-        if !n.accepting_workloads && n.connection_state == ConnectionState::Connected {
+        if (n.draining || !n.accepting_workloads) && n.connection_state == ConnectionState::Connected {
             return PeerAvailability::NotAcceptingWorkloads;
+        }
+        if n.circuit_open {
+            return PeerAvailability::Degraded;
         }
         match n.connection_state {
             ConnectionState::Unknown | ConnectionState::Connecting => PeerAvailability::Unknown,

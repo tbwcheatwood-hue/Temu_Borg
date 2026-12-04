@@ -97,6 +97,10 @@ fn local_host(hostname: &str) -> bool {
     if hostname.eq_ignore_ascii_case("localhost") {
         return true;
     }
+    let trimmed = hostname.trim_end_matches('.');
+    if trimmed.to_ascii_lowercase().ends_with(".ts.net") && trimmed.len() > 7 {
+        return true;
+    }
     let Ok(ip) = hostname.parse::<std::net::IpAddr>() else {
         return false;
     };

@@ -841,8 +841,10 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let root = tempfile::tempdir().unwrap();
-        let mut cfg = ToolsConfig::default();
-        cfg.workspace = Some(root.path().display().to_string());
+        let cfg = ToolsConfig {
+            workspace: Some(root.path().display().to_string()),
+            ..ToolsConfig::default()
+        };
         let service = ToolService::bootstrap(&cfg, root.path()).await;
         let workspace = service.prepare_workspace(Some("job")).unwrap();
         let (tx, mut rx) = mpsc::channel(32);
@@ -906,8 +908,10 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let root = tempfile::tempdir().unwrap();
-        let mut cfg = ToolsConfig::default();
-        cfg.workspace = Some(root.path().display().to_string());
+        let cfg = ToolsConfig {
+            workspace: Some(root.path().display().to_string()),
+            ..ToolsConfig::default()
+        };
         let service = ToolService::bootstrap(&cfg, root.path()).await;
         let workspace = service.prepare_workspace(Some("job")).unwrap();
         let (tx, mut rx) = mpsc::channel(32);
@@ -953,8 +957,10 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let root = tempfile::tempdir().unwrap();
-        let mut cfg = ToolsConfig::default();
-        cfg.workspace = Some(root.path().display().to_string());
+        let cfg = ToolsConfig {
+            workspace: Some(root.path().display().to_string()),
+            ..ToolsConfig::default()
+        };
         let service = ToolService::bootstrap(&cfg, root.path()).await;
         let workspace = service.prepare_workspace(Some("job")).unwrap();
         let (tx, rx) = mpsc::channel(4);
@@ -1041,8 +1047,10 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let root = tempfile::tempdir().unwrap();
-        let mut cfg = ToolsConfig::default();
-        cfg.workspace = Some(root.path().display().to_string());
+        let cfg = ToolsConfig {
+            workspace: Some(root.path().display().to_string()),
+            ..ToolsConfig::default()
+        };
         let service = ToolService::bootstrap(&cfg, root.path()).await;
         let workspace = service.prepare_workspace(Some("job")).unwrap();
         let (tx, mut rx) = mpsc::channel(32);
@@ -1095,16 +1103,19 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let root = tempfile::tempdir().unwrap();
-        let mut cfg = ToolsConfig::default();
-        cfg.workspace = Some(root.path().display().to_string());
-        cfg.mcp.push(crate::config::McpServerConfig {
-            name: "echo".into(),
-            transport: "stdio".into(),
-            command: Some("python3".into()),
-            args: vec![script.display().to_string()],
-            url: None,
-            env: Default::default(),
-        });
+        let cfg = ToolsConfig {
+            workspace: Some(root.path().display().to_string()),
+            mcp: vec![crate::config::McpServerConfig {
+                name: "echo".into(),
+                transport: "stdio".into(),
+                command: Some("python3".into()),
+                args: vec![script.display().to_string()],
+                url: None,
+                env: Default::default(),
+                ..Default::default()
+            }],
+            ..ToolsConfig::default()
+        };
         let service = ToolService::bootstrap(&cfg, root.path()).await;
         assert!(service.agent_definitions().iter().any(|tool| tool.name == "mcp_echo_echo"));
         let workspace = service.prepare_workspace(Some("job")).unwrap();

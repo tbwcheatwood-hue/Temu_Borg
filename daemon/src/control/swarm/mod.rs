@@ -62,6 +62,10 @@ impl SwarmControl {
             stale_endpoint_timeout: Duration::from_secs(config.discovery.peer_timeout_secs.max(30) * 6),
         };
         let subnet_filter = SubnetFilter::from_config(&config.discovery).unwrap_or_default();
+        vram_broker.set_vram_floor(
+            config.scheduling.vram_floor_percent,
+            config.scheduling.vram_floor_min_mb,
+        );
         let control = Self {
             config,
             identity,
@@ -118,6 +122,14 @@ impl SwarmControl {
             EndpointTrust::Verified,
         );
         let sa = SocketAddr::new(self_addr, api_port);
+        let tailscale_ip = crate::discovery::tailscale::detect_local_tailscale_ip();
+        let persisted_roles = self.store.node_roles(&self.identity).unwrap_or_default();
+        let persisted_settings = self.store.get_node_settings(&self.identity).unwrap_or_default();
+        self.vram_broker
+            .set_node_locked(self.identity, persisted_settings.lock_loaded_model);
+        self.vram_broker
+            .set_pinned_models(self.identity, persisted_settings.pinned_models.clone());
+        let draining = persisted_settings.draining;
         nodes.insert(
             self.identity,
             NodeInfo {
@@ -135,7 +147,7 @@ impl SwarmControl {
                 link: None,
                 rpc_port: 0,
                 inference_port: self.config.node.inference_port,
-                roles: Vec::new(),
+                roles: persisted_roles,
                 health_score: 1.0,
                 consecutive_failures: 0,
                 quarantined_until: None,
@@ -153,13 +165,34 @@ impl SwarmControl {
                 active_endpoint: Some(sa),
                 pinned_endpoint: Some(sa),
                 last_route_switch: None,
-                availability: PeerAvailability::Healthy,
-                accepting_workloads: true,
+                availability: if draining {
+                    PeerAvailability::NotAcceptingWorkloads
+                } else {
+                    PeerAvailability::Healthy
+                },
+                accepting_workloads: !draining,
+                tailscale_ip,
+                pinned_models: persisted_settings.pinned_models,
+                lock_loaded_model: persisted_settings.lock_loaded_model,
+                draining,
+                mcp_allowlist: persisted_settings.mcp_allowlist,
+                mcp_denylist: persisted_settings.mcp_denylist,
+                max_concurrency: persisted_settings.max_concurrency,
+                last_model_swap: None,
+                circuit_open: false,
+                mcp_tools: Vec::new(),
             },
         );
         drop(nodes);
         if let Err(e) = self.store.upsert_node(&self.identity, &name, &os, &arch, TrustState::Trusted) {
             warn!(error = %e, "failed to persist self registration");
+        }
+    }
+
+    pub fn set_local_tailscale_ip(&self, ip: String) {
+        let mut nodes = self.nodes.write().unwrap();
+        if let Some(node) = nodes.get_mut(&self.identity) {
+            node.tailscale_ip = Some(ip);
         }
     }
 

@@ -97,6 +97,8 @@ pub struct GatewayState {
     pub nonces: Arc<NonceCache>,
     pub telemetry: Arc<TelemetryHub>,
     pub tools: Arc<crate::tools::ToolService>,
+    pub mcp_router: Arc<crate::mcp::distributed::SwarmToolRouter>,
+    pub pipelines: Arc<crate::pipeline::PipelineExecutor>,
     pub limiter: Arc<RateLimiter>,
     pub probe_limiter: Arc<RateLimiter>,
     pub beacon: Arc<dyn Fn() -> Option<Beacon> + Send + Sync>,
@@ -232,6 +234,8 @@ pub fn app(state: GatewayState) -> AxumRouter {
     let admin: AxumRouter<GatewayState> = AxumRouter::new()
         .route("/api/nodes", get(nodes::list_nodes))
         .route("/api/nodes/add", post(nodes::add_node))
+        .route("/api/nodes/discover-tailscale", post(nodes::discover_tailscale_peers))
+        .route("/api/nodes/test-fanout", post(nodes::test_multi_node_fanout))
         .route("/api/nodes/{node_id}", get(nodes::get_node).delete(nodes::remove_node))
         .route("/api/nodes/{node_id}/trust", post(nodes::set_node_trust))
         .route("/api/nodes/{node_id}/connect", post(nodes::connect_node))
@@ -239,6 +243,9 @@ pub fn app(state: GatewayState) -> AxumRouter {
         .route("/api/nodes/{node_id}/reconnect", post(nodes::reconnect_node))
         .route("/api/nodes/{node_id}/endpoints", post(nodes::add_node_endpoint))
         .route("/api/nodes/{node_id}/workloads", post(nodes::set_node_workloads))
+        .route("/api/nodes/{node_id}/drain", post(nodes::drain_node))
+        .route("/api/nodes/{node_id}/settings", post(nodes::update_node_settings))
+        .route("/api/nodes/{node_id}/test-inference", post(nodes::test_node_inference))
         .route("/api/network/diagnostics", get(nodes::network_diagnostics))
         .route("/api/roles", post(nodes::set_role))
         .route("/api/roles/{role}", axum::routing::delete(nodes::delete_role))
@@ -246,7 +253,18 @@ pub fn app(state: GatewayState) -> AxumRouter {
         .route("/api/tools", get(nodes::list_tools).post(nodes::register_tool))
         .route("/api/tools/{id}/execute", post(nodes::execute_tool))
         .route("/api/tools/capabilities", get(crate::data::agent::list_capabilities).post(crate::data::agent::set_capability))
+        .route("/api/mcp/registry", get(nodes::mcp_registry))
+        .route("/api/mcp/dispatch", post(nodes::mcp_dispatch))
         .layer(axum::middleware::from_fn_with_state(state.clone(), require_admin_key))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), require_allowed_origin));
+    let pipelines_router: AxumRouter<GatewayState> = AxumRouter::new()
+        .route("/api/mcp/approvals/{approval_id}", post(nodes::resolve_mcp_approval))
+        .route("/api/pipelines/presets", get(nodes::pipeline_presets))
+        .route("/api/pipelines/preflight", post(nodes::pipeline_preflight))
+        .route("/api/pipelines/run", post(nodes::pipeline_run))
+        .route("/api/pipelines/{id}", get(nodes::pipeline_get))
+        .route("/api/pipelines/{id}/events", get(nodes::pipeline_events))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), require_any_key))
         .layer(axum::middleware::from_fn_with_state(state.clone(), require_allowed_origin));
     // IDE surface: restricted to loopback (127.0.0.1 / ::1) unless
     // `ide.allow_remote = true`. The file explorer requires the admin key;
@@ -266,15 +284,23 @@ pub fn app(state: GatewayState) -> AxumRouter {
         .route("/api/node/models", get(node_api::node_models_handler))
         .route("/api/node/models/load", post(node_api::node_load_handler))
         .route("/api/node/models/unload", post(node_api::node_unload_handler));
+    let worker_api: AxumRouter<GatewayState> = AxumRouter::new()
+        .route("/api/node/drain", post(nodes::drain_self))
+        .route("/api/mcp/tools", get(nodes::list_local_mcp_tools))
+        .route("/api/mcp/execute", post(nodes::execute_local_mcp_tool))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), require_worker_or_key));
     AxumRouter::new()
         .route("/", get(root_redirect))
         .route("/health", get(health))
         .route("/telemetry", get(telemetry_ws))
         .merge(v1)
         .merge(admin)
+        .merge(pipelines_router)
         .merge(node_api)
+        .merge(worker_api)
         .merge(ide)
         .layer(DefaultBodyLimit::max(state.max_body_bytes))
+        .layer(axum::middleware::from_fn(cors_middleware))
         .layer(
             TraceLayer::new_for_http().make_span_with(|request: &axum::http::Request<_>| {
                 tracing::info_span!(
@@ -299,8 +325,34 @@ fn bearer(req: &Request) -> Option<&str> {
         .map(str::trim)
 }
 
-/// Bearer check for `/v1`. `/health` stays open.
+/// Verify either Bearer key or Ed25519 signed node request headers from a trusted peer.
+async fn verify_signed_node_request(state: &GatewayState, req: Request) -> Result<Request, Box<Response>> {
+    let (parts, body) = req.into_parts();
+    let bytes = axum::body::to_bytes(body, state.max_body_bytes)
+        .await
+        .map_err(|_| Box::new(api_error(StatusCode::PAYLOAD_TOO_LARGE, "body too large or unreadable")))?;
+    let auth = crate::auth::NodeRequestAuth::parse(&parts.headers)
+        .map_err(|e| Box::new(api_error(StatusCode::UNAUTHORIZED, e.to_string())))?;
+    auth.verify(parts.method.as_str(), parts.uri.path(), &bytes, &state.nonces)
+        .map_err(|e| Box::new(api_error(StatusCode::UNAUTHORIZED, e.to_string())))?;
+    if !state.swarm.is_trusted_node(&auth.node_id) {
+        return Err(Box::new(api_error(
+            StatusCode::FORBIDDEN,
+            format!("node {} is not trusted by this node", auth.node_id),
+        )));
+    }
+    Ok(Request::from_parts(parts, Body::from(bytes)))
+}
+
+/// Bearer check for `/v1`, also accepting Ed25519-signed requests from trusted swarm peers
+/// when proxying `/v1/chat/completions` over `:8080`.
 async fn require_api_key(State(state): State<GatewayState>, req: Request, next: Next) -> Response {
+    if req.headers().contains_key(crate::auth::HDR_NODE_ID) {
+        return match verify_signed_node_request(&state, req).await {
+            Ok(verified_req) => next.run(verified_req).await,
+            Err(resp) => *resp,
+        };
+    }
     if state.auth.check_api_key(bearer(&req)) {
         return next.run(req).await;
     }
@@ -313,6 +365,83 @@ async fn require_admin_key(State(state): State<GatewayState>, req: Request, next
         return next.run(req).await;
     }
     api_error(StatusCode::UNAUTHORIZED, "invalid or missing admin API key")
+}
+
+/// Accepts either gateway or admin key (used by UI-facing pipeline endpoints).
+async fn require_any_key(State(state): State<GatewayState>, req: Request, next: Next) -> Response {
+    let token = bearer(&req);
+    if state.auth.check_api_key(token) || state.auth.check_admin_key(token) {
+        return next.run(req).await;
+    }
+    api_error(StatusCode::UNAUTHORIZED, "invalid or missing API key")
+}
+
+/// Accepts Ed25519-signed trusted-peer requests OR Bearer gateway/admin keys.
+async fn require_worker_or_key(State(state): State<GatewayState>, req: Request, next: Next) -> Response {
+    if req.headers().contains_key(crate::auth::HDR_NODE_ID) {
+        return match verify_signed_node_request(&state, req).await {
+            Ok(verified_req) => next.run(verified_req).await,
+            Err(resp) => *resp,
+        };
+    }
+    let token = bearer(&req);
+    if state.auth.check_admin_key(token) || state.auth.check_api_key(token) {
+        return next.run(req).await;
+    }
+    api_error(StatusCode::UNAUTHORIZED, "invalid or missing credentials")
+}
+
+/// CORS & SSE streaming middleware for cross-node Tailscale browser/UI traffic.
+async fn cors_middleware(req: Request, next: Next) -> Response {
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let allowed_origin = match origin.as_deref() {
+        Some(o) if crate::data::orchestrate::origin_allowed(Some(o), host.as_deref()) => Some(o.to_string()),
+        Some(_) => None,
+        None => Some("*".to_string()),
+    };
+
+    if req.method() == axum::http::Method::OPTIONS {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        apply_cors_headers(resp.headers_mut(), allowed_origin.as_deref());
+        return resp;
+    }
+
+    let mut resp = next.run(req).await;
+    apply_cors_headers(resp.headers_mut(), allowed_origin.as_deref());
+    resp
+}
+
+fn apply_cors_headers(headers: &mut axum::http::HeaderMap, origin: Option<&str>) {
+    if let Some(o) = origin
+        && let Ok(val) = header::HeaderValue::from_str(o)
+    {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+    }
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        header::HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        header::HeaderValue::from_static(
+            "Authorization, Content-Type, X-Affinity-Key, X-Session-Id, X-Pipeline-Stage-Key, X-Swarm-Local-Only, X-Lms-Node-Id, X-Lms-Node-Key, X-Lms-Timestamp, X-Lms-Nonce, X-Lms-Signature",
+        ),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        header::HeaderValue::from_static("X-Swarm-Node-Id, X-Swarm-Affinity-Hit, X-Swarm-Failover"),
+    );
+    headers.insert(header::VARY, header::HeaderValue::from_static("Origin"));
 }
 
 /// Reject browser cross-origin admin requests from public/non-local origins.
@@ -447,10 +576,71 @@ async fn telemetry_socket(
 }
 
 async fn node_identity(State(state): State<GatewayState>) -> Response {
-    match (state.beacon)() {
-        Some(beacon) => axum::Json(beacon).into_response(),
-        None => api_error(StatusCode::SERVICE_UNAVAILABLE, "node identity is not available"),
+    let Some(beacon) = (state.beacon)() else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "node identity is not available");
+    };
+    let mut val = serde_json::to_value(&beacon).unwrap_or_else(|_| serde_json::json!({}));
+    let identity = state.swarm.identity();
+    let info = state.swarm.node_info(&identity);
+    let (total_mb, used_mb, free_mb) = info.as_ref().map(|n| n.vram_mb()).unwrap_or((0, 0, 0));
+    let loaded_models = state
+        .swarm
+        .registry()
+        .read()
+        .unwrap()
+        .loaded_models_on(&identity);
+    let backend_status = if state.lms.is_installed().await {
+        "online"
+    } else {
+        "unavailable"
+    };
+    let mcp_tools = state.mcp_router.local_tools();
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "hostname".into(),
+            serde_json::json!(info.as_ref().map(|n| n.hostname.clone()).unwrap_or_default()),
+        );
+        obj.insert("os".into(), serde_json::json!(std::env::consts::OS));
+        obj.insert(
+            "tailscale_ip".into(),
+            serde_json::json!(info.as_ref().and_then(|n| n.tailscale_ip.clone())),
+        );
+        obj.insert(
+            "vram".into(),
+            serde_json::json!({
+                "total_mb": total_mb,
+                "used_mb": used_mb,
+                "free_mb": free_mb,
+            }),
+        );
+        obj.insert(
+            "state".into(),
+            serde_json::json!(info.as_ref().map(|n| n.operational_state()).unwrap_or("online")),
+        );
+        obj.insert(
+            "inference_backend".into(),
+            serde_json::json!({
+                "status": backend_status,
+                "url": state.swarm.config().node.effective_inference_base(),
+                "loaded_models": loaded_models,
+            }),
+        );
+        obj.insert("loaded_models".into(), serde_json::json!(loaded_models));
+        obj.insert("mcp_tools".into(), serde_json::json!(mcp_tools));
+        obj.insert(
+            "role_tags".into(),
+            serde_json::json!(info.as_ref().map(|n| n.roles.clone()).unwrap_or_default()),
+        );
+        obj.insert(
+            "pinned_models".into(),
+            serde_json::json!(info.as_ref().map(|n| n.pinned_models.clone()).unwrap_or_default()),
+        );
+        obj.insert(
+            "lock_loaded_model".into(),
+            serde_json::json!(info.as_ref().is_some_and(|n| n.lock_loaded_model)),
+        );
     }
+    axum::Json(val).into_response()
 }
 
 /// The link probe is unauthenticated, so it is smaller and slower than `/v1`.
@@ -493,12 +683,42 @@ async fn root_redirect() -> axum::response::Redirect {
 
 async fn health(State(state): State<GatewayState>) -> axum::Json<serde_json::Value> {
     let identity = state.swarm.identity();
-    let hardware = state.swarm.node_info(&identity).and_then(|node| node.hardware);
+    let info = state.swarm.node_info(&identity);
+    let hardware = info.as_ref().and_then(|node| node.hardware.clone());
+    let (total_mb, used_mb, free_mb) = info.as_ref().map(|n| n.vram_mb()).unwrap_or((0, 0, 0));
+    let loaded_models = state
+        .swarm
+        .registry()
+        .read()
+        .unwrap()
+        .loaded_models_on(&identity);
+    let backend_status = if state.lms.is_installed().await {
+        "online"
+    } else {
+        "unavailable"
+    };
+    let mcp_tools = state.mcp_router.local_tools();
     axum::Json(serde_json::json!({
         "status": "ok",
         "service": "lm-swarm-gateway",
         "endpoint": "/v1",
         "node_id": identity.to_hex(),
+        "hostname": info.as_ref().map(|n| n.hostname.clone()).unwrap_or_default(),
+        "os": std::env::consts::OS,
+        "tailscale_ip": info.as_ref().and_then(|n| n.tailscale_ip.clone()),
+        "state": info.as_ref().map(|n| n.operational_state()).unwrap_or("online"),
+        "vram": {
+            "total_mb": total_mb,
+            "used_mb": used_mb,
+            "free_mb": free_mb,
+        },
+        "inference_backend": {
+            "status": backend_status,
+            "url": state.swarm.config().node.effective_inference_base(),
+            "loaded_models": loaded_models,
+        },
+        "loaded_models": loaded_models,
+        "mcp_tools": mcp_tools,
         "thermal": thermal_body(hardware.as_ref()),
     }))
 }

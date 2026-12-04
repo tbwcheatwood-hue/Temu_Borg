@@ -58,8 +58,13 @@ pub(super) fn model_field(body: &serde_json::Value) -> Result<String, Response> 
 /// Map a broker refusal to the HTTP status the calling gateway expects.
 fn ensure_error_response(e: EnsureError) -> Response {
     let status = match &e {
-        EnsureError::Busy(_) => StatusCode::CONFLICT,
-        EnsureError::DoesNotFit { .. } | EnsureError::TooLargeForNode { .. } | EnsureError::UnknownSize(_) => {
+        EnsureError::Busy(_) | EnsureError::ModelLocked(_) | EnsureError::CooldownActive { .. } => {
+            StatusCode::CONFLICT
+        }
+        EnsureError::DoesNotFit { .. }
+        | EnsureError::TooLargeForNode { .. }
+        | EnsureError::UnknownSize(_)
+        | EnsureError::VramFloorBreached { .. } => {
             StatusCode::from_u16(node_status::VRAM).unwrap_or(StatusCode::INSUFFICIENT_STORAGE)
         }
         EnsureError::Lms(LmsError::TimedOut) => {
@@ -168,6 +173,12 @@ pub(super) async fn node_status_handler(State(state): State<GatewayState>, req: 
         gpus,
         models,
         capabilities,
+        draining: info.as_ref().is_some_and(|node| node.draining),
+        lock_loaded_model: info.as_ref().is_some_and(|node| node.lock_loaded_model),
+        pinned_models: info.as_ref().map(|node| node.pinned_models.clone()).unwrap_or_default(),
+        tailscale_ip: info.as_ref().and_then(|node| node.tailscale_ip.clone()),
+        roles: info.as_ref().map(|node| node.roles.clone()).unwrap_or_default(),
+        mcp_tools: state.mcp_router.local_tools(),
     };
     axum::Json(status).into_response()
 }

@@ -49,8 +49,8 @@ interface WorkspaceState {
   setAssistantWidth: (v: number) => void;
   assistantVisible: boolean;
   setAssistantVisible: (v: boolean) => void;
-  activeActivity: "explorer" | "nodes";
-  setActiveActivity: (a: "explorer" | "nodes") => void;
+  activeActivity: "explorer" | "nodes" | "pipelines";
+  setActiveActivity: (a: "explorer" | "nodes" | "pipelines") => void;
   nodeGridVisible: boolean;
   setNodeGridVisible: (v: boolean) => void;
 }
@@ -111,7 +111,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [terminalHeight, setTerminalHeight] = useState(30);
   const [assistantWidth, setAssistantWidth] = useState(25);
   const [assistantVisible, setAssistantVisible] = useState(true);
-  const [activeActivity, setActiveActivity] = useState<"explorer" | "nodes">("explorer");
+  const [activeActivity, setActiveActivity] = useState<"explorer" | "nodes" | "pipelines">("explorer");
   const [nodeGridVisible, setNodeGridVisible] = useState(true);
   const openFilesRef = useRef(openFiles);
   openFilesRef.current = openFiles;

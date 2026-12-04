@@ -2,7 +2,6 @@
 
 use super::{openai_error, orch_http, GatewayState};
 use crate::control::swarm_broker::BrokerError;
-use crate::control::SwarmControl;
 use crate::data::routing::RouteTarget;
 use crate::identity::NodeId;
 use crate::llama::LlamaPlan;
@@ -14,7 +13,6 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use std::net::SocketAddr;
-use std::sync::Arc;
 
 pub(super) async fn list_models(State(state): State<GatewayState>) -> axum::Json<serde_json::Value> {
     let local = state.swarm.identity();
@@ -42,30 +40,17 @@ pub(super) async fn list_models(State(state): State<GatewayState>) -> axum::Json
 // Inference
 // ---------------------------------------------------------------------------
 
-/// Counts as an active request for the VRAM broker until the response is done.
-struct ActiveRequest {
-    swarm: Arc<SwarmControl>,
-    node_id: NodeId,
-    model: String,
-}
-
-impl ActiveRequest {
-    fn acquire(swarm: Arc<SwarmControl>, node_id: NodeId, model: String) -> Self {
-        swarm.vram_broker().record_active_request(node_id, model.clone());
-        Self { swarm, node_id, model }
-    }
-}
-
-impl Drop for ActiveRequest {
-    fn drop(&mut self) {
-        self.swarm.vram_broker().release_active_request(self.node_id, &self.model);
-    }
-}
-
 pub(super) async fn chat_completions(
+    headers: axum::http::HeaderMap,
     State(state): State<GatewayState>,
     axum::extract::Json(mut req): axum::extract::Json<serde_json::Value>,
 ) -> Response {
+    if headers.contains_key("x-swarm-local-only") {
+        return match chat_completions_local_only(&state, &mut req).await {
+            Ok(resp) => resp,
+            Err(resp) => resp,
+        };
+    }
     if req.get("agent").and_then(|v| v.as_bool()).unwrap_or(false) {
         return crate::data::agent::run(state, req).await;
     }
@@ -79,9 +64,103 @@ pub(super) async fn chat_completions(
     if crate::tools::harness::client_tool_list(&req).is_some() {
         return crate::tools::harness::handle(state, req).await;
     }
-    match chat_completions_inner(&state, &mut req).await {
+    let affinity_key = extract_affinity_key(&headers, &mut req);
+    match chat_completions_inner(&state, &mut req, affinity_key).await {
         Ok(response) => response,
         Err(response) => response,
+    }
+}
+
+fn extract_affinity_key(headers: &axum::http::HeaderMap, req: &mut serde_json::Value) -> Option<String> {
+    for h in ["x-affinity-key", "x-session-id", "x-pipeline-stage-key"] {
+        if let Some(val) = headers.get(h).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(val.to_string());
+        }
+    }
+    let mut found = None;
+    if let Some(obj) = req.as_object_mut() {
+        for k in ["affinity_key", "session_id", "pipeline_stage_key"] {
+            if let Some(v) = obj.remove(k)
+                && found.is_none()
+                && let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty())
+            {
+                found = Some(s.to_string());
+            }
+        }
+    }
+    found
+}
+
+#[allow(clippy::result_large_err)]
+async fn chat_completions_local_only(
+    state: &GatewayState,
+    req: &mut serde_json::Value,
+) -> Result<Response, Response> {
+    let model = req
+        .get("model")
+        .and_then(|m| m.as_str())
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| openai_error(StatusCode::BAD_REQUEST, "missing field `model`").into_response())?
+        .to_string();
+    let is_stream = req.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
+    let self_id = state.swarm.identity();
+    if state.swarm.node_info(&self_id).is_some_and(|n| n.draining) {
+        return Err(openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "node is draining; refusing new dispatches",
+        )
+        .into_response());
+    }
+    let api_port = state
+        .swarm
+        .node_info(&self_id)
+        .map(|n| n.api_port)
+        .filter(|&p| p != 0)
+        .unwrap_or_else(|| state.swarm.config().gateway.bind_addr.port());
+    let api_addr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), api_port);
+    let target = RouteTarget {
+        node_id: self_id,
+        inference_addr: state.swarm.config().node.effective_inference_base(),
+        api_addr,
+        backup_inference_addrs: Vec::new(),
+        backup_api_addrs: Vec::new(),
+        selected_endpoint: Some(api_addr),
+        model: model.clone(),
+        mode: crate::data::routing::RoutingMode::ModelAffinity,
+        score: 1.0,
+        reason: "local-only gateway proxy".into(),
+        via_gateway: false,
+        affinity_hit: false,
+        warm: true,
+    };
+    ensure_loaded(state, &target, &model).await?;
+    let guard = state.swarm.vram_broker().acquire_request_guard(self_id, model);
+    if is_stream {
+        let body = state
+            .proxy
+            .stream_chat_completion(&target, req)
+            .await
+            .map_err(gateway_error)?;
+        let stream = body.into_data_stream().map(move |item| {
+            let _guard = &guard;
+            item
+        });
+        Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .header(header::CACHE_CONTROL, "no-cache")
+            .header("x-accel-buffering", "no")
+            .header("x-swarm-node-id", self_id.to_hex())
+            .body(Body::from_stream(stream))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
+    } else {
+        let value = state.proxy.chat_completion(&target, req).await.map_err(gateway_error)?;
+        drop(guard);
+        let mut resp = axum::Json(value).into_response();
+        if let Ok(hv) = header::HeaderValue::from_str(&self_id.to_hex()) {
+            resp.headers_mut().insert("x-swarm-node-id", hv);
+        }
+        Ok(resp)
     }
 }
 
@@ -89,6 +168,7 @@ pub(super) async fn chat_completions(
 async fn chat_completions_inner(
     state: &GatewayState,
     req: &mut serde_json::Value,
+    affinity_key: Option<String>,
 ) -> Result<Response, Response> {
     // Resolve `swarm/<role>` aliases, then require a model the swarm actually has.
     let requested = req
@@ -97,7 +177,8 @@ async fn chat_completions_inner(
         .filter(|m| !m.is_empty())
         .ok_or_else(|| openai_error(StatusCode::BAD_REQUEST, "missing field `model`").into_response())?
         .to_string();
-    let model = match requested.strip_prefix("swarm/") {
+    let required_role = requested.strip_prefix("swarm/").map(str::to_string);
+    let model = match required_role.as_deref() {
         Some(role) => state
             .swarm
             .registry()
@@ -119,72 +200,166 @@ async fn chat_completions_inner(
         return llama_chat(state, &plan, req, is_stream).await;
     }
 
-    let target = state
-        .router
-        .route(&model)
-        .await
-        .map_err(|e| {
-            openai_error(StatusCode::INTERNAL_SERVER_ERROR, format!("routing error: {e}")).into_response()
-        })?
-        .ok_or_else(|| {
-            openai_error(StatusCode::NOT_FOUND, format!("no trusted node has model '{model}'")).into_response()
-        })?;
+    let heavy_context = req
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .is_some_and(|arr| arr.iter().map(|m| m.to_string().len()).sum::<usize>() > 16_384);
 
-    ensure_loaded(state, &target, &model).await?;
+    let mut exclude_nodes: Vec<NodeId> = Vec::new();
+    let mut last_err_resp: Option<Response> = None;
 
-    tracing::info!(model = %model, node = %target.node_id, score = target.score, "routing request");
-
-    // SQLite is blocking: keep it off the async worker, and log failures.
-    let store = state.swarm.store();
-    let (log_model, log_node, log_score, log_reason) =
-        (model.clone(), target.node_id, target.score, target.reason.clone());
-    tokio::task::spawn_blocking(move || {
-        if let Err(e) = store.record_routing_decision(
-            &uuid::Uuid::new_v4().to_string(),
-            &log_model,
-            &log_node,
-            log_score,
-            &log_reason,
-        ) {
-            tracing::warn!(error = %e, "failed to record routing decision");
-        }
-        // Keep the log from growing without bound.
-        if let Err(e) = store.prune_routing_log(10_000) {
-            tracing::warn!(error = %e, "failed to prune routing log");
-        }
-    });
-
-    let guard = ActiveRequest::acquire(Arc::clone(&state.swarm), target.node_id, model.clone());
-    if is_stream {
-        let body = state
-            .proxy
-            .stream_chat_completion_reporting(&target, req, state.swarm.as_ref())
+    for attempt in 0..3 {
+        let opts = crate::data::routing::RouteOptions {
+            affinity_key: affinity_key.clone(),
+            required_role: required_role.clone(),
+            heavy_context,
+            exclude_nodes: exclude_nodes.clone(),
+            ..Default::default()
+        };
+        let target = state
+            .router
+            .route_with_options(&model, opts)
             .await
-            .map_err(gateway_error)?;
-        // The guard moves into the stream, so the model counts as serving until
-        // the last byte is written or the client goes away.
-        let stream = body
-            .into_data_stream()
-            .map(move |item| {
-                let _guard = &guard;
-                item
-            });
-        Ok(Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "text/event-stream")
-            .header(header::CACHE_CONTROL, "no-cache")
-            .body(Body::from_stream(stream))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
-    } else {
-        // Non-streaming: held across the await below and released on return.
-        let value = state
-            .proxy
-            .chat_completion_reporting(&target, req, state.swarm.as_ref())
-            .await
-            .map_err(gateway_error)?;
-        drop(guard);
-        Ok(axum::Json(value).into_response())
+            .map_err(|e| {
+                openai_error(StatusCode::INTERNAL_SERVER_ERROR, format!("routing error: {e}")).into_response()
+            })?;
+
+        let Some(target) = target else {
+            if let Some(resp) = last_err_resp {
+                return Err(resp);
+            }
+            return Err(openai_error(
+                StatusCode::NOT_FOUND,
+                format!("no trusted node has model '{model}'"),
+            )
+            .into_response());
+        };
+
+        if let Err(err_resp) = ensure_loaded(state, &target, &model).await {
+            state.swarm.record_failure(target.node_id);
+            state.router.clear_affinity_for_node(&target.node_id);
+            exclude_nodes.push(target.node_id);
+            last_err_resp = Some(err_resp);
+            continue;
+        }
+
+        tracing::info!(
+            model = %model,
+            node = %target.node_id,
+            score = target.score,
+            via_gateway = target.via_gateway,
+            affinity_hit = target.affinity_hit,
+            attempt,
+            "routing request"
+        );
+
+        let store = state.swarm.store();
+        let (log_model, log_node, log_score, log_reason) =
+            (model.clone(), target.node_id, target.score, target.reason.clone());
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = store.record_routing_decision(
+                &uuid::Uuid::new_v4().to_string(),
+                &log_model,
+                &log_node,
+                log_score,
+                &log_reason,
+            ) {
+                tracing::warn!(error = %e, "failed to record routing decision");
+            }
+            if let Err(e) = store.prune_routing_log(10_000) {
+                tracing::warn!(error = %e, "failed to prune routing log");
+            }
+        });
+
+        let guard = state
+            .swarm
+            .vram_broker()
+            .acquire_request_guard(target.node_id, model.clone());
+        let failover_flag = if attempt > 0 { "true" } else { "false" };
+        let aff_flag = if target.affinity_hit { "true" } else { "false" };
+        let node_hex = target.node_id.to_hex();
+
+        if is_stream {
+            let stream_res = if target.via_gateway {
+                state
+                    .proxy
+                    .stream_chat_completion_via(&target, req, state.swarm.as_ref(), state.node_client.as_ref())
+                    .await
+            } else {
+                state
+                    .proxy
+                    .stream_chat_completion_reporting(&target, req, state.swarm.as_ref())
+                    .await
+            };
+            match stream_res {
+                Ok(body) => {
+                    state.swarm.record_recovery(target.node_id);
+                    let stream = body.into_data_stream().map(move |item| {
+                        let _guard = &guard;
+                        item
+                    });
+                    return Ok(Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .header(header::CACHE_CONTROL, "no-cache")
+                        .header("x-accel-buffering", "no")
+                        .header("x-swarm-node-id", node_hex)
+                        .header("x-swarm-affinity-hit", aff_flag)
+                        .header("x-swarm-failover", failover_flag)
+                        .body(Body::from_stream(stream))
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()));
+                }
+                Err(err) => {
+                    drop(guard);
+                    state.swarm.record_failure(target.node_id);
+                    state.router.clear_affinity_for_node(&target.node_id);
+                    exclude_nodes.push(target.node_id);
+                    last_err_resp = Some(gateway_error(err));
+                }
+            }
+        } else {
+            let chat_res = if target.via_gateway {
+                state
+                    .proxy
+                    .chat_completion_via(&target, req, state.swarm.as_ref(), state.node_client.as_ref())
+                    .await
+            } else {
+                state
+                    .proxy
+                    .chat_completion_reporting(&target, req, state.swarm.as_ref())
+                    .await
+            };
+            drop(guard);
+            match chat_res {
+                Ok(value) => {
+                    state.swarm.record_recovery(target.node_id);
+                    let mut resp = axum::Json(value).into_response();
+                    if let Ok(hv) = header::HeaderValue::from_str(&node_hex) {
+                        resp.headers_mut().insert("x-swarm-node-id", hv);
+                    }
+                    resp.headers_mut().insert(
+                        "x-swarm-affinity-hit",
+                        header::HeaderValue::from_static(aff_flag),
+                    );
+                    resp.headers_mut().insert(
+                        "x-swarm-failover",
+                        header::HeaderValue::from_static(failover_flag),
+                    );
+                    return Ok(resp);
+                }
+                Err(err) => {
+                    state.swarm.record_failure(target.node_id);
+                    state.router.clear_affinity_for_node(&target.node_id);
+                    exclude_nodes.push(target.node_id);
+                    last_err_resp = Some(gateway_error(err));
+                }
+            }
+        }
     }
+
+    Err(last_err_resp.unwrap_or_else(|| {
+        openai_error(StatusCode::BAD_GATEWAY, "all candidate swarm nodes failed").into_response()
+    }))
 }
 
 /// Do not forward upstream error bodies verbatim: they can echo prompt text.
@@ -222,6 +397,9 @@ async fn llama_chat(
         mode: crate::data::routing::RoutingMode::ModelAffinity,
         score: 1.0,
         reason: plan.reason.clone(),
+        via_gateway: false,
+        affinity_hit: false,
+        warm: true,
     };
     if is_stream {
         let body = state.proxy.stream_chat_completion(&target, req).await.map_err(gateway_error)?;
@@ -274,6 +452,9 @@ pub(super) async fn embeddings(
             mode: crate::data::routing::RoutingMode::ModelAffinity,
             score: 1.0,
             reason: plan.reason,
+            via_gateway: false,
+            affinity_hit: false,
+            warm: true,
         };
         return match state.proxy.embeddings(&target, &req).await {
             Ok(value) => axum::Json(value).into_response(),
@@ -290,6 +471,10 @@ pub(super) async fn embeddings(
     if let Err(response) = ensure_loaded(&state, &target, &model).await {
         return response;
     }
+    let _guard = state
+        .swarm
+        .vram_broker()
+        .acquire_request_guard(target.node_id, model.clone());
     match state
         .proxy
         .embeddings_reporting(&target, &req, state.swarm.as_ref())
@@ -311,11 +496,30 @@ pub async fn ensure_loaded(state: &GatewayState, target: &RouteTarget, model: &s
         .registry()
         .read()
         .unwrap()
-        .get(model)
-        .map(|m| m.host_node == Some(target.node_id) && m.load_state == LoadState::Loaded)
-        .unwrap_or(false);
+        .is_loaded_on(model, &target.node_id);
     if known_loaded {
         return Ok(());
+    }
+    if target.node_id == state.swarm.identity() {
+        return match state
+            .swarm
+            .vram_broker()
+            .ensure_model(
+                target.node_id,
+                model,
+                state.lms.as_ref(),
+                state.hardware.as_ref(),
+            )
+            .await
+        {
+            Ok(_) => {
+                let registry = state.swarm.registry();
+                let mut reg = registry.write().unwrap();
+                reg.set_load_state(model, target.node_id, LoadState::Loaded);
+                Ok(())
+            }
+            Err(e) => Err(broker_error(BrokerError::Unavailable(e.to_string()))),
+        };
     }
     let mut addrs = Vec::with_capacity(1 + target.backup_api_addrs.len());
     addrs.push(target.api_addr);

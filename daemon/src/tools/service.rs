@@ -117,6 +117,51 @@ impl ToolService {
         self.registry.list()
     }
 
+    pub fn config(&self) -> &ToolsConfig {
+        &self.config
+    }
+
+    /// Returns `(tool, server_name)` pairs for all available local tools (MCP and built-in).
+    pub fn mcp_tools_metadata(&self) -> Vec<(Tool, String)> {
+        let executors = self.executors.read().unwrap();
+        self.registry
+            .list()
+            .into_iter()
+            .filter(|t| t.available)
+            .map(|t| {
+                let server = match executors.get(&t.name) {
+                    Some(Exec::Mcp { server, .. }) => server.clone(),
+                    _ => "builtin".to_string(),
+                };
+                (t, server)
+            })
+            .collect()
+    }
+
+    /// Execute a named tool directly with an explicit timeout (used by worker MCP host
+    /// after allowlist/denylist, permission tier, and approval checks).
+    pub async fn execute_with_timeout(
+        &self,
+        name: &str,
+        args: Value,
+        timeout: Duration,
+    ) -> ToolResult {
+        let canonical = if name == "qr" { Builtin::Qr.name() } else { name };
+        let call = ToolCall::new("mcp-exec", canonical, args);
+        let mut policy = self.policy.clone();
+        policy.command_timeout = timeout;
+        let fut = self.execute_inner(&policy, &call, timeout);
+        match tokio::time::timeout(timeout, fut).await {
+            Ok(result) => result,
+            Err(_) => ToolResult {
+                id: call.id,
+                name: call.name,
+                ok: false,
+                output: format!("tool execution timed out after {}s", timeout.as_secs()),
+            },
+        }
+    }
+
     pub fn register(&self, tool: Tool) -> Result<(), String> {
         self.registry.register(tool)
     }
@@ -199,6 +244,10 @@ impl ToolService {
     }
 
     pub async fn execute(&self, policy: &SandboxPolicy, call: &ToolCall) -> ToolResult {
+        self.execute_inner(policy, call, policy.command_timeout).await
+    }
+
+    async fn execute_inner(&self, policy: &SandboxPolicy, call: &ToolCall, mcp_timeout: Duration) -> ToolResult {
         let Some(exec) = self.executors.read().unwrap().get(&call.name).cloned() else {
             return ToolResult {
                 id: call.id.clone(),
@@ -218,7 +267,7 @@ impl ToolService {
         }
         match exec {
             Exec::Builtin(kind) => super::builtin::run(kind, &call.id, &call.arguments, policy).await,
-            Exec::Mcp { server, tool } => match self.mcp.call(&server, &tool, call.arguments.clone()).await {
+            Exec::Mcp { server, tool } => match self.mcp.call_with_timeout(&server, &tool, call.arguments.clone(), mcp_timeout).await {
                 Ok(output) => ToolResult { id: call.id.clone(), name: call.name.clone(), ok: true, output },
                 Err(output) => ToolResult { id: call.id.clone(), name: call.name.clone(), ok: false, output },
             },
@@ -284,8 +333,10 @@ mod tests {
     async fn operator_api_refuses_run_command() {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tool-api");
         std::fs::create_dir_all(&dir).unwrap();
-        let mut config = ToolsConfig::default();
-        config.workspace = Some(dir.join("ws").display().to_string());
+        let mut config = ToolsConfig {
+            workspace: Some(dir.join("ws").display().to_string()),
+            ..ToolsConfig::default()
+        };
         config.mcp.clear();
         let service = ToolService::bootstrap(&config, &dir).await;
         let result = service.execute_named("run_command", serde_json::json!({"command": "echo hi"})).await.unwrap();

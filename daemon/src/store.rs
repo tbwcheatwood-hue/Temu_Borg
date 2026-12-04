@@ -37,6 +37,23 @@ pub struct StoredEndpoint {
     pub last_seen: i64,
 }
 
+/// Per-node operator settings persisted across restarts.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct NodeSettings {
+    #[serde(default)]
+    pub pinned_models: Vec<String>,
+    #[serde(default)]
+    pub lock_loaded_model: bool,
+    #[serde(default)]
+    pub mcp_allowlist: Vec<String>,
+    #[serde(default)]
+    pub mcp_denylist: Vec<String>,
+    #[serde(default)]
+    pub draining: bool,
+    #[serde(default)]
+    pub max_concurrency: Option<usize>,
+}
+
 fn ensure_node_columns(conn: &Connection) -> Result<()> {
     let mut stmt = conn.prepare("PRAGMA table_info(nodes)")?;
     let names: Vec<String> = stmt
@@ -415,6 +432,7 @@ impl Store {
 
     pub fn assign_role(&self, node_id: &NodeId, role: &str) -> Result<()> {
         let conn = self.conn();
+        conn.execute("INSERT OR IGNORE INTO roles (role) VALUES (?1)", params![role])?;
         conn.execute(
             "INSERT OR REPLACE INTO node_roles (node_id, role) VALUES (?1, ?2)",
             params![node_id.to_hex(), role],
@@ -429,6 +447,101 @@ impl Store {
             params![node_id.to_hex(), role],
         )?;
         Ok(())
+    }
+
+    pub fn node_roles(&self, node_id: &NodeId) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT role FROM node_roles WHERE node_id=?1 ORDER BY role")?;
+        let rows = stmt.query_map(params![node_id.to_hex()], |r| r.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn set_node_roles(&self, node_id: &NodeId, roles: &[String]) -> Result<()> {
+        let conn = self.conn();
+        conn.execute("DELETE FROM node_roles WHERE node_id=?1", params![node_id.to_hex()])?;
+        for role in roles {
+            let trimmed = role.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            conn.execute("INSERT OR IGNORE INTO roles (role) VALUES (?1)", params![trimmed])?;
+            conn.execute(
+                "INSERT OR IGNORE INTO node_roles (node_id, role) VALUES (?1, ?2)",
+                params![node_id.to_hex(), trimmed],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn get_node_settings(&self, node_id: &NodeId) -> Result<NodeSettings> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT pinned_models, lock_loaded_model, mcp_allowlist, mcp_denylist, draining, max_concurrency
+             FROM node_settings WHERE node_id=?1",
+        )?;
+        let row = stmt.query_row(params![node_id.to_hex()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+            ))
+        });
+        match row {
+            Ok((pinned, locked, allow, deny, draining, max_conc)) => Ok(NodeSettings {
+                pinned_models: serde_json::from_str(&pinned).unwrap_or_default(),
+                lock_loaded_model: locked != 0,
+                mcp_allowlist: serde_json::from_str(&allow).unwrap_or_default(),
+                mcp_denylist: serde_json::from_str(&deny).unwrap_or_default(),
+                draining: draining != 0,
+                max_concurrency: max_conc.and_then(|v| usize::try_from(v).ok()),
+            }),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(NodeSettings::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn save_node_settings(&self, node_id: &NodeId, settings: &NodeSettings) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO node_settings (node_id, pinned_models, lock_loaded_model, mcp_allowlist, mcp_denylist, draining, max_concurrency)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(node_id) DO UPDATE SET
+               pinned_models=excluded.pinned_models,
+               lock_loaded_model=excluded.lock_loaded_model,
+               mcp_allowlist=excluded.mcp_allowlist,
+               mcp_denylist=excluded.mcp_denylist,
+               draining=excluded.draining,
+               max_concurrency=excluded.max_concurrency",
+            params![
+                node_id.to_hex(),
+                serde_json::to_string(&settings.pinned_models)?,
+                if settings.lock_loaded_model { 1i64 } else { 0i64 },
+                serde_json::to_string(&settings.mcp_allowlist)?,
+                serde_json::to_string(&settings.mcp_denylist)?,
+                if settings.draining { 1i64 } else { 0i64 },
+                settings.max_concurrency.map(|v| v as i64),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_manual_peer(&self, address: &str) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO manual_peers (address, added_at) VALUES (?1, ?2)",
+            params![address.trim(), Utc::now().timestamp()],
+        )?;
+        Ok(())
+    }
+
+    pub fn manual_peers(&self) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT address FROM manual_peers ORDER BY added_at ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     // ---- Scheduling config ----

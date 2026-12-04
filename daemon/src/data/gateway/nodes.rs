@@ -5,7 +5,6 @@ use crate::control::SwarmControl;
 use crate::discovery::{peer_from_verified_beacon, Beacon};
 use crate::hardware::traits::LinkClass;
 use crate::identity::{NodeId, TrustState};
-use crate::registry::LoadState;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -75,7 +74,12 @@ pub(super) async fn set_scheduling(
 
 
 pub(super) async fn list_nodes(State(state): State<GatewayState>) -> Response {
-    let nodes: Vec<serde_json::Value> = state.swarm.all_nodes().iter().map(|n| node_json(&state.swarm, n)).collect();
+    let nodes: Vec<serde_json::Value> = state
+        .swarm
+        .all_nodes()
+        .iter()
+        .map(|n| node_json(&state.swarm, Some(&state.mcp_router), n))
+        .collect();
     axum::Json(serde_json::json!({ "nodes": nodes })).into_response()
 }
 
@@ -84,26 +88,30 @@ pub(super) async fn get_node(State(state): State<GatewayState>, Path(node_id): P
         return api_error(StatusCode::BAD_REQUEST, "node id must be 64 hex characters");
     };
     match state.swarm.node_info(&id) {
-        Some(node) => axum::Json(node_json(&state.swarm, &node)).into_response(),
+        Some(node) => axum::Json(node_json(&state.swarm, Some(&state.mcp_router), &node)).into_response(),
         None => api_error(StatusCode::NOT_FOUND, format!("unknown peer {id}")),
     }
 }
 
-fn node_json(swarm: &SwarmControl, n: &crate::control::NodeInfo) -> serde_json::Value {
-    let models: Vec<serde_json::Value> = swarm
-        .registry()
-        .read()
-        .unwrap()
+fn node_json(
+    swarm: &SwarmControl,
+    mcp_router: Option<&crate::mcp::distributed::SwarmToolRouter>,
+    n: &crate::control::NodeInfo,
+) -> serde_json::Value {
+    let reg = swarm.registry();
+    let reg_guard = reg.read().unwrap();
+    let models: Vec<serde_json::Value> = reg_guard
         .models_on_node(&n.node_id)
         .iter()
         .map(|model| {
             serde_json::json!({
                 "id": model.id,
-                "loaded": model.load_state == LoadState::Loaded,
+                "loaded": reg_guard.is_loaded_on(&model.id, &n.node_id),
                 "memory_bytes": model.memory_requirement_bytes,
             })
         })
         .collect();
+    drop(reg_guard);
     let mut capabilities = vec!["gateway".to_string(), "node-api".to_string()];
     if n.inference_port != 0 {
         capabilities.push("inference".into());
@@ -195,7 +203,17 @@ fn node_json(swarm: &SwarmControl, n: &crate::control::NodeInfo) -> serde_json::
         (n.address.to_string(), serde_json::Value::Null, Vec::new(), Vec::new())
     };
     let hw = n.hardware.as_ref();
-    serde_json::json!({
+    let (vram_total_mb, vram_used_mb, vram_free_mb) = n.vram_mb();
+    let in_flight_requests = swarm.vram_broker().in_flight_count(n.node_id);
+    let max_concurrency = n
+        .max_concurrency
+        .unwrap_or_else(|| swarm.scheduler().concurrency_limit());
+    let mcp_tools = if n.node_id == swarm.identity() {
+        mcp_router.map(|r| r.local_tools()).unwrap_or_default()
+    } else {
+        n.mcp_tools.clone()
+    };
+    let mut val = serde_json::json!({
         "node_id": n.node_id.to_hex(),
         "name": n.name,
         "hostname": n.hostname,
@@ -204,27 +222,45 @@ fn node_json(swarm: &SwarmControl, n: &crate::control::NodeInfo) -> serde_json::
         "bind_addr": bind_addr_value,
         "lan_ips": lan_ips,
         "tailscale_ips": tailscale_ips,
+        "tailscale_ip": n.tailscale_ip,
         "api_port": n.api_port,
         "os": n.os,
         "arch": n.arch,
         "trust": format!("{:?}", n.trust).to_lowercase(),
         "connection_state": format!("{:?}", n.connection_state).to_lowercase(),
+        "state": n.operational_state(),
         "availability": n.availability,
         "accepting_workloads": n.accepting_workloads,
+        "draining": n.draining,
+        "lock_loaded_model": n.lock_loaded_model,
+        "pinned_models": n.pinned_models,
+        "roles": n.roles,
+        "mcp_allowlist": n.mcp_allowlist,
+        "mcp_denylist": n.mcp_denylist,
+        "mcp_tools": mcp_tools,
+        "in_flight_requests": in_flight_requests,
+        "max_concurrency": max_concurrency,
+        "circuit_open": n.circuit_open,
+        "consecutive_failures": n.consecutive_failures,
         "active_endpoint": n.active_endpoint.map(|sa| sa.to_string()),
         "suspended": n.suspended,
         "online": n.online,
         "healthy": n.is_healthy(),
         "execution_ready": swarm.execution_ready(&n.node_id),
-        "cpu_cores": n.cpu_cores,
-        "cpu_utilization_percent": hw.and_then(|hw| hw.cpu_utilization_percent),
-        "ram_total_bytes": hw.and_then(|hw| hw.ram_total_bytes),
-        "ram_available_bytes": hw.and_then(|hw| hw.ram_available_bytes),
-        "vram_total_bytes": hw.and_then(|hw| hw.gpus.iter().filter_map(|g| g.vram_total_bytes).max()),
-        "vram_used_bytes": hw.and_then(|hw| {
+    });
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("cpu_cores".into(), serde_json::json!(n.cpu_cores));
+        obj.insert("cpu_utilization_percent".into(), serde_json::json!(hw.and_then(|hw| hw.cpu_utilization_percent)));
+        obj.insert("ram_total_bytes".into(), serde_json::json!(hw.and_then(|hw| hw.ram_total_bytes)));
+        obj.insert("ram_available_bytes".into(), serde_json::json!(hw.and_then(|hw| hw.ram_available_bytes)));
+        obj.insert("vram_total_bytes".into(), serde_json::json!(hw.and_then(|hw| hw.gpus.iter().filter_map(|g| g.vram_total_bytes).max())));
+        obj.insert("vram_used_bytes".into(), serde_json::json!(hw.and_then(|hw| {
             hw.gpus.iter().max_by_key(|g| g.vram_total_bytes.unwrap_or(0)).and_then(|g| g.vram_used_bytes)
-        }),
-        "gpus": hw.map(|hw| {
+        })));
+        obj.insert("vram_total_mb".into(), serde_json::json!(vram_total_mb));
+        obj.insert("vram_used_mb".into(), serde_json::json!(vram_used_mb));
+        obj.insert("vram_free_mb".into(), serde_json::json!(vram_free_mb));
+        obj.insert("gpus".into(), serde_json::json!(hw.map(|hw| {
             hw.gpus.iter().map(|gpu| serde_json::json!({
                 "index": gpu.index,
                 "name": gpu.name,
@@ -235,20 +271,21 @@ fn node_json(swarm: &SwarmControl, n: &crate::control::NodeInfo) -> serde_json::
                 "utilization_percent": gpu.utilization_percent,
                 "temperature_c": gpu.temperature_c,
             })).collect::<Vec<_>>()
-        }).unwrap_or_default(),
-        "models": models,
-        "capabilities": capabilities,
-        "inference_url": inference_url,
-        "link_class": n.link.as_ref().filter(|l| l.error.is_none()).map(|l| link_class_name(l.class)),
-        "link_quality": link_quality,
-        "endpoints": endpoints,
-        "rpc_port": n.rpc_port,
-        "last_seen": n.last_seen_unix,
-        "last_heartbeat": n.last_heartbeat_unix,
-        "last_error": n.last_error,
-        "pending_address": n.pending_address.map(|(addr, _, _)| addr.to_string()),
-        "pending_api_port": n.pending_address.map(|(_, port, _)| port),
-    })
+        }).unwrap_or_default()));
+        obj.insert("models".into(), serde_json::json!(models));
+        obj.insert("capabilities".into(), serde_json::json!(capabilities));
+        obj.insert("inference_url".into(), inference_url);
+        obj.insert("link_class".into(), serde_json::json!(n.link.as_ref().filter(|l| l.error.is_none()).map(|l| link_class_name(l.class))));
+        obj.insert("link_quality".into(), serde_json::json!(link_quality));
+        obj.insert("endpoints".into(), serde_json::json!(endpoints));
+        obj.insert("rpc_port".into(), serde_json::json!(n.rpc_port));
+        obj.insert("last_seen".into(), serde_json::json!(n.last_seen_unix));
+        obj.insert("last_heartbeat".into(), serde_json::json!(n.last_heartbeat_unix));
+        obj.insert("last_error".into(), serde_json::json!(n.last_error));
+        obj.insert("pending_address".into(), serde_json::json!(n.pending_address.map(|(addr, _, _)| addr.to_string())));
+        obj.insert("pending_api_port".into(), serde_json::json!(n.pending_address.map(|(_, port, _)| port)));
+    }
+    val
 }
 
 fn link_class_name(class: LinkClass) -> &'static str {
@@ -430,8 +467,9 @@ pub(super) async fn add_node(
             }
         });
     }
+    let _ = state.swarm.store().add_manual_peer(address);
     match state.swarm.node_info(&peer.node_id) {
-        Some(n) => axum::Json(node_json(&state.swarm, &n)).into_response(),
+        Some(n) => axum::Json(node_json(&state.swarm, Some(&state.mcp_router), &n)).into_response(),
         None => api_error(StatusCode::FORBIDDEN, "peer was not registered; it may be revoked"),
     }
 }
@@ -641,7 +679,7 @@ fn unknown_peer(node_id: &str) -> Response {
 
 fn node_response(state: &GatewayState, id: NodeId) -> Response {
     match state.swarm.node_info(&id) {
-        Some(node) => axum::Json(node_json(&state.swarm, &node)).into_response(),
+        Some(node) => axum::Json(node_json(&state.swarm, Some(&state.mcp_router), &node)).into_response(),
         None => api_error(StatusCode::NOT_FOUND, format!("unknown peer {id}")),
     }
 }
@@ -729,5 +767,577 @@ pub(super) async fn execute_tool(
     match state.tools.execute_named(&id, args).await {
         Ok(result) => axum::Json(serde_json::json!({"ok": result.ok, "output": result.output})).into_response(),
         Err(error) => api_error(StatusCode::NOT_FOUND, error),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tailscale Discovery, Drain Mode, Node Settings & Live Verification Probes
+// ---------------------------------------------------------------------------
+
+pub(super) async fn discover_tailscale_peers(State(state): State<GatewayState>) -> Response {
+    let port = state.swarm.config().effective_tailscale_peer_port();
+    let result = crate::discovery::tailscale::discover_tailscale_peers_once(&state.swarm, port).await;
+    axum::Json(result).into_response()
+}
+
+pub(super) async fn drain_self(
+    State(state): State<GatewayState>,
+    body: Option<axum::Json<serde_json::Value>>,
+) -> Response {
+    let me = state.swarm.identity();
+    let current = state.swarm.node_info(&me).is_some_and(|n| n.draining);
+    let desired = body
+        .as_ref()
+        .and_then(|b| b.get("draining").and_then(|v| v.as_bool()))
+        .unwrap_or(!current);
+    let Some(draining) = state.swarm.set_draining(me, desired) else {
+        return api_error(StatusCode::NOT_FOUND, "local node not registered");
+    };
+    if draining {
+        state.router.clear_affinity_for_node(&me);
+    }
+    let in_flight = state.swarm.vram_broker().in_flight_count(me);
+    axum::Json(serde_json::json!({
+        "node_id": me.to_hex(),
+        "draining": draining,
+        "state": state.swarm.node_info(&me).map(|n| n.operational_state()).unwrap_or("draining"),
+        "in_flight_requests": in_flight,
+    }))
+    .into_response()
+}
+
+pub(super) async fn drain_node(
+    State(state): State<GatewayState>,
+    Path(node_id): Path<String>,
+    body: Option<axum::Json<serde_json::Value>>,
+) -> Response {
+    let Ok(id) = NodeId::try_from(node_id.as_str()) else {
+        return api_error(StatusCode::BAD_REQUEST, "node id must be 64 hex characters");
+    };
+    let Some(existing) = state.swarm.node_info(&id) else {
+        return api_error(StatusCode::NOT_FOUND, format!("unknown peer {id}"));
+    };
+    let desired = body
+        .as_ref()
+        .and_then(|b| b.get("draining").and_then(|v| v.as_bool()))
+        .unwrap_or(!existing.draining);
+    if id != state.swarm.identity() && existing.api_port != 0 {
+        let sa = existing
+            .active_endpoint
+            .unwrap_or_else(|| SocketAddr::new(existing.address, existing.api_port));
+        let _ = state
+            .node_client
+            .post_signed_json(
+                sa,
+                "/api/node/drain",
+                &serde_json::json!({ "draining": desired }),
+                Duration::from_secs(3),
+            )
+            .await;
+    }
+    state.swarm.set_draining(id, desired);
+    if desired {
+        state.router.clear_affinity_for_node(&id);
+    }
+    node_response(&state, id)
+}
+
+pub(super) async fn update_node_settings(
+    State(state): State<GatewayState>,
+    Path(node_id): Path<String>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> Response {
+    let Ok(id) = NodeId::try_from(node_id.as_str()) else {
+        return api_error(StatusCode::BAD_REQUEST, "node id must be 64 hex characters");
+    };
+    let Some(existing) = state.swarm.node_info(&id) else {
+        return api_error(StatusCode::NOT_FOUND, format!("unknown peer {id}"));
+    };
+    let roles: Option<Vec<String>> = body.get("roles").and_then(|v| v.as_array()).map(|arr| {
+        arr.iter()
+            .filter_map(|item| item.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+            .collect()
+    });
+    let settings = crate::store::NodeSettings {
+        pinned_models: body
+            .get("pinned_models")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|i| i.as_str().map(str::to_string)).collect())
+            .unwrap_or(existing.pinned_models),
+        lock_loaded_model: body
+            .get("lock_loaded_model")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(existing.lock_loaded_model),
+        mcp_allowlist: body
+            .get("mcp_allowlist")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|i| i.as_str().map(str::to_string)).collect())
+            .unwrap_or(existing.mcp_allowlist),
+        mcp_denylist: body
+            .get("mcp_denylist")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|i| i.as_str().map(str::to_string)).collect())
+            .unwrap_or(existing.mcp_denylist),
+        draining: body
+            .get("draining")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(existing.draining),
+        max_concurrency: body
+            .get("max_concurrency")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .or(existing.max_concurrency),
+    };
+    let draining_changed = settings.draining != existing.draining;
+    let is_draining = settings.draining;
+    if !state.swarm.update_node_settings(id, roles, settings) {
+        return api_error(StatusCode::NOT_FOUND, format!("unknown peer {id}"));
+    }
+    if draining_changed && id != state.swarm.identity() && existing.api_port != 0 {
+        let sa = existing
+            .active_endpoint
+            .unwrap_or_else(|| SocketAddr::new(existing.address, existing.api_port));
+        let _ = state
+            .node_client
+            .post_signed_json(
+                sa,
+                "/api/node/drain",
+                &serde_json::json!({ "draining": is_draining }),
+                Duration::from_secs(3),
+            )
+            .await;
+    }
+    if is_draining {
+        state.router.clear_affinity_for_node(&id);
+    }
+    node_response(&state, id)
+}
+
+async fn run_single_node_probe(
+    state: &GatewayState,
+    node: &crate::control::NodeInfo,
+    prompt: &str,
+    requested_model: Option<&str>,
+) -> serde_json::Value {
+    let started = std::time::Instant::now();
+    let is_local = node.node_id == state.swarm.identity();
+    let model = requested_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let reg = state.swarm.registry();
+            let guard = reg.read().unwrap();
+            guard
+                .loaded_models_on(&node.node_id)
+                .into_iter()
+                .next()
+                .or_else(|| guard.models_on_node(&node.node_id).first().map(|m| m.id.clone()))
+        });
+
+    let Some(model) = model else {
+        return serde_json::json!({
+            "ok": false,
+            "node_id": node.node_id.to_hex(),
+            "node_name": node.name,
+            "model": null,
+            "latency_ms": started.elapsed().as_millis() as u64,
+            "tokens_per_sec": null,
+            "output": "",
+            "error": "no model available on node",
+        });
+    };
+
+    let via_gateway = !is_local && state.swarm.config().gateway.proxy_via_gateway;
+    let inference_addr = if is_local {
+        state.swarm.config().node.effective_inference_base()
+    } else if via_gateway {
+        let sa = node
+            .active_endpoint
+            .unwrap_or_else(|| SocketAddr::new(node.address, node.api_port));
+        crate::discovery::format_http_origin(sa.ip(), sa.port())
+    } else {
+        let port = if node.inference_port == 0 { 1234 } else { node.inference_port };
+        let ip = node.active_endpoint.map(|sa| sa.ip()).unwrap_or(node.address);
+        crate::discovery::format_http_origin(ip, port)
+    };
+    let api_addr = node
+        .active_endpoint
+        .unwrap_or_else(|| SocketAddr::new(node.address, node.api_port));
+
+    let target = crate::data::routing::RouteTarget {
+        node_id: node.node_id,
+        inference_addr,
+        api_addr,
+        backup_inference_addrs: Vec::new(),
+        backup_api_addrs: Vec::new(),
+        selected_endpoint: Some(api_addr),
+        model: model.clone(),
+        mode: crate::data::routing::RoutingMode::ModelAffinity,
+        score: 1.0,
+        reason: "live verification probe".into(),
+        via_gateway,
+        affinity_hit: false,
+        warm: true,
+    };
+
+    let req = serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": 64,
+        "temperature": 0.2,
+        "stream": false,
+    });
+
+    let _guard = state
+        .swarm
+        .vram_broker()
+        .acquire_request_guard(node.node_id, model.clone());
+
+    let probe_fut = async {
+        if via_gateway {
+            state
+                .proxy
+                .chat_completion_via(&target, &req, &state.swarm, &state.node_client)
+                .await
+        } else {
+            state.proxy.chat_completion(&target, &req).await
+        }
+    };
+    let res = match tokio::time::timeout(Duration::from_secs(15), probe_fut).await {
+        Ok(r) => r,
+        Err(_) => Err(crate::lms::LmsError::TimedOut),
+    };
+    let latency_ms = started.elapsed().as_millis() as u64;
+    match res {
+        Ok(val) => {
+            let output = val["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            let tps = val["usage"]["completion_tokens"]
+                .as_f64()
+                .or_else(|| val["eval_count"].as_f64())
+                .filter(|&n| n > 0.0)
+                .map(|tokens| {
+                    let secs = (latency_ms as f64 / 1000.0).max(0.001);
+                    (tokens / secs * 10.0).round() / 10.0
+                });
+            serde_json::json!({
+                "ok": true,
+                "node_id": node.node_id.to_hex(),
+                "node_name": node.name,
+                "model": target.model,
+                "latency_ms": latency_ms,
+                "tokens_per_sec": tps,
+                "output": output,
+                "error": null,
+            })
+        }
+        Err(err) => serde_json::json!({
+            "ok": false,
+            "node_id": node.node_id.to_hex(),
+            "node_name": node.name,
+            "model": target.model,
+            "latency_ms": latency_ms,
+            "tokens_per_sec": null,
+            "output": "",
+            "error": err.to_string(),
+        }),
+    }
+}
+
+pub(super) async fn test_node_inference(
+    State(state): State<GatewayState>,
+    Path(node_id): Path<String>,
+    body: Option<axum::Json<serde_json::Value>>,
+) -> Response {
+    let Ok(id) = NodeId::try_from(node_id.as_str()) else {
+        return api_error(StatusCode::BAD_REQUEST, "node id must be 64 hex characters");
+    };
+    let Some(node) = state.swarm.node_info(&id) else {
+        return api_error(StatusCode::NOT_FOUND, format!("unknown peer {id}"));
+    };
+    let prompt = body
+        .as_ref()
+        .and_then(|b| b.get("prompt").and_then(|v| v.as_str()))
+        .unwrap_or("Reply with 'OK' and your hostname.");
+    let model = body
+        .as_ref()
+        .and_then(|b| b.get("model").and_then(|v| v.as_str()));
+    let result = run_single_node_probe(&state, &node, prompt, model).await;
+    axum::Json(result).into_response()
+}
+
+pub(super) async fn test_multi_node_fanout(
+    State(state): State<GatewayState>,
+    body: Option<axum::Json<serde_json::Value>>,
+) -> Response {
+    let prompt = body
+        .as_ref()
+        .and_then(|b| b.get("prompt").and_then(|v| v.as_str()))
+        .unwrap_or("Reply briefly confirming inference readiness.");
+    let model = body
+        .as_ref()
+        .and_then(|b| b.get("model").and_then(|v| v.as_str()));
+
+    let active_nodes: Vec<crate::control::NodeInfo> = state
+        .swarm
+        .all_nodes()
+        .into_iter()
+        .filter(|n| state.swarm.execution_ready(&n.node_id))
+        .collect();
+
+    let futs = active_nodes
+        .iter()
+        .map(|node| run_single_node_probe(&state, node, prompt, model));
+    let results = futures_util::future::join_all(futs).await;
+    axum::Json(serde_json::json!({
+        "prompt": prompt,
+        "tested_nodes": results.len(),
+        "results": results,
+    }))
+    .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Distributed MCP Host & Coordinator Tool Router
+// ---------------------------------------------------------------------------
+
+pub(super) async fn list_local_mcp_tools(State(state): State<GatewayState>) -> Response {
+    let tools = state.mcp_router.local_tools();
+    axum::Json(serde_json::json!({
+        "node_id": state.swarm.identity().to_hex(),
+        "tools": tools,
+    }))
+    .into_response()
+}
+
+pub(super) async fn execute_local_mcp_tool(
+    headers: axum::http::HeaderMap,
+    State(state): State<GatewayState>,
+    axum::Json(req): axum::Json<crate::mcp::distributed::McpExecuteRequest>,
+) -> Response {
+    let trusted_signed_peer = headers.contains_key(crate::auth::HDR_NODE_ID);
+    let res = state.mcp_router.execute_local(req, trusted_signed_peer).await;
+    let status = if res.ok {
+        StatusCode::OK
+    } else if res.status == "denied_by_policy" || res.status == "approval_required" {
+        StatusCode::FORBIDDEN
+    } else if res.status == "invalid_args" {
+        StatusCode::BAD_REQUEST
+    } else if res.status == "not_found" {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    (status, axum::Json(res)).into_response()
+}
+
+pub(super) async fn mcp_registry(State(state): State<GatewayState>) -> Response {
+    axum::Json(serde_json::json!({
+        "tools": state.mcp_router.all_tools(),
+        "pending_approvals": state.mcp_router.approvals.list_pending(),
+    }))
+    .into_response()
+}
+
+pub(super) async fn mcp_dispatch(
+    State(state): State<GatewayState>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> Response {
+    let tool = body
+        .get("tool")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if tool.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "field 'tool' is required");
+    }
+    let args = body.get("args").cloned().unwrap_or_else(|| serde_json::json!({}));
+    let os_hint = body.get("os").and_then(|v| v.as_str());
+    let role_hint = body.get("role").and_then(|v| v.as_str());
+    let approval_id = body
+        .get("approval_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let timeout_ms = body.get("timeout_ms").and_then(|v| v.as_u64());
+    let res = state
+        .mcp_router
+        .dispatch(&tool, args, os_hint, role_hint, approval_id, timeout_ms)
+        .await;
+    let status = if res.ok {
+        StatusCode::OK
+    } else if res.status == "denied_by_policy" || res.status == "approval_required" {
+        StatusCode::FORBIDDEN
+    } else if res.status == "invalid_args" {
+        StatusCode::BAD_REQUEST
+    } else if res.status == "not_found" || res.status == "routing_failed" {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    (status, axum::Json(res)).into_response()
+}
+
+pub(super) async fn resolve_mcp_approval(
+    State(state): State<GatewayState>,
+    Path(approval_id): Path<String>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> Response {
+    let approved = body.get("approved").and_then(|v| v.as_bool()).unwrap_or(false);
+    if state.mcp_router.approvals.resolve(&approval_id, approved) {
+        axum::Json(serde_json::json!({
+            "approval_id": approval_id,
+            "approved": approved,
+        }))
+        .into_response()
+    } else {
+        api_error(StatusCode::NOT_FOUND, "unknown or already resolved approval_id")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Agent Pipeline Runner HTTP & SSE Endpoints
+// ---------------------------------------------------------------------------
+
+fn parse_pipeline_spec(body: &serde_json::Value) -> Result<crate::pipeline::PipelineSpec, Box<Response>> {
+    if let Some(raw_yaml) = body.get("spec_text").and_then(|v| v.as_str()) {
+        let parsed = crate::pipeline::parse_yaml_or_json(raw_yaml)
+            .map_err(|e| Box::new(api_error(StatusCode::BAD_REQUEST, e.to_string())))?;
+        return serde_json::from_value(parsed)
+            .map_err(|e| Box::new(api_error(StatusCode::BAD_REQUEST, format!("invalid pipeline schema: {e}"))));
+    }
+    if let Some(spec_val) = body.get("spec") {
+        return serde_json::from_value(spec_val.clone())
+            .map_err(|e| Box::new(api_error(StatusCode::BAD_REQUEST, format!("invalid pipeline spec: {e}"))));
+    }
+    Ok(crate::pipeline::architect_coder_critic_preset())
+}
+
+pub(super) async fn pipeline_presets() -> Response {
+    let preset = crate::pipeline::architect_coder_critic_preset();
+    axum::Json(serde_json::json!({
+        "presets": [preset],
+    }))
+    .into_response()
+}
+
+pub(super) async fn pipeline_preflight(
+    State(state): State<GatewayState>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> Response {
+    let spec = match parse_pipeline_spec(&body) {
+        Ok(s) => s,
+        Err(resp) => return *resp,
+    };
+    let report = crate::pipeline::run_preflight(&spec, &state.swarm, &state.mcp_router);
+    axum::Json(report).into_response()
+}
+
+fn pipeline_sse_response(
+    run_id: String,
+    history: Vec<crate::pipeline::PipelineEvent>,
+    mut rx: tokio::sync::broadcast::Receiver<crate::pipeline::PipelineEvent>,
+) -> Response {
+    let (tx, mpsc_rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(128);
+    tokio::spawn(async move {
+        let mut finished = false;
+        for ev in history {
+            let is_done = matches!(ev, crate::pipeline::PipelineEvent::PipelineFinished { .. });
+            if let Ok(line) = serde_json::to_string(&ev) {
+                let chunk = format!("data: {line}\n\n");
+                if tx.send(Ok(axum::body::Bytes::from(chunk))).await.is_err() {
+                    return;
+                }
+            }
+            if is_done {
+                finished = true;
+                break;
+            }
+        }
+        if !finished {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        let is_done = matches!(ev, crate::pipeline::PipelineEvent::PipelineFinished { .. });
+                        if let Ok(line) = serde_json::to_string(&ev) {
+                            let chunk = format!("data: {line}\n\n");
+                            if tx.send(Ok(axum::body::Bytes::from(chunk))).await.is_err() {
+                                return;
+                            }
+                        }
+                        if is_done {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+        let _ = tx.send(Ok(axum::body::Bytes::from("data: [DONE]\n\n"))).await;
+    });
+
+    let stream = futures_util::stream::unfold(mpsc_rx, |mut r| async move {
+        r.recv().await.map(|item| (item, r))
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
+        .header(axum::http::header::CACHE_CONTROL, "no-cache")
+        .header("x-accel-buffering", "no")
+        .header("x-swarm-pipeline-id", run_id)
+        .body(axum::body::Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+pub(super) async fn pipeline_run(
+    State(state): State<GatewayState>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> Response {
+    let spec = match parse_pipeline_spec(&body) {
+        Ok(s) => s,
+        Err(resp) => return *resp,
+    };
+    let goal = body
+        .get("prompt")
+        .or_else(|| body.get("goal"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if goal.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "field 'prompt' or 'goal' is required");
+    }
+    let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(true);
+    let (run_id, rx) = state.pipelines.start_run(spec, goal);
+    if stream {
+        pipeline_sse_response(run_id, Vec::new(), rx)
+    } else {
+        axum::Json(serde_json::json!({ "run_id": run_id, "status": "running" })).into_response()
+    }
+}
+
+pub(super) async fn pipeline_get(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.pipelines.get_run(&id) {
+        Some(snap) => axum::Json(snap).into_response(),
+        None => api_error(StatusCode::NOT_FOUND, format!("unknown pipeline run '{id}'")),
+    }
+}
+
+pub(super) async fn pipeline_events(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.pipelines.subscribe(&id) {
+        Some((history, rx)) => pipeline_sse_response(id, history, rx),
+        None => api_error(StatusCode::NOT_FOUND, format!("unknown pipeline run '{id}'")),
     }
 }

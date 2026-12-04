@@ -20,12 +20,94 @@ use tracing::{error, info, warn};
 impl SwarmControl {
     /// Mark whether a node is currently accepting new workloads.
     pub fn set_accepting_workloads(&self, node_id: NodeId, accepting: bool) -> bool {
-        let mut nodes = self.nodes.write().unwrap();
-        let Some(n) = nodes.get_mut(&node_id) else {
-            return false;
+        let settings = {
+            let mut nodes = self.nodes.write().unwrap();
+            let Some(n) = nodes.get_mut(&node_id) else {
+                return false;
+            };
+            n.accepting_workloads = accepting;
+            n.draining = !accepting;
+            n.availability = Self::compute_availability(n);
+            crate::store::NodeSettings {
+                pinned_models: n.pinned_models.clone(),
+                lock_loaded_model: n.lock_loaded_model,
+                mcp_allowlist: n.mcp_allowlist.clone(),
+                mcp_denylist: n.mcp_denylist.clone(),
+                draining: n.draining,
+                max_concurrency: n.max_concurrency,
+            }
         };
-        n.accepting_workloads = accepting;
-        n.availability = Self::compute_availability(n);
+        let _ = self.store.save_node_settings(&node_id, &settings);
+        true
+    }
+
+    /// Toggle `draining` mode on a node: stops routing new tasks/stages immediately
+    /// while letting active in-flight requests finish cleanly.
+    pub fn set_draining(&self, node_id: NodeId, draining: bool) -> Option<bool> {
+        let settings = {
+            let mut nodes = self.nodes.write().unwrap();
+            let n = nodes.get_mut(&node_id)?;
+            n.draining = draining;
+            n.accepting_workloads = !draining;
+            n.availability = Self::compute_availability(n);
+            crate::store::NodeSettings {
+                pinned_models: n.pinned_models.clone(),
+                lock_loaded_model: n.lock_loaded_model,
+                mcp_allowlist: n.mcp_allowlist.clone(),
+                mcp_denylist: n.mcp_denylist.clone(),
+                draining: n.draining,
+                max_concurrency: n.max_concurrency,
+            }
+        };
+        if let Err(e) = self.store.save_node_settings(&node_id, &settings) {
+            warn!(error = %e, "failed to persist node drain state");
+        }
+        Some(draining)
+    }
+
+    /// Update and persist per-node role tags, model pins/locks, and MCP allowlists/denylists.
+    pub fn update_node_settings(
+        &self,
+        node_id: NodeId,
+        roles: Option<Vec<String>>,
+        settings: crate::store::NodeSettings,
+    ) -> bool {
+        let mut updated_roles = None;
+        {
+            let mut nodes = self.nodes.write().unwrap();
+            let Some(n) = nodes.get_mut(&node_id) else {
+                return false;
+            };
+            if let Some(ref r) = roles {
+                let cleaned: Vec<String> = r
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                n.roles = cleaned.clone();
+                updated_roles = Some(cleaned);
+            }
+            n.pinned_models = settings.pinned_models.clone();
+            n.lock_loaded_model = settings.lock_loaded_model;
+            n.mcp_allowlist = settings.mcp_allowlist.clone();
+            n.mcp_denylist = settings.mcp_denylist.clone();
+            n.draining = settings.draining;
+            n.accepting_workloads = !settings.draining;
+            n.max_concurrency = settings.max_concurrency;
+            n.availability = Self::compute_availability(n);
+        }
+        self.vram_broker
+            .set_node_locked(node_id, settings.lock_loaded_model);
+        self.vram_broker
+            .set_pinned_models(node_id, settings.pinned_models.clone());
+        if let Some(r) = updated_roles
+            && let Err(e) = self.store.set_node_roles(&node_id, &r)
+        {
+            warn!(error = %e, "failed to persist node roles");
+        }
+        if let Err(e) = self.store.save_node_settings(&node_id, &settings) {
+            warn!(error = %e, "failed to persist node settings");
+        }
         true
     }
 
@@ -39,7 +121,9 @@ impl SwarmControl {
             n.last_seen_unix = now;
             n.last_heartbeat_unix = now;
             n.last_error.clear();
-            n.consecutive_failures = n.consecutive_failures.saturating_sub(1);
+            n.consecutive_failures = 0;
+            n.circuit_open = false;
+            n.quarantined_until = None;
             n.health_score = (n.health_score + 0.1).min(1.0);
             n.availability = Self::compute_availability(n);
         }
@@ -186,6 +270,16 @@ impl SwarmControl {
                             last_route_switch: None,
                             availability: PeerAvailability::Unavailable,
                             accepting_workloads: false,
+                            tailscale_ip: None,
+                            pinned_models: Vec::new(),
+                            lock_loaded_model: false,
+                            draining: false,
+                            mcp_allowlist: Vec::new(),
+                            mcp_denylist: Vec::new(),
+                            max_concurrency: None,
+                            last_model_swap: None,
+                            circuit_open: false,
+                            mcp_tools: Vec::new(),
                         },
                     );
                 }
@@ -227,8 +321,9 @@ impl SwarmControl {
             n.consecutive_failures += 1;
             n.health_score = (n.health_score - 0.25).max(0.0);
             if n.consecutive_failures >= 3 && n.trust != TrustState::Revoked {
+                n.circuit_open = true;
                 n.quarantined_until = Some(Instant::now() + Duration::from_secs(60));
-                warn!(node = %node_id, "node quarantined after repeated failures");
+                warn!(node = %node_id, "node circuit breaker tripped after 3 consecutive failures");
             }
             n.availability = Self::compute_availability(n);
         }
@@ -238,6 +333,7 @@ impl SwarmControl {
         let mut nodes = self.nodes.write().unwrap();
         if let Some(n) = nodes.get_mut(&node_id) {
             n.consecutive_failures = 0;
+            n.circuit_open = false;
             n.quarantined_until = None;
             n.health_score = (n.health_score + 0.2).min(1.0);
             n.availability = Self::compute_availability(n);
@@ -250,12 +346,12 @@ impl SwarmControl {
     }
 
     /// A peer is eligible for work only after trust, a successful probe,
-    /// clean health, and `accepting_workloads == true`.
+    /// clean health, non-draining, closed circuit breaker, and `accepting_workloads == true`.
     pub fn execution_ready(&self, node_id: &NodeId) -> bool {
         if *node_id == self.identity {
-            return self
-                .node_info(node_id)
-                .is_some_and(|n| n.online && !n.suspended && n.accepting_workloads);
+            return self.node_info(node_id).is_some_and(|n| {
+                n.online && !n.suspended && !n.draining && !n.circuit_open && n.accepting_workloads
+            });
         }
         self.node_info(node_id).is_some_and(|n| Self::ready(&n))
     }
@@ -263,6 +359,8 @@ impl SwarmControl {
     fn ready(n: &NodeInfo) -> bool {
         n.connection_state == ConnectionState::Connected
             && !n.suspended
+            && !n.draining
+            && !n.circuit_open
             && n.accepting_workloads
             && n.is_healthy()
             && Self::is_routable_trust(n.trust)
@@ -327,6 +425,22 @@ impl SwarmControl {
             if let Some(cores) = status.cpu_cores {
                 n.cpu_cores = Some(cores);
             }
+            if status.tailscale_ip.is_some() {
+                n.tailscale_ip = status.tailscale_ip.clone();
+            }
+            n.draining = status.draining;
+            n.accepting_workloads = !status.draining;
+            n.lock_loaded_model = status.lock_loaded_model;
+            if !status.pinned_models.is_empty() {
+                n.pinned_models = status.pinned_models.clone();
+            }
+            if !status.roles.is_empty() {
+                n.roles = status.roles.clone();
+            }
+            if !status.mcp_tools.is_empty() {
+                n.mcp_tools = status.mcp_tools.clone();
+            }
+            n.availability = Self::compute_availability(n);
             let mut hw = n.hardware.clone().unwrap_or_default();
             if status.cpu_utilization_percent.is_some() {
                 hw.cpu_utilization_percent = status.cpu_utilization_percent;

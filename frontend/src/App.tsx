@@ -6,6 +6,7 @@ import { useWorkspace } from "./lib/store";
 import { getAdminKey, getApiKey } from "./lib/api";
 import { FileExplorer } from "./components/FileExplorer";
 import { NodeManagement } from "./components/NodeManagement";
+import { PipelineRunner } from "./components/PipelineRunner";
 import { EditorArea } from "./components/EditorArea";
 import { TerminalPanel } from "./components/TerminalPanel";
 import { AssistantPanel } from "./components/AssistantPanel";
@@ -148,9 +149,21 @@ export default function App() {
             >
               nodes
             </button>
+            <button
+              onClick={() => setActiveActivity("pipelines")}
+              className={`px-2 py-1 text-xs ${activeActivity === "pipelines" ? "bg-accent text-accent-ink" : "text-muted hover:text-foreground hover:bg-raised/30"}`}
+            >
+              pipelines
+            </button>
           </div>
           <div className="flex-1 overflow-hidden min-h-0">
-            {activeActivity === "explorer" ? <FileExplorer /> : <NodeManagement />}
+            {activeActivity === "explorer" ? (
+              <FileExplorer />
+            ) : activeActivity === "nodes" ? (
+              <NodeManagement />
+            ) : (
+              <PipelineRunner />
+            )}
           </div>
         </aside>
         <div className="divider-x cursor-ew-resize select-none" ref={sidebarRef} />
