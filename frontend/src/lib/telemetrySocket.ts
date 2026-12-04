@@ -7,12 +7,17 @@ const MAX_BACKOFF_MS = 30_000;
  * Keeps one telemetry socket open. A drop waits 1s, then 2s, 4s, … up to 30s
  * before the next attempt. Unmount clears the timer and does not reconnect.
  */
-export function useTelemetrySocket(onMessage: (data: string) => void, sessionKey: string): void {
+export function useTelemetrySocket(
+  onMessage: (data: string) => void,
+  sessionKey: string,
+  enabled = true,
+): void {
   const onMessageRef = useRef(onMessage);
   onMessageRef.current = onMessage;
   const url = telemetryUrl();
 
   useEffect(() => {
+    if (!enabled) return;
     let socket: WebSocket | null = null;
     let timer: number | undefined;
     let attempt = 0;
@@ -44,5 +49,5 @@ export function useTelemetrySocket(onMessage: (data: string) => void, sessionKey
       if (timer !== undefined) window.clearTimeout(timer);
       socket?.close();
     };
-  }, [sessionKey, url]);
+  }, [sessionKey, url, enabled]);
 }

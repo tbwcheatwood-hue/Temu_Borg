@@ -8,12 +8,12 @@ import {
   setAdminKey,
   setApiKey,
   setSchedulingProfile,
-  telemetryUrl,
   type OrchestratorStatus,
   type SchedulingView,
   type TelemetrySample,
   type Thermal,
 } from "../lib/api";
+import { useTelemetrySocket } from "../lib/telemetrySocket";
 import { formatFan, formatGb, formatTemp } from "./AssistantPanel";
 
 function SensorChip({
@@ -93,8 +93,6 @@ export function TelemetryHeader({ onKeysChange }: TelemetryHeaderProps) {
 
   useEffect(() => {
     let cancelled = false;
-    let ws: WebSocket | null = null;
-    let reconnectTimer: number | null = null;
 
     const poll = async () => {
       try {
@@ -108,42 +106,26 @@ export function TelemetryHeader({ onKeysChange }: TelemetryHeaderProps) {
       }
     };
 
-    const connectWs = () => {
-      if (cancelled) return;
-      ws = new WebSocket(telemetryUrl());
-      ws.onopen = () => {
-        const key = getApiKey();
-        if (key) ws?.send(JSON.stringify({ api_key: key }));
-      };
-      ws.onmessage = (event) => {
-        try {
-          const frame = JSON.parse(event.data) as TelemetrySample;
-          if (localId.current && frame.node_id === localId.current) {
-            const next = thermalFromSample(frame);
-            if (next) setThermal(next);
-          }
-        } catch {
-          // ignore a malformed sample
-        }
-      };
-      ws.onclose = () => {
-        if (!cancelled) {
-          reconnectTimer = window.setTimeout(connectWs, 2_000);
-        }
-      };
-    };
-
     void poll();
     const healthTimer = window.setInterval(() => void poll(), 2_000);
-    connectWs();
 
     return () => {
       cancelled = true;
       window.clearInterval(healthTimer);
-      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
-      ws?.close();
     };
   }, [apiKey]);
+
+  useTelemetrySocket((data) => {
+    try {
+      const frame = JSON.parse(data) as TelemetrySample;
+      if (localId.current && frame.node_id === localId.current) {
+        const next = thermalFromSample(frame);
+        if (next) setThermal(next);
+      }
+    } catch {
+      // ignore a malformed sample
+    }
+  }, apiKey);
 
   const refreshScheduling = useCallback(async () => {
     if (!getAdminKey()) {

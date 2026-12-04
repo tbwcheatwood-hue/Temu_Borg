@@ -794,7 +794,7 @@ export function AssistantPanel() {
         );
       } else {
         await chatCompletion(
-          { model: chosen, messages: apiMessages },
+          { model: chosen, messages: apiMessages, session_id: sessionIdRef.current },
           (t) => {
             assistant += t;
             updateThinkingTimers(assistant);

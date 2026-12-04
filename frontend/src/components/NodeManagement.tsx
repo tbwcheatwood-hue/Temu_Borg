@@ -393,19 +393,38 @@ export function NodeManagement() {
 
   useEffect(() => {
     mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (activeActivity !== "nodes") {
+      if (refreshInterval.current) {
+        window.clearInterval(refreshInterval.current);
+        refreshInterval.current = null;
+      }
+      return;
+    }
     void refresh();
     refreshInterval.current = window.setInterval(() => void refresh(), 3_000);
     return () => {
-      mountedRef.current = false;
-      if (refreshInterval.current) window.clearInterval(refreshInterval.current);
+      if (refreshInterval.current) {
+        window.clearInterval(refreshInterval.current);
+        refreshInterval.current = null;
+      }
     };
-  }, [refresh]);
+  }, [activeActivity, refresh]);
 
   const refreshSoon = useRef(0);
-  useTelemetrySocket(() => {
-    window.clearTimeout(refreshSoon.current);
-    refreshSoon.current = window.setTimeout(() => void refresh(), 400);
-  }, getApiKey());
+  useTelemetrySocket(
+    () => {
+      window.clearTimeout(refreshSoon.current);
+      refreshSoon.current = window.setTimeout(() => void refresh(), 400);
+    },
+    getApiKey(),
+    activeActivity === "nodes",
+  );
   useEffect(() => () => window.clearTimeout(refreshSoon.current), []);
 
   const change = async (nodeId: string, trust: "trusted" | "revoked", acceptMove = false) => {

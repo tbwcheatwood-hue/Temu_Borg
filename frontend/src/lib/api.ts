@@ -288,7 +288,7 @@ export async function setTrust(
   acceptMove = false,
 ): Promise<void> {
   await request(
-    `/api/nodes/${nodeId}/trust`,
+    `/api/nodes/${encodeURIComponent(nodeId)}/trust`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -353,7 +353,7 @@ export async function setSchedulingProfile(profile: string): Promise<void> {
 export function telemetryUrl(): string {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const host = API_BASE ? new URL(API_BASE, location.origin).host : location.host;
-  return `${proto}//${host}/telemetry`;
+  return `${proto}://${host}/telemetry`;
 }
 
 export interface ContextAttachmentSummary {
@@ -432,6 +432,7 @@ export interface ChatMessage {
 export interface ChatRequest {
   model: string;
   messages: ChatMessage[];
+  session_id?: string;
   temperature?: number;
   max_tokens?: number;
 }
@@ -798,7 +799,7 @@ export async function fsDelete(path: string, recursive = false): Promise<{ ok: b
 export function terminalUrl(): string {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const host = API_BASE ? new URL(API_BASE, location.origin).host : location.host;
-  return `${proto}//${host}/api/terminal`;
+  return `${proto}://${host}/api/terminal`;
 }
 /**
  * Stream a chat completion, calling `onChunk` with each piece of assistant
