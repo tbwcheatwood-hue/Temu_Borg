@@ -1,4 +1,11 @@
-//! Multi-turn tool loop.
+//! Multi-turn tool loop and delegation depth guard.
+//!
+//! Ownership across agent-related modules:
+//! - `tools::agent` (this module): core agent execution loop, tool loop, and
+//!   [`AgentOrchestrator`] delegation depth tracking.
+//! - `data::agent`: HTTP/SSE gateway adapter for `/v1/agent/completions` and
+//!   `"agent": true` chat requests.
+//! - `agents`: compatibility re-export of [`AgentOrchestrator`].
 //!
 //! Native mode sends the server's tool schema and reads structured tool
 //! calls, assembling them from stream fragments. Assisted mode is for models
@@ -12,13 +19,43 @@ use super::format::{ToolCall, ToolResult};
 use super::infer::{self, InferKind, ModelTurn};
 use super::prompt::{self, NUDGE};
 use super::service::ToolService;
-use crate::agents::AgentOrchestrator;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
+
+/// Bounded delegation tracker enforcing maximum nested agent call depth.
+pub struct AgentOrchestrator {
+    max_depth: usize,
+    calls: AtomicUsize,
+}
+
+impl AgentOrchestrator {
+    pub fn new(max_depth: usize) -> Self {
+        Self {
+            max_depth,
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn can_delegate(&self, depth: usize) -> bool {
+        depth < self.max_depth
+    }
+
+    pub fn delegate(&self, depth: usize) -> Result<usize, &'static str> {
+        if !self.can_delegate(depth) {
+            return Err("max delegation depth reached");
+        }
+        Ok(self.calls.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+
+    pub fn total_delegations(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum ProtocolChoice {

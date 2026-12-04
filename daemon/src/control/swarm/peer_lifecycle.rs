@@ -1,0 +1,496 @@
+//! Peer lifecycle: trust decisions, workload admission, heartbeats, quarantine, and removal.
+
+use super::discovery_state::unix_now;
+use super::types::{ConnectionState, NodeInfo, PeerAvailability};
+use super::SwarmControl;
+use crate::control::scheduler::SchedulingEngine;
+use crate::control::vram_broker::VramBroker;
+use crate::discovery::NetworkType;
+use crate::hardware::traits::{GpuInfo, HardwareSnapshot};
+use crate::identity::{NodeId, TrustState};
+use crate::link::{EndpointTrust, LinkProbeResult};
+use crate::registry::ModelRegistry;
+use crate::store::Store;
+use crate::telemetry::hardware_sample;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+use tracing::{error, info, warn};
+
+impl SwarmControl {
+    /// Mark whether a node is currently accepting new workloads.
+    pub fn set_accepting_workloads(&self, node_id: NodeId, accepting: bool) -> bool {
+        let mut nodes = self.nodes.write().unwrap();
+        let Some(n) = nodes.get_mut(&node_id) else {
+            return false;
+        };
+        n.accepting_workloads = accepting;
+        n.availability = Self::compute_availability(n);
+        true
+    }
+
+    pub fn heartbeat(&self, node_id: NodeId) {
+        let mut nodes = self.nodes.write().unwrap();
+        if let Some(n) = nodes.get_mut(&node_id) {
+            n.online = true;
+            n.last_seen = Instant::now();
+            n.last_heartbeat = Instant::now();
+            let now = unix_now();
+            n.last_seen_unix = now;
+            n.last_heartbeat_unix = now;
+            n.last_error.clear();
+            n.consecutive_failures = n.consecutive_failures.saturating_sub(1);
+            n.health_score = (n.health_score + 0.1).min(1.0);
+            n.availability = Self::compute_availability(n);
+        }
+        drop(nodes);
+        if let Err(e) = self.store.touch_node(&node_id) {
+            warn!(error = %e, "failed to touch node in store");
+        }
+    }
+
+    pub fn update_hardware(&self, node_id: NodeId, hw: HardwareSnapshot) {
+        let link = {
+            let mut nodes = self.nodes.write().unwrap();
+            let Some(n) = nodes.get_mut(&node_id) else {
+                return;
+            };
+            n.hardware = Some(hw.clone());
+            n.link.clone()
+        };
+        self.telemetry.publish(hardware_sample(node_id, hw, link.as_ref()));
+    }
+
+    pub fn update_link(&self, node_id: NodeId, link: LinkProbeResult) {
+        let endpoint = link.endpoint.or_else(|| {
+            self.nodes
+                .read()
+                .unwrap()
+                .get(&node_id)
+                .map(|n| SocketAddr::new(n.address, n.api_port))
+        });
+        if let Some(ep_addr) = endpoint
+            && ep_addr.port() != 0
+        {
+            self.record_endpoint_probe(node_id, ep_addr, link);
+            return;
+        }
+        let hardware = {
+            let mut nodes = self.nodes.write().unwrap();
+            let Some(n) = nodes.get_mut(&node_id) else {
+                return;
+            };
+            n.link = Some(link.clone());
+            n.hardware.clone()
+        };
+        if let Some(hw) = hardware {
+            self.telemetry.publish(hardware_sample(node_id, hw, Some(&link)));
+        }
+    }
+
+    /// Move between Trusted and Paired from a signed answer. Revoked is left
+    /// alone, and this is never called from discovery.
+    pub fn note_reciprocal_trust(&self, node_id: NodeId, they_trust_us: bool) {
+        let current = self.node_info(&node_id).map(|n| n.trust);
+        match (current, they_trust_us) {
+            (Some(TrustState::Revoked), _) | (None, _) => {}
+            (Some(TrustState::Trusted), true) => self.set_trust(node_id, TrustState::Paired),
+            (Some(TrustState::Paired), false) => self.set_trust(node_id, TrustState::Trusted),
+            _ => {}
+        }
+    }
+
+    pub fn assign_role(&self, node_id: NodeId, role: String) {
+        if let Err(e) = self.store.assign_role(&node_id, &role) {
+            warn!(error = %e, "failed to persist role");
+        }
+        let mut nodes = self.nodes.write().unwrap();
+        if let Some(n) = nodes.get_mut(&node_id)
+            && !n.roles.contains(&role)
+        {
+            n.roles.push(role);
+        }
+    }
+
+    pub fn revoke_role(&self, node_id: NodeId, role: &str) {
+        if let Err(e) = self.store.revoke_role(&node_id, role) {
+            warn!(error = %e, "failed to persist role removal");
+        }
+        let mut nodes = self.nodes.write().unwrap();
+        if let Some(n) = nodes.get_mut(&node_id) {
+            n.roles.retain(|r| r != role);
+        }
+    }
+
+    /// Set a peer's trust and persist it so it survives restarts.
+    pub fn set_trust(&self, node_id: NodeId, trust: TrustState) {
+        {
+            let mut nodes = self.nodes.write().unwrap();
+            match nodes.get_mut(&node_id) {
+                Some(n) => {
+                    n.trust = trust;
+                    if Self::is_routable_trust(trust) {
+                        let primary_sa = SocketAddr::new(n.address, n.api_port);
+                        if n.api_port != 0 && !n.address.is_unspecified() {
+                            if n.pinned_endpoint.is_none() {
+                                n.pinned_endpoint = Some(primary_sa);
+                            }
+                            if n.active_endpoint.is_none() {
+                                n.active_endpoint = Some(primary_sa);
+                            }
+                            for ep in &mut n.endpoints {
+                                if ep.socket_addr() == primary_sa {
+                                    ep.trust = EndpointTrust::Verified;
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if trust != TrustState::Revoked {
+                        warn!(node = %node_id, "cannot set trust on unknown peer");
+                        return;
+                    }
+                    nodes.insert(
+                        node_id,
+                        NodeInfo {
+                            node_id,
+                            name: String::new(),
+                            address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                            api_port: 0,
+                            os: String::new(),
+                            arch: String::new(),
+                            trust,
+                            online: false,
+                            last_seen: Instant::now(),
+                            last_heartbeat: Instant::now(),
+                            hardware: None,
+                            link: None,
+                            rpc_port: 0,
+                            inference_port: 0,
+                            roles: Vec::new(),
+                            health_score: 0.0,
+                            consecutive_failures: 0,
+                            quarantined_until: None,
+                            pending_address: None,
+                            connection_state: ConnectionState::Disconnected,
+                            suspended: false,
+                            hostname: String::new(),
+                            cpu_cores: None,
+                            last_seen_unix: unix_now(),
+                            last_heartbeat_unix: 0,
+                            last_error: String::new(),
+                            endpoints: Vec::new(),
+                            active_endpoint: None,
+                            pinned_endpoint: None,
+                            last_route_switch: None,
+                            availability: PeerAvailability::Unavailable,
+                            accepting_workloads: false,
+                        },
+                    );
+                }
+            }
+        }
+        let info = self.nodes.read().unwrap().get(&node_id).cloned();
+        let (name, os, arch) = info.as_ref().map_or_else(
+            || (node_id.short(), String::new(), String::new()),
+            |n| (n.name.clone(), n.os.clone(), n.arch.clone()),
+        );
+        if let Err(e) = self.store.upsert_node(&node_id, &name, &os, &arch, trust) {
+            error!(error = %e, "failed to persist trust decision");
+        }
+        if Self::is_routable_trust(trust) {
+            if let Some(node) = info {
+                self.persist_pin(node_id, node.address, node.api_port, node.inference_port);
+                if node.api_port != 0 && !node.address.is_unspecified() {
+                    let _ = self.store.upsert_peer_endpoint(
+                        &node_id,
+                        node.address,
+                        node.api_port,
+                        node.inference_port,
+                        node.rpc_port,
+                        None,
+                        NetworkType::Unknown,
+                        true,
+                    );
+                }
+            }
+        } else if let Err(e) = self.store.clear_pinned_endpoint(&node_id) {
+            warn!(error = %e, "failed to clear pinned peer address");
+        }
+        info!(node = %node_id, trust = ?trust, "peer trust updated");
+    }
+
+    pub fn record_failure(&self, node_id: NodeId) {
+        let mut nodes = self.nodes.write().unwrap();
+        if let Some(n) = nodes.get_mut(&node_id) {
+            n.consecutive_failures += 1;
+            n.health_score = (n.health_score - 0.25).max(0.0);
+            if n.consecutive_failures >= 3 && n.trust != TrustState::Revoked {
+                n.quarantined_until = Some(Instant::now() + Duration::from_secs(60));
+                warn!(node = %node_id, "node quarantined after repeated failures");
+            }
+            n.availability = Self::compute_availability(n);
+        }
+    }
+
+    pub fn record_recovery(&self, node_id: NodeId) {
+        let mut nodes = self.nodes.write().unwrap();
+        if let Some(n) = nodes.get_mut(&node_id) {
+            n.consecutive_failures = 0;
+            n.quarantined_until = None;
+            n.health_score = (n.health_score + 0.2).min(1.0);
+            n.availability = Self::compute_availability(n);
+        }
+    }
+
+    /// Whether a node may receive routed work: explicitly approved only.
+    pub fn is_routable_trust(trust: TrustState) -> bool {
+        matches!(trust, TrustState::Trusted | TrustState::Paired)
+    }
+
+    /// A peer is eligible for work only after trust, a successful probe,
+    /// clean health, and `accepting_workloads == true`.
+    pub fn execution_ready(&self, node_id: &NodeId) -> bool {
+        if *node_id == self.identity {
+            return self
+                .node_info(node_id)
+                .is_some_and(|n| n.online && !n.suspended && n.accepting_workloads);
+        }
+        self.node_info(node_id).is_some_and(|n| Self::ready(&n))
+    }
+
+    fn ready(n: &NodeInfo) -> bool {
+        n.connection_state == ConnectionState::Connected
+            && !n.suspended
+            && n.accepting_workloads
+            && n.is_healthy()
+            && Self::is_routable_trust(n.trust)
+    }
+
+    /// Keep the peer in the table but stop sending it work until reconnect.
+    pub fn suspend(&self, node_id: NodeId) -> bool {
+        let mut nodes = self.nodes.write().unwrap();
+        let Some(n) = nodes.get_mut(&node_id) else {
+            return false;
+        };
+        n.suspended = true;
+        n.online = false;
+        n.connection_state = ConnectionState::Disconnected;
+        n.availability = PeerAvailability::Unavailable;
+        n.last_error = "disconnected by operator".into();
+        true
+    }
+
+    /// Clear an operator disconnect and wait for the next probe.
+    pub fn prepare_reconnect(&self, node_id: NodeId) -> bool {
+        let mut nodes = self.nodes.write().unwrap();
+        let Some(n) = nodes.get_mut(&node_id) else {
+            return false;
+        };
+        n.suspended = false;
+        n.consecutive_failures = 0;
+        n.quarantined_until = None;
+        n.health_score = n.health_score.max(0.5);
+        n.connection_state = ConnectionState::Connecting;
+        n.availability = PeerAvailability::Unknown;
+        n.online = false;
+        n.last_error.clear();
+        for ep in &mut n.endpoints {
+            ep.clear_backoff();
+        }
+        true
+    }
+
+    pub fn set_last_error(&self, node_id: NodeId, error: &str) {
+        if let Some(n) = self.nodes.write().unwrap().get_mut(&node_id) {
+            n.last_error = error.to_string();
+        }
+    }
+
+    /// Fold a signed `/api/node/status` body into the peer record and its model inventory.
+    pub fn apply_remote_status(&self, node_id: NodeId, status: &crate::control::swarm_broker::NodeStatus) {
+        let hardware = {
+            let mut nodes = self.nodes.write().unwrap();
+            let Some(n) = nodes.get_mut(&node_id) else {
+                return;
+            };
+            if !status.hostname.is_empty() {
+                n.hostname = status.hostname.clone();
+            }
+            if !status.os.is_empty() {
+                n.os = status.os.clone();
+            }
+            if !status.arch.is_empty() {
+                n.arch = status.arch.clone();
+            }
+            if let Some(cores) = status.cpu_cores {
+                n.cpu_cores = Some(cores);
+            }
+            let mut hw = n.hardware.clone().unwrap_or_default();
+            if status.cpu_utilization_percent.is_some() {
+                hw.cpu_utilization_percent = status.cpu_utilization_percent;
+            }
+            if status.ram_total_bytes.is_some() {
+                hw.ram_total_bytes = status.ram_total_bytes;
+            }
+            if status.ram_available_bytes.is_some() {
+                hw.ram_available_bytes = status.ram_available_bytes;
+            }
+            if !status.gpus.is_empty() {
+                hw.gpus = status.gpus.clone();
+            } else if status.vram_total_bytes > 0 {
+                if hw.gpus.is_empty() {
+                    hw.gpus.push(GpuInfo::default());
+                }
+                hw.gpus[0].vram_total_bytes = Some(status.vram_total_bytes);
+                hw.gpus[0].vram_used_bytes =
+                    Some(status.vram_total_bytes.saturating_sub(status.vram_available_bytes));
+            }
+            n.hardware = Some(hw.clone());
+            hw
+        };
+        self.telemetry.publish(hardware_sample(node_id, hardware, None));
+
+        if !status.models.is_empty() {
+            let entries: Vec<crate::registry::ModelEntry> = status
+                .models
+                .iter()
+                .map(|model| {
+                    let mut entry =
+                        crate::registry::ModelEntry::new(model.identifier.clone(), model.identifier.clone());
+                    entry.host_node = Some(node_id);
+                    entry.memory_requirement_bytes = model.size_bytes;
+                    if let Some(existing) = self.registry.read().unwrap().get(&model.identifier) {
+                        entry.roles = existing.roles.clone();
+                        entry.quantization = existing.quantization.clone();
+                        entry.context_window = existing.context_window;
+                        entry.capabilities = existing.capabilities.clone();
+                        entry.load_state = existing.load_state;
+                        entry.format = existing.format.clone();
+                    }
+                    entry
+                })
+                .collect();
+            self.registry.write().unwrap().replace_node_models(node_id, entries);
+        }
+        let loaded: std::collections::HashSet<String> =
+            status.models_loaded.iter().map(|model| model.identifier.clone()).collect();
+        let ids: Vec<String> = self
+            .registry
+            .read()
+            .unwrap()
+            .models_on_node(&node_id)
+            .iter()
+            .map(|model| model.id.clone())
+            .collect();
+        let mut registry = self.registry.write().unwrap();
+        for id in ids {
+            let state = if loaded.contains(&id) {
+                crate::registry::LoadState::Loaded
+            } else {
+                crate::registry::LoadState::Unloaded
+            };
+            registry.set_load_state(&id, node_id, state);
+        }
+    }
+
+    pub fn schedulable_nodes(&self) -> Vec<NodeInfo> {
+        let nodes = self.nodes.read().unwrap();
+        let excluded: std::collections::HashSet<NodeId> = self
+            .config
+            .scheduling
+            .excluded_nodes
+            .iter()
+            .filter_map(|s| NodeId::try_from(s.as_str()).ok())
+            .collect();
+        nodes
+            .values()
+            .filter(|n| n.node_id != self.identity && !excluded.contains(&n.node_id) && Self::ready(n))
+            .cloned()
+            .collect()
+    }
+
+    pub fn node_info(&self, node_id: &NodeId) -> Option<NodeInfo> {
+        self.nodes.read().unwrap().get(node_id).cloned()
+    }
+
+    pub fn connection_state(&self, node_id: &NodeId) -> Option<ConnectionState> {
+        self.nodes.read().unwrap().get(node_id).map(|n| n.connection_state)
+    }
+
+    pub fn set_connection_state(&self, node_id: NodeId, state: ConnectionState) {
+        let publish = {
+            let mut nodes = self.nodes.write().unwrap();
+            let Some(n) = nodes.get_mut(&node_id) else {
+                return;
+            };
+            if n.suspended && state == ConnectionState::Connected {
+                return;
+            }
+            n.connection_state = state;
+            n.online = state == ConnectionState::Connected;
+            n.availability = Self::compute_availability(n);
+            n.hardware.clone().map(|hw| (hw, n.link.clone()))
+        };
+        if let Some((hw, link)) = publish {
+            self.telemetry.publish(hardware_sample(node_id, hw, link.as_ref()));
+        }
+    }
+
+    pub fn all_nodes(&self) -> Vec<NodeInfo> {
+        self.nodes.read().unwrap().values().cloned().collect()
+    }
+
+    /// True when `node_id` is on the operator's allow-list (`auth.trusted_nodes`)
+    /// or has been approved through the trust API.
+    pub fn is_trusted_node(&self, node_id: &NodeId) -> bool {
+        self.config
+            .auth
+            .trusted_nodes
+            .iter()
+            .any(|s| NodeId::try_from(s.as_str()).map(|id| id == *node_id).unwrap_or(false))
+            || self
+                .node_info(node_id)
+                .map(|n| Self::is_routable_trust(n.trust))
+                .unwrap_or(false)
+    }
+
+    pub fn scheduler(&self) -> Arc<SchedulingEngine> {
+        Arc::clone(&self.scheduler)
+    }
+
+    /// Switch the live profile and remember it so the next start keeps it.
+    pub fn set_scheduling_profile(&self, profile: crate::config::SchedulingProfile) -> Result<(), String> {
+        self.scheduler.set_profile(profile);
+        self.store
+            .set_scheduling_profile(profile)
+            .map_err(|e| format!("could not save the scheduling profile: {e}"))
+    }
+
+    pub fn vram_broker(&self) -> Arc<VramBroker> {
+        Arc::clone(&self.vram_broker)
+    }
+
+    pub fn store(&self) -> Arc<Store> {
+        Arc::clone(&self.store)
+    }
+
+    pub fn remove_node(&self, node_id: NodeId) -> bool {
+        if node_id == self.identity {
+            return false;
+        }
+        let removed = self.nodes.write().unwrap().remove(&node_id).is_some();
+        if removed {
+            let _ = self.store.set_node_trust(&node_id, TrustState::Unknown);
+            let _ = self.store.clear_pinned_endpoint(&node_id);
+            let _ = self.store.clear_peer_endpoints(&node_id);
+        }
+        removed
+    }
+
+    pub fn registry(&self) -> Arc<RwLock<ModelRegistry>> {
+        Arc::clone(&self.registry)
+    }
+}
+
