@@ -8,9 +8,9 @@ use serde_json::Value;
 pub fn assisted_instructions(tools: &[Value]) -> String {
     let mut text = String::from(
         "TOOL PROTOCOL:\n\
-         You can use the workspace only by calling tools. Reply with exactly one JSON object and no other text.\n\
+         When you need to inspect or modify the workspace or run commands, call a tool by replying with exactly one JSON object and no other text.\n\
          Shape: {\"tool\":\"<name>\",\"arguments\":{...}}\n\
-         When the task is finished, reply with {\"tool\":\"finish\",\"arguments\":{\"summary\":\"what you changed and how you checked it\"}}.\n\
+         If no tool is needed, reply normally in plain text. After calling tools and finishing the task, reply with {\"tool\":\"finish\",\"arguments\":{\"summary\":\"what you changed and how you checked it\"}} (or a concise plain-text summary).\n\
          If you cannot finish, use finish anyway and say why in the summary.\n\
          Do not wrap the JSON in markdown.\n\
          A message that starts with [TOOL RESULT] is the real output of a tool that already ran. Use that output. Do not claim a tool ran unless that message is in the conversation. Do not write the words [TOOL RESULT] into a file.\n\
@@ -39,4 +39,4 @@ pub fn tool_result_message(name: &str, output: &str, ok: bool) -> Value {
     })
 }
 
-pub const NUDGE: &str = "That reply was not a JSON tool call. Reply with exactly one JSON object, for example {\"tool\":\"list_dir\",\"arguments\":{\"path\":\".\"}} or {\"tool\":\"finish\",\"arguments\":{\"summary\":\"...\"}}. No other text.";
+pub const NUDGE: &str = "That reply was not a valid JSON tool call. Reply with exactly one JSON object matching {\"tool\":\"<name>\",\"arguments\":{...}}, or {\"tool\":\"finish\",\"arguments\":{\"summary\":\"...\"}}. No other text.";

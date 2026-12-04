@@ -28,6 +28,7 @@ pub fn extract_calls(text: &str, id_prefix: &str) -> Vec<ToolCall> {
     let source = strip_think(text);
     let mut found = Vec::new();
     found.extend(tagged_all(&source));
+    found.extend(xml_function_all(&source));
     found.extend(fence_all(&source));
     found.extend(bracket_all(&source));
     if found.is_empty()
@@ -46,6 +47,30 @@ pub fn extract_calls(text: &str, id_prefix: &str) -> Vec<ToolCall> {
         }
     }
     dedup_calls(found, id_prefix)
+}
+
+/// Returns true when the visible reply looks like a malformed or unclosed tool call
+/// rather than a normal plain-text response.
+pub(crate) fn looks_like_broken_call(text: &str) -> bool {
+    let cleaned = strip_think(text);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("<tool_call")
+        || lower.contains("<function_call")
+        || lower.contains("<toolcall")
+        || lower.contains("[tool_call]")
+        || lower.contains("<function=")
+    {
+        return true;
+    }
+    (trimmed.starts_with('{') || trimmed.starts_with("```"))
+        && (lower.contains("\"tool\"")
+            || lower.contains("\"arguments\"")
+            || lower.contains("\"args\"")
+            || (lower.contains("\"name\"") && lower.contains("\"function\"")))
 }
 
 /// Characters that sit outside JSON objects. A long answer that merely
@@ -130,13 +155,94 @@ fn tagged_all(text: &str) -> Vec<ToolCall> {
             let inner = text[abs..abs + end].trim();
             if let Some(value) = parse_relaxed(inner) {
                 out.extend(values_to_calls(&value));
-            } else if let Some(call) = loose_tagged(inner, "call") {
-                out.push(call);
+            } else {
+                let xml = xml_function_all(inner);
+                if !xml.is_empty() {
+                    out.extend(xml);
+                } else if let Some(call) = loose_tagged(inner, "call") {
+                    out.push(call);
+                }
             }
             search_from = abs + end + close.len();
         }
     }
     out
+}
+
+fn xml_function_all(text: &str) -> Vec<ToolCall> {
+    let lower = text.to_ascii_lowercase();
+    let open_prefix = "<function=";
+    let close_tag = "</function>";
+    let mut search_from = 0;
+    let mut out = Vec::new();
+    while let Some(rel_start) = lower[search_from..].find(open_prefix) {
+        let name_start = search_from + rel_start + open_prefix.len();
+        let Some(rel_gt) = lower[name_start..].find('>') else {
+            break;
+        };
+        let raw_name = text[name_start..name_start + rel_gt].trim();
+        let body_start = name_start + rel_gt + 1;
+        let Some(rel_end) = find_tag(&lower[body_start..], close_tag) else {
+            break;
+        };
+        if is_name(raw_name) {
+            let body = &text[body_start..body_start + rel_end];
+            let args = parse_xml_parameters(body);
+            out.push(ToolCall::new("call", raw_name, Value::Object(args)));
+        }
+        search_from = body_start + rel_end + close_tag.len();
+    }
+    out
+}
+
+fn parse_xml_parameters(body: &str) -> serde_json::Map<String, Value> {
+    let lower = body.to_ascii_lowercase();
+    let open_prefix = "<parameter=";
+    let close_tag = "</parameter>";
+    let mut search_from = 0;
+    let mut args = serde_json::Map::new();
+    while let Some(rel_start) = lower[search_from..].find(open_prefix) {
+        let key_start = search_from + rel_start + open_prefix.len();
+        let Some(rel_gt) = lower[key_start..].find('>') else {
+            break;
+        };
+        let key = body[key_start..key_start + rel_gt].trim();
+        let val_start = key_start + rel_gt + 1;
+        let Some(rel_end) = find_tag(&lower[val_start..], close_tag) else {
+            break;
+        };
+        if is_name(key) {
+            let raw_val = &body[val_start..val_start + rel_end];
+            args.insert(key.to_string(), parse_xml_param_value(raw_val));
+        }
+        search_from = val_start + rel_end + close_tag.len();
+    }
+    args
+}
+
+fn parse_xml_param_value(raw: &str) -> Value {
+    let stripped = raw
+        .strip_prefix("\r\n")
+        .or_else(|| raw.strip_prefix('\n'))
+        .unwrap_or(raw);
+    let stripped = stripped
+        .strip_suffix("\r\n")
+        .or_else(|| stripped.strip_suffix('\n'))
+        .unwrap_or(stripped);
+    let trimmed = stripped.trim();
+    if (trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || matches!(trimmed, "true" | "false" | "null")
+        || trimmed
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit() || c == '-'))
+        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+        && !parsed.is_string()
+    {
+        return parsed;
+    }
+    Value::String(stripped.to_string())
 }
 
 fn fence_all(text: &str) -> Vec<ToolCall> {
@@ -202,7 +308,7 @@ fn scan_all(text: &str) -> Vec<ToolCall> {
     out
 }
 
-fn strip_think(text: &str) -> String {
+pub(crate) fn strip_think(text: &str) -> String {
     let mut out = text.to_string();
     for (open, close) in [("<think>", "</think>"), ("<thinking>", "</thinking>")] {
         loop {
@@ -544,5 +650,33 @@ mod tests {
         let raw = "{\"tool\": \"read_file\", \"arguments\": {\"path\": \"a.txt\"}}";
         let call = extract_call(raw, "1").unwrap();
         assert_eq!(call.name, "read_file");
+    }
+
+    #[test]
+    fn parses_xml_function_calls_wrapped_and_bare() {
+        let wrapped = "<tool_call>\n<function=list_dir>\n<parameter=path>.</parameter>\n</function>\n</tool_call>";
+        let calls = extract_calls(wrapped, "x");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "list_dir");
+        assert_eq!(calls[0].arguments["path"], ".");
+
+        let bare = "<function=qr_generate><parameter=text>hi</parameter><parameter=size>256</parameter></function>";
+        let calls = extract_calls(bare, "y");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "qr_generate");
+        assert_eq!(calls[0].arguments["text"], "hi");
+        assert_eq!(calls[0].arguments["size"], 256);
+    }
+
+    #[test]
+    fn detects_broken_calls_without_flagging_plain_prose() {
+        assert!(!looks_like_broken_call("Hello!"));
+        assert!(!looks_like_broken_call("Here is JSON: {\"name\": \"Alice\"}"));
+        assert!(!looks_like_broken_call("<think>{\"tool\":\"list_dir\"}</think>Hello!"));
+        assert!(!looks_like_broken_call(
+            "I will read the file by calling {\"tool\": \"read_file\", \"arguments\": {\"path\": \"secret.txt\"}} now."
+        ));
+        assert!(looks_like_broken_call("<tool_call>{\"tool\":\"list_dir\", bad"));
+        assert!(looks_like_broken_call("{\"tool\":\"list_dir\",\"arguments\":{"));
     }
 }

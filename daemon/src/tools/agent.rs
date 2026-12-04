@@ -314,8 +314,12 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
         match protocol {
             Protocol::Native => match native_step(&model_turn, turn) {
                 NativeStep::Answer(text) => {
-                    let can_retry = tool_calls_used == 0
-                        && (!request.need_artifact || bad_format < limits.max_format_retries);
+                    let cleaned = super::extract::strip_think(&text);
+                    let must_retry_tool = request.need_artifact && tool_calls_used == 0;
+                    let retry_broken =
+                        cleaned.trim().is_empty() || super::extract::looks_like_broken_call(&text);
+                    let can_retry = bad_format < limits.max_format_retries
+                        && (must_retry_tool || (!model_turn.truncated && retry_broken));
                     if can_retry {
                         bad_format += 1;
                         messages.push(json!({"role":"assistant","content": text}));
@@ -471,29 +475,60 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
                         }
                         break;
                     }
-                    bad_format += 1;
-                    if bad_format > limits.max_format_retries || model_turn.truncated {
-                    if request.need_artifact && tool_calls_used == 0 {
-                        let message: String = "task requires a tool artifact but the model would not call a tool".into();
-                        let _ = events.send(AgentEvent::Error { message: message.clone() }).await;
-                        final_text = message;
-                        break;
-                    }
-                        final_text = if model_turn.content.trim().is_empty() {
-                            "model stopped without a tool call".into()
-                        } else {
-                            model_turn.content.clone()
-                        };
+                    let cleaned = super::extract::strip_think(&model_turn.content);
+                    let must_retry_tool = request.need_artifact && tool_calls_used == 0;
+                    let retry_broken = cleaned.trim().is_empty()
+                        || super::extract::looks_like_broken_call(&model_turn.content);
+                    if must_retry_tool || retry_broken {
+                        bad_format += 1;
+                        if bad_format > limits.max_format_retries || model_turn.truncated {
+                            if request.need_artifact && tool_calls_used == 0 {
+                                let message: String =
+                                    "task requires a tool artifact but the model would not call a tool"
+                                        .into();
+                                let _ = events.send(AgentEvent::Error { message: message.clone() }).await;
+                                final_text = message;
+                                break;
+                            }
+                            final_text = if model_turn.content.trim().is_empty() {
+                                "model stopped without a tool call".into()
+                            } else {
+                                model_turn.content.clone()
+                            };
+                            if !final_text.is_empty() {
+                                let _ = events.send(AgentEvent::Text { delta: final_text.clone() }).await;
+                            }
+                            break;
+                        }
+                        messages.push(json!({"role":"assistant","content": model_turn.content}));
+                        messages.push(json!({"role":"user","content": NUDGE}));
+                        let _ = events
+                            .send(AgentEvent::Error {
+                                message: "reply was not a tool call; asking the model to retry".into(),
+                            })
+                            .await;
+                    } else {
+                        if hold_finish(
+                            &mut messages,
+                            &mut finish_rejects,
+                            limits.max_format_retries,
+                            &model_turn.content,
+                            &model_turn.content,
+                            true,
+                            &request.workspace,
+                            &outcomes,
+                            &events,
+                        )
+                        .await
+                        {
+                            continue;
+                        }
+                        final_text = model_turn.content.clone();
                         if !final_text.is_empty() {
                             let _ = events.send(AgentEvent::Text { delta: final_text.clone() }).await;
                         }
                         break;
                     }
-                    messages.push(json!({"role":"assistant","content": model_turn.content}));
-                    messages.push(json!({"role":"user","content": NUDGE}));
-                    let _ = events
-                        .send(AgentEvent::Error { message: "reply was not a tool call; asking the model to retry".into() })
-                        .await;
                 } else {
                     bad_format = 0;
                     if tool_calls_used + calls.len() > limits.max_tool_calls {
@@ -1100,6 +1135,13 @@ fn install_guidance(messages: &mut Vec<Value>, protocol: Protocol, schemas: &[Va
         && first.get("role").and_then(|v| v.as_str()) == Some("system")
     {
         let existing = first.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if protocol == Protocol::Assisted && existing.contains(prompt::native_instructions()) {
+            first["content"] = json!(existing.replace(prompt::native_instructions(), &guidance));
+            return;
+        }
+        if protocol == Protocol::Assisted && existing.contains("TOOL PROTOCOL:") {
+            return;
+        }
         first["content"] = json!(format!("{existing}\n\n{guidance}"));
         return;
     }
@@ -1128,14 +1170,16 @@ async fn resolve_protocol(service: &ToolService, request: &AgentRequest, events:
                 Some(&[capability::probe_tool()]),
                 request.timeout,
                 Some(0.0),
-                Some(128),
+                Some(512),
                 |_| {},
             )
             .await?;
             let native = turn.tool_calls.iter().any(|call| call.name == "capability_probe");
             let protocol = if native { Protocol::Native } else { Protocol::Assisted };
-            service.book().remember(&request.model, protocol, "probe");
-            service.note_registry_capability(&request.model, native);
+            if native || !turn.truncated {
+                service.book().remember(&request.model, protocol, "probe");
+                service.note_registry_capability(&request.model, native);
+            }
             Ok(protocol)
         }
     }
@@ -1672,5 +1716,283 @@ mod tests {
         task2.await.unwrap();
         assert_eq!(std::fs::read_to_string(root.path().join("job/guarded.txt")).unwrap(), "secret");
         assert!(saw_telemetry);
+    }
+
+    #[tokio::test]
+    async fn native_plain_text_greeting_completes_without_nudge_or_downgrade() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits2 = Arc::clone(&hits);
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |_body: axum::Json<serde_json::Value>| {
+                let hits2 = Arc::clone(&hits2);
+                async move {
+                    hits2.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": "Hello! How can I help you?"
+                            }
+                        }]
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let root = tempfile::tempdir().unwrap();
+        let cfg = ToolsConfig {
+            workspace: Some(root.path().display().to_string()),
+            ..ToolsConfig::default()
+        };
+        let service = ToolService::bootstrap(&cfg, root.path()).await;
+        service.book().remember("cached-native-model", crate::tools::capability::Protocol::Native, "probe");
+        let workspace = service.prepare_workspace(Some("job")).unwrap();
+
+        for protocol_choice in [
+            ProtocolChoice::Fixed(crate::tools::capability::Protocol::Native),
+            ProtocolChoice::Auto,
+        ] {
+            hits.store(0, Ordering::SeqCst);
+            let (tx, mut rx) = mpsc::channel(32);
+            let request = AgentRequest {
+                model: "cached-native-model".into(),
+                kind: InferKind::OpenAi { base: format!("http://{addr}") },
+                backend_name: "openai".into(),
+                protocol: protocol_choice,
+                messages: vec![json!({"role":"user","content":"hi"})],
+                workspace: workspace.clone(),
+                temperature: Some(0.0),
+                max_tokens: Some(128),
+                timeout: std::time::Duration::from_secs(10),
+                need_artifact: false,
+                approval: None,
+                node_id: None,
+                node_name: None,
+            };
+            run(&service, request, tx).await;
+            let mut saw_error = false;
+            let mut done_content = String::new();
+            let mut done_protocol = String::new();
+            while let Ok(event) = rx.try_recv() {
+                match event {
+                    AgentEvent::Error { .. } => saw_error = true,
+                    AgentEvent::Done { content, protocol, .. } => {
+                        done_content = content;
+                        done_protocol = protocol;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(!saw_error, "greeting must not emit AgentEvent::Error");
+            assert_eq!(hits.load(Ordering::SeqCst), 1, "should complete in 1 turn");
+            assert_eq!(done_protocol, "native");
+            assert_eq!(done_content, "Hello! How can I help you?");
+        }
+    }
+
+    #[tokio::test]
+    async fn assisted_plain_text_greeting_completes_without_nudge() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits2 = Arc::clone(&hits);
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |_body: axum::Json<serde_json::Value>| {
+                let hits2 = Arc::clone(&hits2);
+                async move {
+                    hits2.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": "Hello! How can I help you?"
+                            }
+                        }]
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let root = tempfile::tempdir().unwrap();
+        let cfg = ToolsConfig {
+            workspace: Some(root.path().display().to_string()),
+            ..ToolsConfig::default()
+        };
+        let service = ToolService::bootstrap(&cfg, root.path()).await;
+        let workspace = service.prepare_workspace(Some("job")).unwrap();
+        let (tx, mut rx) = mpsc::channel(32);
+        let request = AgentRequest {
+            model: "mock".into(),
+            kind: InferKind::OpenAi { base: format!("http://{addr}") },
+            backend_name: "openai".into(),
+            protocol: ProtocolChoice::Fixed(crate::tools::capability::Protocol::Assisted),
+            messages: vec![json!({"role":"user","content":"hi"})],
+            workspace,
+            temperature: Some(0.0),
+            max_tokens: Some(128),
+            timeout: std::time::Duration::from_secs(10),
+            need_artifact: false,
+            approval: None,
+            node_id: None,
+            node_name: None,
+        };
+        run(&service, request, tx).await;
+        let mut saw_error = false;
+        let mut done_content = String::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AgentEvent::Error { .. } => saw_error = true,
+                AgentEvent::Done { content, .. } => done_content = content,
+                _ => {}
+            }
+        }
+        assert!(!saw_error, "greeting must not emit AgentEvent::Error");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "should complete in 1 turn");
+        assert_eq!(done_content, "Hello! How can I help you?");
+    }
+
+    #[tokio::test]
+    async fn assisted_retries_broken_tool_call_then_executes() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits2 = Arc::clone(&hits);
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |_body: axum::Json<serde_json::Value>| {
+                let hits2 = Arc::clone(&hits2);
+                async move {
+                    let n = hits2.fetch_add(1, Ordering::SeqCst);
+                    let content = match n {
+                        0 => "<tool_call>{\"tool\":\"list_dir\",\"arguments\":{",
+                        1 => "{\"tool\":\"list_dir\",\"arguments\":{\"path\":\".\"}}",
+                        _ => "The workspace contains sample.txt.",
+                    };
+                    axum::Json(json!({
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": content
+                            }
+                        }]
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let root = tempfile::tempdir().unwrap();
+        let cfg = ToolsConfig {
+            workspace: Some(root.path().display().to_string()),
+            ..ToolsConfig::default()
+        };
+        let service = ToolService::bootstrap(&cfg, root.path()).await;
+        let workspace = service.prepare_workspace(Some("job")).unwrap();
+        std::fs::write(workspace.join("sample.txt"), "hello").unwrap();
+        let (tx, mut rx) = mpsc::channel(32);
+        let request = AgentRequest {
+            model: "mock".into(),
+            kind: InferKind::OpenAi { base: format!("http://{addr}") },
+            backend_name: "openai".into(),
+            protocol: ProtocolChoice::Fixed(crate::tools::capability::Protocol::Assisted),
+            messages: vec![json!({"role":"user","content":"list files"})],
+            workspace,
+            temperature: Some(0.0),
+            max_tokens: Some(128),
+            timeout: std::time::Duration::from_secs(10),
+            need_artifact: false,
+            approval: None,
+            node_id: None,
+            node_name: None,
+        };
+        run(&service, request, tx).await;
+        let mut list_dir_ok = false;
+        let mut done_content = String::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AgentEvent::ToolResult { name, ok, output, .. } if name == "list_dir" => {
+                    list_dir_ok = ok && output.contains("sample.txt");
+                }
+                AgentEvent::Done { content, .. } => done_content = content,
+                _ => {}
+            }
+        }
+        assert!(list_dir_ok, "list_dir should succeed after retry");
+        assert_eq!(done_content, "The workspace contains sample.txt.");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn need_artifact_retries_and_errors_when_model_refuses_tools() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits2 = Arc::clone(&hits);
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |_body: axum::Json<serde_json::Value>| {
+                let hits2 = Arc::clone(&hits2);
+                async move {
+                    hits2.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": "I cannot do that right now."
+                            }
+                        }]
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let root = tempfile::tempdir().unwrap();
+        let cfg = ToolsConfig {
+            workspace: Some(root.path().display().to_string()),
+            max_format_retries: 2,
+            ..ToolsConfig::default()
+        };
+        let service = ToolService::bootstrap(&cfg, root.path()).await;
+        let workspace = service.prepare_workspace(Some("job")).unwrap();
+        let (tx, mut rx) = mpsc::channel(32);
+        let request = AgentRequest {
+            model: "mock".into(),
+            kind: InferKind::OpenAi { base: format!("http://{addr}") },
+            backend_name: "openai".into(),
+            protocol: ProtocolChoice::Fixed(crate::tools::capability::Protocol::Assisted),
+            messages: vec![json!({"role":"user","content":"create artifact.txt"})],
+            workspace,
+            temperature: Some(0.0),
+            max_tokens: Some(128),
+            timeout: std::time::Duration::from_secs(10),
+            need_artifact: true,
+            approval: None,
+            node_id: None,
+            node_name: None,
+        };
+        run(&service, request, tx).await;
+        let mut errors = Vec::new();
+        let mut done_content = String::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AgentEvent::Error { message } => errors.push(message),
+                AgentEvent::Done { content, .. } => done_content = content,
+                _ => {}
+            }
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 3, "initial attempt + 2 retries");
+        assert_eq!(done_content, "task requires a tool artifact but the model would not call a tool");
+        assert!(errors.iter().any(|e| e == "task requires a tool artifact but the model would not call a tool"));
     }
 }
