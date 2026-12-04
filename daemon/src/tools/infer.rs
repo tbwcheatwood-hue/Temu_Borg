@@ -36,6 +36,7 @@ pub struct ModelTurn {
     pub truncated: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn complete(
     client: &reqwest::Client,
     kind: &InferKind,
@@ -57,6 +58,7 @@ pub async fn complete(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn openai_turn(
     client: &reqwest::Client,
     base: &str,
@@ -77,11 +79,11 @@ async fn openai_turn(
     if let Some(max_tokens) = max_tokens {
         body["max_tokens"] = json!(max_tokens);
     }
-    if let Some(tools) = tools {
-        if !tools.is_empty() {
-            body["tools"] = json!(tools);
-            body["tool_choice"] = json!("auto");
-        }
+    if let Some(tools) = tools
+        && !tools.is_empty()
+    {
+        body["tools"] = json!(tools);
+        body["tool_choice"] = json!("auto");
     }
     let url = format!("{}/v1/chat/completions", base.trim_end_matches('/'));
     let response = client
@@ -179,23 +181,23 @@ fn absorb_openai_chunk(
     on_delta: &mut impl FnMut(TurnDelta),
 ) {
     let Some(choice) = value.pointer("/choices/0") else { return };
-    if let Some(reason) = choice.get("finish_reason").and_then(|v| v.as_str()) {
-        if !reason.is_empty() {
-            *finish = reason.to_string();
-        }
+    if let Some(reason) = choice.get("finish_reason").and_then(|v| v.as_str())
+        && !reason.is_empty()
+    {
+        *finish = reason.to_string();
     }
     let Some(delta) = choice.get("delta") else { return };
-    if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
-        if !text.is_empty() {
-            content.push_str(text);
-            on_delta(TurnDelta {
-                text: text.to_string(),
-                tool_index: None,
-                tool_id: String::new(),
-                tool_name: String::new(),
-                arguments_delta: String::new(),
-            });
-        }
+    if let Some(text) = delta.get("content").and_then(|v| v.as_str())
+        && !text.is_empty()
+    {
+        content.push_str(text);
+        on_delta(TurnDelta {
+            text: text.to_string(),
+            tool_index: None,
+            tool_id: String::new(),
+            tool_name: String::new(),
+            arguments_delta: String::new(),
+        });
     }
     if let Some(calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
         for call in calls {
@@ -238,6 +240,7 @@ fn push_openai_call(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn ollama_turn(
     client: &reqwest::Client,
     base: &str,
@@ -258,10 +261,10 @@ async fn ollama_turn(
     if let Some(max_tokens) = max_tokens {
         body["options"]["num_predict"] = json!(max_tokens);
     }
-    if let Some(tools) = tools {
-        if !tools.is_empty() {
-            body["tools"] = json!(tools);
-        }
+    if let Some(tools) = tools
+        && !tools.is_empty()
+    {
+        body["tools"] = json!(tools);
     }
     let url = format!("{}/api/chat", base.trim_end_matches('/'));
     let response = client
@@ -292,27 +295,27 @@ async fn ollama_turn(
                 continue;
             }
             let Ok(value) = serde_json::from_str::<Value>(line) else { continue };
-            if let Some(text) = value.pointer("/message/content").and_then(|v| v.as_str()) {
-                if !text.is_empty() {
-                    content.push_str(text);
-                    on_delta(TurnDelta {
-                        text: text.to_string(),
-                        tool_index: None,
-                        tool_id: String::new(),
-                        tool_name: String::new(),
-                        arguments_delta: String::new(),
-                    });
-                }
+            if let Some(text) = value.pointer("/message/content").and_then(|v| v.as_str())
+                && !text.is_empty()
+            {
+                content.push_str(text);
+                on_delta(TurnDelta {
+                    text: text.to_string(),
+                    tool_index: None,
+                    tool_id: String::new(),
+                    tool_name: String::new(),
+                    arguments_delta: String::new(),
+                });
             }
             if let Some(calls) = value.pointer("/message/tool_calls").and_then(|v| v.as_array()) {
                 for (index, call) in calls.iter().enumerate() {
                     push_openai_call(index, call, &mut assembler, on_delta, true);
                 }
             }
-            if value.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
-                if value.get("done_reason").and_then(|v| v.as_str()) == Some("length") {
-                    finish = "length".into();
-                }
+            if value.get("done").and_then(|v| v.as_bool()).unwrap_or(false)
+                && value.get("done_reason").and_then(|v| v.as_str()) == Some("length")
+            {
+                finish = "length".into();
             }
         }
     }
@@ -336,13 +339,13 @@ fn ollama_messages(messages: &[Value]) -> Vec<Value> {
                         .and_then(|v| v.as_str())
                         .or_else(|| call.get("arguments").and_then(|v| v.as_str()))
                         .map(|text| text.to_string());
-                    if let Some(raw) = raw {
-                        if let Some(parsed) = parse_relaxed(&raw) {
-                            if call.get("function").is_some() {
-                                call["function"]["arguments"] = parsed;
-                            } else {
-                                call["arguments"] = parsed;
-                            }
+                    if let Some(raw) = raw
+                        && let Some(parsed) = parse_relaxed(&raw)
+                    {
+                        if call.get("function").is_some() {
+                            call["function"]["arguments"] = parsed;
+                        } else {
+                            call["arguments"] = parsed;
                         }
                     }
                 }

@@ -5,7 +5,9 @@ LAN environment. Discovery is signed but does not grant trust. Management of ano
 ## Controls that exist
 
 - Gateway API key (`auth.enabled`, `auth.gateway_api_key`). A new config turns auth on and refuses to start without both the gateway key and the admin key. The gateway key is the only `/v1` and `/telemetry` credential. The default bind is `127.0.0.1`. `/telemetry` takes the gateway key in the first websocket message, not the URL.
-- Admin key (`auth.admin_api_key`) for `/api/nodes` and `/api/roles`. It does not open `/v1`.
+- Admin key (`auth.admin_api_key`) for `/api/nodes`, `/api/roles`, `/api/scheduling`, `/api/tools`, `/api/network/diagnostics`, and `/api/fs/*`. It does not open `/v1`. Browser cross-origin requests to admin routes from public/non-local origins are rejected (`403 Forbidden`).
+- IDE isolation: `/api/fs/*` and `/api/terminal` are restricted to loopback peers (`127.0.0.1` / `::1`) and loopback `Origin` headers by default, even when `gateway.bind_addr` is `0.0.0.0:8080`. Set `ide.allow_remote = true` or `LM_SWARM_IDE_ALLOW_REMOTE=true` only if remote IDE access over a trusted LAN/Tailscale network is intentionally desired.
+- Sandbox confinement: tool commands and interactive IDE shells clear the daemon environment (`--clearenv` in bubblewrap, `env_clear()` on host fallback) and enforce canonical path resolution that rejects symlink and dangling-symlink escapes.
 - Trust states `unknown`, `trusted`, `paired`, and `revoked`. Only `trusted` and `paired` are schedulable. New peers are `unknown`. `revoked` peers are dropped and later beacons are ignored.
 - `paired` is set only when this node has already trusted the peer and that peer's signed `GET /api/node/trust` says it trusts us. If the peer stops trusting us, this node leaves `paired` and returns to `trusted`. `revoked` is never promoted. Discovery alone never produces `paired`.
 - Request body limit: `gateway.max_request_body_bytes`.

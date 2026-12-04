@@ -49,6 +49,7 @@ pub fn catalog(state: &GatewayState) -> Vec<ModelCand> {
         .collect()
 }
 
+#[allow(clippy::result_large_err)]
 pub async fn maybe_chat(state: &GatewayState, body: &mut serde_json::Value) -> Result<Option<Response>, Response> {
     if !crate::data::orchestrate::wants_orchestration(body) || !state.orchestrator.enabled() {
         crate::data::orchestrate::strip_meta(body);

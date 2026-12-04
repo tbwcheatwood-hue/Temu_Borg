@@ -156,6 +156,7 @@ impl Drop for ActiveModel {
     }
 }
 
+#[allow(clippy::result_large_err)]
 pub(crate) async fn resolve(state: &GatewayState, backend: &str, model: &str, requested_base: Option<&str>) -> Result<Resolved, Response> {
     match backend {
         "ollama" => Ok(Resolved {
@@ -180,6 +181,7 @@ pub(crate) async fn resolve(state: &GatewayState, backend: &str, model: &str, re
     }
 }
 
+#[allow(clippy::result_large_err)]
 async fn resolve_swarm(state: &GatewayState, model: &str) -> Result<Resolved, Response> {
     if let Some(plan) = state.llama.plan_for(model, &state.swarm) {
         if let Some(argv) = plan.argv.as_ref() {

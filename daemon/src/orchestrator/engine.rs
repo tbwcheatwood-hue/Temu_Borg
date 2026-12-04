@@ -453,6 +453,7 @@ impl Orchestrator {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_chunk(&self, id: &str, node_ids: &[String], specs: &[NodeSpec], catalog: &[ModelCand], completer: &dyn Completer, preferred: Option<&str>, max_tokens: u32) {
         let mut jobs = Vec::new();
         let mut chosen = Vec::new();
@@ -555,6 +556,7 @@ impl Orchestrator {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fanout(&self, id: &str, chosen: Vec<(String, ModelChoice)>, assignments: Vec<Assignment>, specs: &[NodeSpec], catalog: &[ModelCand], completer: &dyn Completer, max_tokens: u32) {
         let limit = if self.ram_pressure() { 1 } else { self.cfg.max_parallel.max(1) };
         for chunk in chosen.into_iter().zip(assignments).collect::<Vec<_>>().chunks(limit) {
@@ -566,6 +568,7 @@ impl Orchestrator {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_node(&self, id: &str, node_id: String, mut choice: ModelChoice, assignment: Assignment, specs: &[NodeSpec], catalog: &[ModelCand], completer: &dyn Completer, max_tokens: u32) {
         let spec = specs.iter().find(|spec| spec.id == node_id).cloned();
         let Some(spec) = spec else {

@@ -30,10 +30,10 @@ pub fn extract_calls(text: &str, id_prefix: &str) -> Vec<ToolCall> {
     found.extend(tagged_all(&source));
     found.extend(fence_all(&source));
     found.extend(bracket_all(&source));
-    if found.is_empty() {
-        if let Some(value) = parse_relaxed(source.trim()) {
-            found.extend(values_to_calls(&value));
-        }
+    if found.is_empty()
+        && let Some(value) = parse_relaxed(source.trim())
+    {
+        found.extend(values_to_calls(&value));
     }
     if found.is_empty() {
         // A call recovered by scanning for the first balanced object is only
@@ -56,11 +56,11 @@ pub fn prose_outside_objects(text: &str) -> usize {
     let mut i = 0;
     let mut n = 0usize;
     while i < chars.len() {
-        if chars[i] == '{' {
-            if let Some(end) = balanced_end(&chars, i) {
-                i = end + 1;
-                continue;
-            }
+        if chars[i] == '{'
+            && let Some(end) = balanced_end(&chars, i)
+        {
+            i = end + 1;
+            continue;
         }
         if !chars[i].is_whitespace() {
             n += 1;
@@ -246,14 +246,8 @@ fn loose_tagged(inner: &str, id: &str) -> Option<ToolCall> {
     let rest = parts.next().unwrap_or("").trim();
     let arguments = if rest.is_empty() {
         Value::Object(Default::default())
-    } else if let Some(v) = parse_relaxed(rest) {
-        if v.is_object() {
-            v
-        } else {
-            return None;
-        }
     } else {
-        return None;
+        parse_relaxed(rest).filter(|v| v.is_object())?
     };
     Some(ToolCall::new(id, name, arguments))
 }
@@ -285,24 +279,24 @@ fn balanced_end(chars: &[char], start: usize) -> Option<usize> {
 
 fn as_call(value: &Value, id: &str) -> Option<ToolCall> {
     let obj = value.as_object()?;
-    if let Some(name) = obj.get("tool").and_then(|v| v.as_str()) {
-        if is_name(name) {
-            let args = obj.get("arguments").or_else(|| obj.get("args"));
-            return Some(call_from(id, name, args));
-        }
+    if let Some(name) = obj.get("tool").and_then(|v| v.as_str())
+        && is_name(name)
+    {
+        let args = obj.get("arguments").or_else(|| obj.get("args"));
+        return Some(call_from(id, name, args));
     }
-    if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
-        if is_name(name) && (obj.contains_key("arguments") || obj.contains_key("args")) {
-            let args = obj.get("arguments").or_else(|| obj.get("args"));
-            return Some(call_from(id, name, args));
-        }
+    if let Some(name) = obj.get("name").and_then(|v| v.as_str())
+        && is_name(name)
+        && (obj.contains_key("arguments") || obj.contains_key("args"))
+    {
+        let args = obj.get("arguments").or_else(|| obj.get("args"));
+        return Some(call_from(id, name, args));
     }
-    if let Some(func) = obj.get("function").and_then(|v| v.as_object()) {
-        if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
-            if is_name(name) {
-                return Some(call_from(id, name, func.get("arguments").or_else(|| func.get("args"))));
-            }
-        }
+    if let Some(func) = obj.get("function").and_then(|v| v.as_object())
+        && let Some(name) = func.get("name").and_then(|v| v.as_str())
+        && is_name(name)
+    {
+        return Some(call_from(id, name, func.get("arguments").or_else(|| func.get("args"))));
     }
     None
 }

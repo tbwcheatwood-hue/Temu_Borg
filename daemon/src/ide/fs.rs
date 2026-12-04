@@ -252,11 +252,21 @@ async fn write_file_inner(root: &Path, user_path: &str, content: &str) -> Result
 /// that existed when it ran, so a parent swapped for a symlink in between
 /// must not receive the write.
 async fn place_file(root: &Path, path: &Path, user_path: &str, content: &str) -> Result<String, String> {
+    let root_real = fs::canonicalize(root).await.map_err(|e| e.to_string())?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
         let parent_real = fs::canonicalize(parent).await.map_err(|e| e.to_string())?;
-        let root_real = fs::canonicalize(root).await.map_err(|e| e.to_string())?;
         if parent_real != root_real && !parent_real.starts_with(&root_real) {
+            return Err("path escapes the workspace".into());
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(path).await
+        && meta.file_type().is_symlink()
+    {
+        let target_real = fs::canonicalize(path)
+            .await
+            .map_err(|_| "path escapes the workspace".to_string())?;
+        if target_real != root_real && !target_real.starts_with(&root_real) {
             return Err("path escapes the workspace".into());
         }
     }
@@ -271,16 +281,20 @@ async fn make_dir_inner(root: &Path, user_path: &str) -> Result<String, String> 
 }
 
 async fn remove_path_inner(root: &Path, user_path: &str, recursive: bool) -> Result<String, String> {
+    let root_real = fs::canonicalize(root).await.map_err(|e| e.to_string())?;
     let path = sandbox::resolve(root, user_path)?;
-    if !path.try_exists().map_err(|e| e.to_string())? {
-        return Err(format!("{user_path} does not exist"));
+    if path == root_real {
+        return Err("cannot delete workspace root".into());
     }
+    let meta = fs::symlink_metadata(&path).await.map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => format!("{user_path} does not exist"),
+        _ => e.to_string(),
+    })?;
     if recursive {
         remove_dir_all_recursive(&path).await.map_err(|e| e.to_string())?;
         Ok(format!("removed {}", user_path))
     } else {
-        let metadata = path.metadata().map_err(|e| e.to_string())?;
-        if metadata.is_dir() && !metadata.is_symlink() {
+        if meta.is_dir() {
             let empty = fs::read_dir(&path)
                 .await
                 .map_err(|e| e.to_string())?
@@ -300,15 +314,18 @@ async fn remove_path_inner(root: &Path, user_path: &str, recursive: bool) -> Res
 }
 
 async fn remove_dir_all_recursive(path: &Path) -> Result<(), std::io::Error> {
-    if path.is_dir() && !path.is_symlink() {
-        let mut read_dir = fs::read_dir(path).await?;
-        while let Some(entry) = read_dir.next_entry().await? {
-            let child = entry.path();
-            if child.is_dir() && !child.is_symlink() {
-                Box::pin(remove_dir_all_recursive(&child)).await?;
-            } else {
-                fs::remove_file(&child).await?;
-            }
+    let meta = fs::symlink_metadata(path).await?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return fs::remove_file(path).await;
+    }
+    let mut read_dir = fs::read_dir(path).await?;
+    while let Some(entry) = read_dir.next_entry().await? {
+        let child = entry.path();
+        let child_meta = fs::symlink_metadata(&child).await?;
+        if child_meta.file_type().is_dir() && !child_meta.file_type().is_symlink() {
+            Box::pin(remove_dir_all_recursive(&child)).await?;
+        } else {
+            fs::remove_file(&child).await?;
         }
     }
     fs::remove_dir(path).await
@@ -397,6 +414,7 @@ mod tests {
         sync_fs::remove_dir_all(&outside).ok();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn symlink_escape_is_rejected() {
         let (_dir, root) = make_root();
@@ -413,6 +431,7 @@ mod tests {
         sync_fs::remove_file(&link).ok();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_parent_swapped_for_a_symlink_does_not_receive_the_write() {
         let (_dir, root) = make_root();
@@ -425,6 +444,25 @@ mod tests {
         let err = place_file(&root, &path, "swap/secret.txt", "nope").await.unwrap_err();
         assert!(err.contains("escapes"), "{err}");
         assert!(!outside.path().join("secret.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dangling_symlink_write_is_rejected() {
+        let (_dir, root) = make_root();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("escaped.txt");
+        std::os::unix::fs::symlink(&target, root.join("dangling.txt")).unwrap();
+        assert!(write_file_inner(&root, "dangling.txt", "nope").await.is_err());
+        assert!(!target.exists());
+    }
+
+    #[tokio::test]
+    async fn cannot_delete_workspace_root() {
+        let (_dir, root) = make_root();
+        let err = remove_path_inner(&root, ".", true).await.unwrap_err();
+        assert!(err.contains("workspace root"), "{err}");
+        assert!(root.exists());
     }
 
     #[tokio::test]

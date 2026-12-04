@@ -195,20 +195,15 @@ fn default_llama_port() -> u16 {
 ///
 /// Ordinary `/v1/chat/completions` requests stay on the existing gateway
 /// unless the client asks for orchestration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OrchestratorMode {
+    #[default]
     Automatic,
     Direct,
     Swarm,
     Consensus,
     ResourceSaver,
-}
-
-impl Default for OrchestratorMode {
-    fn default() -> Self {
-        Self::Automatic
-    }
 }
 
 impl OrchestratorMode {
@@ -656,6 +651,10 @@ pub struct IdeConfig {
     /// `<data_dir>/ide-workspace`.
     #[serde(default)]
     pub workspace_dir: Option<String>,
+    /// Allow non-loopback clients to access `/api/fs/*` and `/api/terminal`.
+    /// Off by default so binding `0.0.0.0` exposes only inference and peer APIs.
+    #[serde(default)]
+    pub allow_remote: bool,
 }
 
 impl Default for Config {
@@ -927,6 +926,13 @@ impl Config {
         {
             self.discovery.tailscale_peer_port = Some(port);
         }
+        if let Some(val) = get("LM_SWARM_IDE_ALLOW_REMOTE") {
+            match val.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => self.ide.allow_remote = true,
+                "0" | "false" | "no" | "off" => self.ide.allow_remote = false,
+                _ => {}
+            }
+        }
     }
 }
 
@@ -942,12 +948,12 @@ fn create_private_file(path: &Path) -> Result<fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        return OpenOptions::new()
+        OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(path)
-            .with_context(|| format!("creating private config {}", path.display()));
+            .with_context(|| format!("creating private config {}", path.display()))
     }
     #[cfg(not(unix))]
     {
@@ -1252,6 +1258,7 @@ telemetry_interval_ms = 1000
         assert_eq!(cfg.discovery.tailscale_poll_interval_secs, 30);
         assert_eq!(cfg.discovery.tailscale_peer_port, None);
         assert_eq!(cfg.effective_tailscale_peer_port(), 8080);
+        assert!(!cfg.ide.allow_remote);
     }
 
     #[test]
@@ -1259,16 +1266,19 @@ telemetry_interval_ms = 1000
         let mut cfg = Config::default();
         cfg.auth.enabled = false;
         assert_eq!(cfg.effective_tailscale_peer_port(), 8080);
+        assert!(!cfg.ide.allow_remote);
         cfg.apply_env_overrides_with(|k| match k {
             "LM_SWARM_TAILSCALE_ENABLED" => Some("false".into()),
             "LM_SWARM_TAILSCALE_POLL_INTERVAL_SECS" => Some("45".into()),
             "LM_SWARM_TAILSCALE_PEER_PORT" => Some("9090".into()),
+            "LM_SWARM_IDE_ALLOW_REMOTE" => Some("true".into()),
             _ => None,
         });
         assert!(!cfg.discovery.tailscale_enabled);
         assert_eq!(cfg.discovery.tailscale_poll_interval_secs, 45);
         assert_eq!(cfg.discovery.tailscale_peer_port, Some(9090));
         assert_eq!(cfg.effective_tailscale_peer_port(), 9090);
+        assert!(cfg.ide.allow_remote);
         assert!(cfg.validate().is_ok());
     }
 

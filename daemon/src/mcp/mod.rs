@@ -196,23 +196,21 @@ impl Drop for StdioSession {
     }
 }
 
-fn take_reply(
+async fn take_reply(
     pending: &Mutex<HashMap<i64, oneshot::Sender<Value>>>,
     id: i64,
     rx: oneshot::Receiver<Value>,
     wait: Duration,
-) -> impl std::future::Future<Output = Result<Value, String>> + '_ {
-    async move {
-        match tokio::time::timeout(wait, rx).await {
-            Ok(Ok(message)) => Ok(message),
-            Ok(Err(_)) => {
-                pending.lock().unwrap().remove(&id);
-                Err("MCP server closed the response".into())
-            }
-            Err(_) => {
-                pending.lock().unwrap().remove(&id);
-                Err("MCP request timed out".into())
-            }
+) -> Result<Value, String> {
+    match tokio::time::timeout(wait, rx).await {
+        Ok(Ok(message)) => Ok(message),
+        Ok(Err(_)) => {
+            pending.lock().unwrap().remove(&id);
+            Err("MCP server closed the response".into())
+        }
+        Err(_) => {
+            pending.lock().unwrap().remove(&id);
+            Err("MCP request timed out".into())
         }
     }
 }
@@ -316,10 +314,8 @@ impl HttpSession {
             *self.session.lock().unwrap() = Some(session.to_string());
         }
         let status = response.status();
-        if notify {
-            if status.is_success() || status.as_u16() == 202 {
-                return Ok(Value::Null);
-            }
+        if notify && (status.is_success() || status.as_u16() == 202) {
+            return Ok(Value::Null);
         }
         let text = response.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -422,8 +418,7 @@ fn read_stdio(
     on_close: impl FnOnce(),
 ) {
     let mut reader = BufReader::new(stdout);
-    loop {
-        let Some(value) = read_frame(&mut reader) else { break };
+    while let Some(value) = read_frame(&mut reader) {
         let Some(id) = value.get("id").and_then(|v| v.as_i64()) else { continue };
         if let Some(tx) = pending.lock().unwrap().remove(&id) {
             let _ = tx.send(value);
@@ -455,10 +450,10 @@ fn read_frame(reader: &mut BufReader<impl Read>) -> Option<Value> {
         if trimmed.is_empty() {
             break;
         }
-        if let Some((name, value)) = trimmed.split_once(':') {
-            if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse::<usize>().ok();
-            }
+        if let Some((name, value)) = trimmed.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            content_length = value.trim().parse::<usize>().ok();
         }
     }
     let length = content_length?;

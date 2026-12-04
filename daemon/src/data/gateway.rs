@@ -85,6 +85,7 @@ pub struct GatewayState {
     pub llama: Arc<LlamaRuntime>,
     pub orchestrator: Arc<crate::orchestrator::Orchestrator>,
     pub ide_workspace: PathBuf,
+    pub ide_allow_remote: bool,
 }
 
 /// Optional llama.cpp process. Absent binaries leave this idle.
@@ -227,12 +228,16 @@ pub fn app(state: GatewayState) -> AxumRouter {
         .route("/api/tools", get(list_tools).post(register_tool))
         .route("/api/tools/{id}/execute", post(execute_tool))
         .route("/api/tools/capabilities", get(crate::data::agent::list_capabilities).post(crate::data::agent::set_capability))
-        .layer(axum::middleware::from_fn_with_state(state.clone(), require_admin_key));
-    // IDE surface: the file explorer needs the admin key; the terminal
-    // authenticates on the first WebSocket frame (admin key) so a browser
-    // client can open it without setting an HTTP Authorization header.
+        .layer(axum::middleware::from_fn_with_state(state.clone(), require_admin_key))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), require_allowed_origin));
+    // IDE surface: restricted to loopback (127.0.0.1 / ::1) unless
+    // `ide.allow_remote = true`. The file explorer requires the admin key;
+    // the terminal authenticates on the first WebSocket frame (admin key).
     let ide_fs = fs::router().layer(axum::middleware::from_fn_with_state(state.clone(), require_admin_key));
-    let ide = AxumRouter::new().merge(ide_fs).merge(terminal::router());
+    let ide = AxumRouter::new()
+        .nest("/api/fs", ide_fs)
+        .merge(terminal::router())
+        .layer(axum::middleware::from_fn_with_state(state.clone(), require_ide_loopback));
     // `/api/node/identity` and `/api/node/probe` are unauthenticated, like a beacon.
     // The other `/api/node/*` routes authenticate by signature inside each handler.
     let node_api: AxumRouter<GatewayState> = AxumRouter::new()
@@ -290,6 +295,49 @@ async fn require_admin_key(State(state): State<GatewayState>, req: Request, next
         return next.run(req).await;
     }
     api_error(StatusCode::UNAUTHORIZED, "invalid or missing admin API key")
+}
+
+/// Reject browser cross-origin admin requests from public/non-local origins.
+async fn require_allowed_origin(req: Request, next: Next) -> Response {
+    let origin = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
+    if !crate::data::orchestrate::origin_allowed(origin, host) {
+        return api_error(StatusCode::FORBIDDEN, "cross-origin admin request blocked");
+    }
+    next.run(req).await
+}
+
+pub(crate) fn check_ide_access(
+    allow_remote: bool,
+    peer_ip: Option<std::net::IpAddr>,
+    origin: Option<&str>,
+    host: Option<&str>,
+) -> Result<(), &'static str> {
+    if !allow_remote {
+        if !peer_ip.is_some_and(crate::data::orchestrate::is_loopback_peer) {
+            return Err("IDE endpoints are restricted to loopback (127.0.0.1 / ::1); set ide.allow_remote = true or LM_SWARM_IDE_ALLOW_REMOTE=true to enable remote access");
+        }
+        if !crate::data::orchestrate::is_loopback_origin(origin) {
+            return Err("IDE origin must be loopback");
+        }
+    } else if !crate::data::orchestrate::origin_allowed(origin, host) {
+        return Err("cross-origin IDE request blocked");
+    }
+    Ok(())
+}
+
+/// Restrict `/api/fs/*` and `/api/terminal` to loopback peers unless `ide.allow_remote` is enabled.
+async fn require_ide_loopback(State(state): State<GatewayState>, req: Request, next: Next) -> Response {
+    let origin = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip());
+    if let Err(message) = check_ide_access(state.ide_allow_remote, peer_ip, origin, host) {
+        return api_error(StatusCode::FORBIDDEN, message);
+    }
+    next.run(req).await
 }
 
 /// `/v1` limiter. Off when `rate_limit_rps` is 0. Runs before the upstream call.
@@ -392,14 +440,14 @@ pub const PROBE_MAX_BYTES: usize = 1024 * 1024;
 pub const PROBE_RPS: u32 = 2;
 
 /// Count a body without keeping it. `Err` when it grows past `max`.
-pub async fn count_discarded(body: Body, max: usize) -> Result<usize, ()> {
+pub async fn count_discarded(body: Body, max: usize) -> Result<usize, &'static str> {
     let mut stream = body.into_data_stream();
     let mut count = 0usize;
     while let Some(frame) = stream.next().await {
-        let frame = frame.map_err(|_| ())?;
+        let frame = frame.map_err(|_| "stream read error")?;
         count = count.saturating_add(frame.len());
         if count > max {
-            return Err(());
+            return Err("probe body exceeds limit");
         }
     }
     Ok(count)
@@ -416,7 +464,7 @@ async fn probe_sink(
     }
     match count_discarded(body, PROBE_MAX_BYTES).await {
         Ok(bytes) => axum::Json(serde_json::json!({ "bytes": bytes })).into_response(),
-        Err(()) => api_error(StatusCode::PAYLOAD_TOO_LARGE, "probe body exceeds 1 MiB"),
+        Err(msg) => api_error(StatusCode::PAYLOAD_TOO_LARGE, msg),
     }
 }
 
@@ -1159,6 +1207,7 @@ async fn chat_completions(
     }
 }
 
+#[allow(clippy::result_large_err)]
 async fn chat_completions_inner(
     state: &GatewayState,
     req: &mut serde_json::Value,
@@ -1263,7 +1312,7 @@ async fn chat_completions_inner(
 /// Do not forward upstream error bodies verbatim: they can echo prompt text.
 fn gateway_error(e: LmsError) -> Response {
     let status = match e {
-        LmsError::ApiError(code, _) if code == 404 => StatusCode::NOT_FOUND,
+        LmsError::ApiError(404, _) => StatusCode::NOT_FOUND,
         LmsError::TimedOut => StatusCode::GATEWAY_TIMEOUT,
         _ => StatusCode::BAD_GATEWAY,
     };
@@ -1271,6 +1320,7 @@ fn gateway_error(e: LmsError) -> Response {
     openai_error(status, "upstream LM Studio request failed").into_response()
 }
 
+#[allow(clippy::result_large_err)]
 async fn llama_chat(
     state: &GatewayState,
     plan: &LlamaPlan,
@@ -1374,6 +1424,7 @@ async fn embeddings(
 
 /// Make sure `model` is loaded on `target`, asking the node's own broker to
 /// load it (evicting idle residents) when it is not.
+#[allow(clippy::result_large_err)]
 pub(crate) async fn ensure_loaded(state: &GatewayState, target: &RouteTarget, model: &str) -> Result<(), Response> {
     // The registry's view is refreshed continuously; trust it when it says
     // the model is already resident, otherwise ask the node.
@@ -1446,6 +1497,7 @@ fn broker_error(e: BrokerError) -> Response {
 /// Verify a node's signed request and return the caller and its body. Trust is
 /// decided here too: only nodes this node's operator approved may drive its
 /// LM Studio instance.
+#[allow(clippy::result_large_err)]
 async fn authenticated_node_body(
     state: &GatewayState,
     req: Request,
@@ -1467,11 +1519,13 @@ async fn authenticated_node_body(
     Ok((auth.node_id, bytes.to_vec()))
 }
 
+#[allow(clippy::result_large_err)]
 fn json_body(bytes: &[u8]) -> Result<serde_json::Value, Response> {
     serde_json::from_slice(bytes)
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "body must be JSON"))
 }
 
+#[allow(clippy::result_large_err)]
 fn model_field(body: &serde_json::Value) -> Result<String, Response> {
     body.get("model")
         .and_then(|m| m.as_str())
@@ -1770,6 +1824,27 @@ mod tests {
         assert_eq!(super::count_discarded(body, 4).await.unwrap(), 4);
         let body = Body::from(vec![1u8, 2, 3, 4, 5]);
         assert!(super::count_discarded(body, 4).await.is_err());
+    }
+
+    #[test]
+    fn ide_access_policy_restricts_non_loopback_by_default() {
+        let lo4: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let lo6: std::net::IpAddr = "::1".parse().unwrap();
+        let lan: std::net::IpAddr = "10.0.0.5".parse().unwrap();
+        let ts: std::net::IpAddr = "100.64.0.20".parse().unwrap();
+
+        assert!(check_ide_access(false, Some(lo4), None, None).is_ok());
+        assert!(check_ide_access(false, Some(lo6), Some("http://[::1]:5173"), None).is_ok());
+        assert!(check_ide_access(false, Some(lo4), Some("http://localhost:5173"), None).is_ok());
+        assert!(check_ide_access(false, None, None, None).is_err());
+        assert!(check_ide_access(false, Some(lan), None, None).is_err());
+        assert!(check_ide_access(false, Some(ts), None, None).is_err());
+        assert!(check_ide_access(false, Some(lo4), Some("http://192.168.1.5:5173"), None).is_err());
+        assert!(check_ide_access(false, Some(lo4), Some("https://evil.example"), None).is_err());
+
+        // Remote IDE opt-in allows private/Tailscale peers & local origins while blocking public origins.
+        assert!(check_ide_access(true, Some(ts), Some("http://100.64.0.20:5173"), None).is_ok());
+        assert!(check_ide_access(true, Some(lan), Some("https://evil.example"), None).is_err());
     }
 }
 

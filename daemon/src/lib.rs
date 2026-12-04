@@ -260,6 +260,7 @@ pub async fn run(config: Config) -> Result<()> {
             crate::orchestrator::Orchestrator::new(orch, Some(Arc::clone(&store)))
         },
         ide_workspace,
+        ide_allow_remote: config.ide.allow_remote,
     };
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);

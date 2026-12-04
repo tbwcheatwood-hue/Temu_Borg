@@ -162,6 +162,7 @@ async fn spawn_test_node(
         )),
         orchestrator: Orchestrator::new(config.orchestrator.clone(), Some(Arc::clone(&store))),
         ide_workspace: data_dir.join("ide"),
+        ide_allow_remote: false,
         swarm,
     };
 

@@ -43,16 +43,30 @@ pub fn resolve(root: &Path, user_path: &str) -> Result<PathBuf, String> {
     let mut missing = Vec::new();
     let mut cursor = lexical;
     loop {
-        if cursor == root || cursor.exists() {
-            let real = std::fs::canonicalize(&cursor).map_err(|e| format!("path: {e}"))?;
-            if real != root && !real.starts_with(&root) {
-                return Err("path escapes the workspace".into());
-            }
-            let mut out = real;
+        if cursor == root {
+            let mut out = root.clone();
             for part in missing.iter().rev() {
                 out.push(part);
             }
             return Ok(out);
+        }
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() && !cursor.exists() {
+                    return Err("path escapes the workspace".into());
+                }
+                let real = std::fs::canonicalize(&cursor).map_err(|e| format!("path: {e}"))?;
+                if real != root && !real.starts_with(&root) {
+                    return Err("path escapes the workspace".into());
+                }
+                let mut out = real;
+                for part in missing.iter().rev() {
+                    out.push(part);
+                }
+                return Ok(out);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("path: {e}")),
         }
         let name = cursor
             .file_name()
@@ -111,11 +125,19 @@ pub fn write_file(root: &Path, user_path: &str, content: &str, max_write: usize)
         return Err(format!("content exceeds {max_write} bytes"));
     }
     let path = resolve(root, user_path)?;
+    let root_real = std::fs::canonicalize(root).map_err(|e| format!("workspace unavailable: {e}"))?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let parent_real = std::fs::canonicalize(parent).map_err(|e| e.to_string())?;
-        let root_real = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
         if parent_real != root_real && !parent_real.starts_with(&root_real) {
+            return Err("path escapes the workspace".into());
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && meta.file_type().is_symlink()
+    {
+        let target_real = std::fs::canonicalize(&path).map_err(|_| "path escapes the workspace".to_string())?;
+        if target_real != root_real && !target_real.starts_with(&root_real) {
             return Err("path escapes the workspace".into());
         }
     }
@@ -197,6 +219,11 @@ const DENY_FRAGMENTS: &[&str] = &[
     ":(){",
     "curl |",
     "wget |",
+    "| sh",
+    "| bash",
+    "/dev/tcp/",
+    "/dev/udp/",
+    "nc -e",
 ];
 
 pub fn command_allowed(command: &str) -> Result<(), String> {
@@ -238,9 +265,13 @@ pub async fn run_command(policy: &SandboxPolicy, command: &str) -> Result<String
     } else {
         let mut cmd = tokio::process::Command::new(bash());
         cmd.arg("-c").arg(command);
+        cmd.env_clear();
         cmd.current_dir(&root);
         cmd.env("HOME", &root);
         cmd.env("TMPDIR", &tmp);
+        cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+        cmd.env("LANG", "C.UTF-8");
+        cmd.env("LC_ALL", "C.UTF-8");
         cmd.env("PYTHONUNBUFFERED", "1");
         cmd
     };
@@ -444,7 +475,7 @@ fn probe_args(cmd: &tokio::process::Command) -> Vec<String> {
 
 fn bubblewrap(root: &Path, command: &str) -> Result<tokio::process::Command, String> {
     let mut cmd = tokio::process::Command::new(bwrap_program());
-    cmd.args(bwrap_arguments(root, false));
+    cmd.args(bwrap_arguments(root, true));
     // Non-login shell: `bash -l` runs host profile scripts that expect sockets
     // outside the sandbox and bury the command's own output.
     cmd.arg("--").arg(bash()).arg("-c").arg(command);
@@ -554,11 +585,40 @@ mod tests {
         assert!(resolve(dir.path(), "/etc/passwd").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_symlink_escape() {
         let dir = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink("/etc", dir.path().join("link")).unwrap();
         assert!(resolve(dir.path(), "link/passwd").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_dangling_symlink_write_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_target = outside.path().join("pwned.txt");
+        std::os::unix::fs::symlink(&outside_target, dir.path().join("dangling.txt")).unwrap();
+        assert!(resolve(dir.path(), "dangling.txt").is_err());
+        assert!(write_file(dir.path(), "dangling.txt", "nope", 1024).is_err());
+        assert!(!outside_target.exists());
+    }
+
+    #[tokio::test]
+    async fn run_command_does_not_leak_daemon_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = SandboxPolicy {
+            root: dir.path().to_path_buf(),
+            denied: vec![],
+            command_timeout: Duration::from_secs(10),
+            max_output: 4096,
+            max_write: 4096,
+            bwrap: true,
+            allow_host_shell: true,
+        };
+        let out = run_command(&policy, "printf '%s' \"${CARGO_MANIFEST_DIR:-unset}\"").await.unwrap();
+        assert_eq!(out.trim(), "unset");
     }
 
     #[tokio::test]

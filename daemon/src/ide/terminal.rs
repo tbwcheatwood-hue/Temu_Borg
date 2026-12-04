@@ -2,34 +2,68 @@
 //!
 //! Each WebSocket connection spawns one shell session inside a real PTY, so
 //! interactive shells, line editing, and output streaming work as they would
-//! in a local terminal. Sessions are gated by the admin key. The shell uses
-//! the same confinement as tool commands: bubblewrap when it is installed,
-//! and the host only when `tools.allow_host_shell` is set. The daemon
-//! environment is not passed through.
+//! in a local terminal. Sessions are gated by the admin key and restricted to
+//! loopback unless `ide.allow_remote` is enabled. The shell uses the same
+//! confinement as tool commands: bubblewrap when it is installed, and the host
+//! only when `tools.allow_host_shell` is set. The daemon environment is not
+//! passed through.
 
+#[cfg(unix)]
 use axum::extract::ws::{Message, WebSocketUpgrade};
+#[cfg(unix)]
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+#[cfg(unix)]
+use axum::http::{header, HeaderMap, StatusCode};
+#[cfg(unix)]
 use axum::response::Response;
+#[cfg(unix)]
 use futures_util::{SinkExt, StreamExt};
+#[cfg(unix)]
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::process::{Command, Stdio};
-use std::os::unix::process::CommandExt;
+#[cfg(unix)]
 use std::future::Future;
+#[cfg(unix)]
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+#[cfg(unix)]
+use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::time::Duration;
+#[cfg(unix)]
 use tokio::sync::mpsc;
 
+#[cfg(unix)]
 use crate::data::gateway::{api_error, GatewayState};
-use crate::data::orchestrate::origin_allowed;
+#[cfg(unix)]
+use crate::data::orchestrate::{is_loopback_origin, origin_allowed};
+#[cfg(unix)]
 use crate::tools::sandbox::{self, SandboxPolicy};
+
+#[cfg(not(unix))]
+use axum::http::StatusCode;
+#[cfg(not(unix))]
+use axum::response::Response;
+#[cfg(not(unix))]
+use crate::data::gateway::{api_error, GatewayState};
 
 pub fn router() -> axum::Router<GatewayState> {
     axum::Router::new().route("/api/terminal", axum::routing::get(terminal_ws))
 }
 
+#[cfg(not(unix))]
+async fn terminal_ws() -> Response {
+    api_error(
+        StatusCode::NOT_IMPLEMENTED,
+        "integrated PTY terminal is only supported on Unix",
+    )
+}
+
+#[cfg(unix)]
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(tag = "type")]
 enum ClientMessage {
@@ -41,6 +75,7 @@ enum ClientMessage {
     Kill,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(tag = "type")]
 enum ServerMessage {
@@ -52,6 +87,7 @@ enum ServerMessage {
     Error { message: String },
 }
 
+#[cfg(unix)]
 async fn terminal_ws(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
@@ -62,7 +98,11 @@ async fn terminal_ws(
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok());
     let host = headers.get(header::HOST).and_then(|value| value.to_str().ok());
-    if !origin_allowed(origin, host) {
+    if !state.ide_allow_remote {
+        if !is_loopback_origin(origin) {
+            return api_error(StatusCode::FORBIDDEN, "terminal origin must be loopback");
+        }
+    } else if !origin_allowed(origin, host) {
         return api_error(StatusCode::FORBIDDEN, "websocket origin is not local");
     }
     let auth = Arc::clone(&state.auth);
@@ -93,7 +133,7 @@ async fn terminal_ws(
         let (master, mut child) = match spawn_session(&policy) {
             Ok(session) => session,
             Err(e) => {
-                let _ = sink.send(Message::Text(utf8(&format!("failed to start terminal: {e}")))).await;
+                let _ = sink.send(Message::Text(utf8(format!("failed to start terminal: {e}")))).await;
                 let _ = sink.close().await;
                 return;
             }
@@ -146,7 +186,7 @@ async fn terminal_ws(
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             if !blocked {
                                 blocked = true;
-                                let _ = std::thread::park_timeout(Duration::from_millis(10));
+                                std::thread::park_timeout(Duration::from_millis(10));
                             }
                             continue;
                         }
@@ -187,7 +227,7 @@ async fn terminal_ws(
                     let code = *exit_code.lock().unwrap();
                     let _ = sink
                         .send(Message::Text(utf8(
-                            &serde_json::to_string(&ServerMessage::Exit { code }).unwrap(),
+                            serde_json::to_string(&ServerMessage::Exit { code }).unwrap(),
                         )))
                         .await;
                     break;
@@ -195,7 +235,7 @@ async fn terminal_ws(
                 let text = String::from_utf8_lossy(&bytes).to_string();
                 let _ = sink
                     .send(Message::Text(utf8(
-                        &serde_json::to_string(&ServerMessage::Output { text }).unwrap(),
+                        serde_json::to_string(&ServerMessage::Output { text }).unwrap(),
                     )))
                     .await;
             }
@@ -248,6 +288,7 @@ async fn terminal_ws(
     })
 }
 
+#[cfg(unix)]
 /// Stop the shell spawned by `spawn_session`.
 ///
 /// Closing the original master does not unblock a reader that duplicated it,
@@ -264,31 +305,34 @@ fn end_session(pid: u32) {
     }
 }
 
+#[cfg(unix)]
 const ADMIN_KEY_WAIT: Duration = Duration::from_secs(5);
 
+#[cfg(unix)]
 /// Waits for the first websocket frame and gives up at `wait`. A client that
 /// never sends the admin key must not hold the upgrade task open.
 async fn recv_within<T>(wait: Duration, recv: impl Future<Output = Option<T>>) -> Option<T> {
-    match tokio::time::timeout(wait, recv).await {
-        Ok(value) => value,
-        Err(_) => None,
-    }
+    tokio::time::timeout(wait, recv).await.unwrap_or_default()
 }
 
+#[cfg(unix)]
 fn parse_admin_key(text: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
     let key = value.get("api_key")?.as_str()?.trim();
     (!key.is_empty()).then(|| key.to_string())
 }
 
+#[cfg(unix)]
 fn json_error(message: &str) -> String {
     serde_json::to_string(&ServerMessage::Error { message: message.to_string() }).unwrap()
 }
 
+#[cfg(unix)]
 fn utf8(s: impl AsRef<str>) -> axum::extract::ws::Utf8Bytes {
     axum::extract::ws::Utf8Bytes::from(s.as_ref().to_string())
 }
 
+#[cfg(unix)]
 fn spawn_session(policy: &SandboxPolicy) -> Result<(OwnedFd, std::process::Child), String> {
     let shell = sandbox::prepare_interactive_shell(policy)?;
     let pty = nix::pty::openpty(None::<&nix::pty::Winsize>, None::<&nix::sys::termios::Termios>)
@@ -320,6 +364,7 @@ fn spawn_session(policy: &SandboxPolicy) -> Result<(OwnedFd, std::process::Child
     Ok((master, child))
 }
 
+#[cfg(unix)]
 fn dup_fd(fd: RawFd) -> Result<RawFd, String> {
     let dup = unsafe { libc::dup(fd) };
     if dup < 0 {
@@ -328,6 +373,7 @@ fn dup_fd(fd: RawFd) -> Result<RawFd, String> {
     Ok(dup)
 }
 
+#[cfg(unix)]
 fn set_winsize(fd: RawFd, cols: u16, rows: u16) -> std::io::Result<()> {
     unsafe {
         let ws = libc::winsize {
@@ -345,7 +391,7 @@ fn set_winsize(fd: RawFd, cols: u16, rows: u16) -> std::io::Result<()> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::io::Read;

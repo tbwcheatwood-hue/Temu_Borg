@@ -114,6 +114,10 @@ kv_bytes_per_token = 2048               # admission estimate, not a measurement
 multi_gpu_backend = false               # true only after that backend is validated
 breaker_cooldown_secs = 30
 context_chars = 12000
+
+[ide]
+workspace_dir = null                    # null uses <data_dir>/ide-workspace
+allow_remote = false                    # true allows non-loopback /api/fs/* and /api/terminal (env: LM_SWARM_IDE_ALLOW_REMOTE)
 ```
 
 `--init-config` fills both API keys, leaves auth on, binds `127.0.0.1:8080`, and sets the file mode to `0600`. `services/install.sh`, `services/windows/install-lm-swarm.ps1`, and `launch.sh` default newly initialized configs to `0.0.0.0:8080` with `allow_plaintext_lan = true` and configure local/Tailscale firewall rules (pass `--loopback` on Linux/macOS or `-Loopback` on Windows to keep `127.0.0.1:8080` and skip firewall changes). Installers also accept `--seed` / `-Seed`, `--gateway-key` / `-GatewayKey`, and `--admin-key` / `-AdminKey`. `node.inference_port` defaults to `1234` and is what peers are told to call for LM Studio.
@@ -123,6 +127,8 @@ context_chars = 12000
 `discovery.manual_peers` entries accept `ip:port`, `[ipv6]:port`, or MagicDNS/DNS `host:port` (e.g. `livingroom-ms-7e51:8080`, `gamingpc.tail1234.ts.net:8080`) where the port is that peer's gateway port. Accidental `http://`/`https://` prefixes and trailing slashes are stripped. Listing an address does not trust it.
 
 Tailscale auto-discovery is enabled by default (`discovery.tailscale_enabled = true`, `discovery.tailscale_poll_interval_secs = 30`, `discovery.tailscale_peer_port = null`). Environment overrides `LM_SWARM_TAILSCALE_ENABLED`, `LM_SWARM_TAILSCALE_POLL_INTERVAL_SECS`, and `LM_SWARM_TAILSCALE_PEER_PORT` take precedence at startup. If `tailscale` is absent or stopped, the daemon logs once and backs off cleanly.
+
+`ide.allow_remote` defaults to `false`, restricting `/api/fs/*` and `/api/terminal` to loopback clients (`127.0.0.1` / `::1`) even when `gateway.bind_addr` is `0.0.0.0:8080`. Set `ide.allow_remote = true` or `LM_SWARM_IDE_ALLOW_REMOTE=true` to opt in to remote IDE access.
 
 `llama.enabled` does not turn on speculative decoding or distributed inference by itself. See `docs/LIMITATIONS.md`.
 

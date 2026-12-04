@@ -36,6 +36,32 @@ pub fn strip_meta(body: &mut serde_json::Value) {
     }
 }
 
+pub fn is_loopback_peer(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// Only `localhost` / loopback `Origin` headers (or absent `Origin` for non-browser clients) are allowed.
+pub fn is_loopback_origin(origin: Option<&str>) -> bool {
+    let Some(origin) = origin.map(str::trim).filter(|value| !value.is_empty()) else {
+        return true;
+    };
+    if origin.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let without_scheme = origin.split_once("://").map(|(_, rest)| rest).unwrap_or(origin);
+    let hostport = without_scheme.split('/').next().unwrap_or("");
+    let hostname = hostname_of(hostport);
+    hostname.eq_ignore_ascii_case("localhost")
+        || hostname
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(is_loopback_peer)
+}
+
 /// Local and private origins may open the telemetry socket. A public page may not.
 pub fn origin_allowed(origin: Option<&str>, host: Option<&str>) -> bool {
     let Some(origin) = origin.map(str::trim).filter(|value| !value.is_empty()) else {

@@ -435,11 +435,12 @@ async fn execute_one(
         service.execute(policy, call).await
     };
     let seen = failures.observe(call, result.ok);
-    if !result.ok && seen >= 2 {
-        if let Some(hint) = corrective_hint(&result.output, offered, workspace.join(".venv").is_dir()) {
-            result.output.push('\n');
-            result.output.push_str(&hint);
-        }
+    if !result.ok
+        && seen >= 2
+        && let Some(hint) = corrective_hint(&result.output, offered, workspace.join(".venv").is_dir())
+    {
+        result.output.push('\n');
+        result.output.push_str(&hint);
     }
     let preview = png_preview(workspace, &result.output);
     let _ = events
@@ -455,6 +456,7 @@ async fn execute_one(
 }
 
 /// Returns true when the summary overclaims and the model should try again.
+#[allow(clippy::too_many_arguments)]
 async fn hold_finish(
     messages: &mut Vec<Value>,
     rejects: &mut usize,
@@ -588,10 +590,8 @@ fn mentioned_paths(summary: &str) -> Vec<String> {
         }
         let ext = token.rsplit('.').next().unwrap_or("");
         let file = matches!(ext, "py" | "png" | "txt" | "rs" | "js" | "ts" | "json" | "toml" | "md" | "html" | "css" | "sh" | "svg" | "jpg" | "jpeg");
-        if file || token.contains('/') || token.contains('\\') {
-            if !out.iter().any(|seen| seen == token) {
-                out.push(token.to_string());
-            }
+        if (file || token.contains('/') || token.contains('\\')) && !out.iter().any(|seen| seen == token) {
+            out.push(token.to_string());
         }
     }
     out
@@ -669,12 +669,12 @@ fn install_guidance(messages: &mut Vec<Value>, protocol: Protocol, schemas: &[Va
         Protocol::Native => prompt::native_instructions().to_string(),
         Protocol::Assisted => prompt::assisted_instructions(schemas),
     };
-    if let Some(first) = messages.first_mut() {
-        if first.get("role").and_then(|v| v.as_str()) == Some("system") {
-            let existing = first.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            first["content"] = json!(format!("{existing}\n\n{guidance}"));
-            return;
-        }
+    if let Some(first) = messages.first_mut()
+        && first.get("role").and_then(|v| v.as_str()) == Some("system")
+    {
+        let existing = first.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        first["content"] = json!(format!("{existing}\n\n{guidance}"));
+        return;
     }
     messages.insert(0, json!({"role":"system","content": guidance}));
 }

@@ -52,7 +52,7 @@ pub fn select(
     }
     let role_l = role.to_ascii_lowercase();
     let mut ranked: Vec<&ModelCand> = healthy.clone();
-    ranked.sort_by(|left, right| score(right, &role_l, resource_saver).cmp(&score(left, &role_l, resource_saver)));
+    ranked.sort_by_key(|cand| std::cmp::Reverse(score(cand, &role_l, resource_saver)));
     let chosen = ranked.first().copied()?;
     let substituted_from = preferred.filter(|id| *id != chosen.id).map(|id| id.to_string());
     Some(choice(chosen, substituted_from))

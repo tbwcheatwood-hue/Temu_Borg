@@ -43,10 +43,10 @@ pub fn validate(schema: &Value, args: &Value) -> Result<(), String> {
 }
 
 fn check_property(name: &str, schema: &Value, value: &Value) -> Result<(), String> {
-    if let Some(enum_values) = schema.get("enum").and_then(|v| v.as_array()) {
-        if !enum_values.iter().any(|c| c == value) {
-            return Err(format!("argument `{name}` is not one of the allowed values"));
-        }
+    if let Some(enum_values) = schema.get("enum").and_then(|v| v.as_array())
+        && !enum_values.iter().any(|c| c == value)
+    {
+        return Err(format!("argument `{name}` is not one of the allowed values"));
     }
     if let Some(kind) = schema.get("type").and_then(|v| v.as_str()) {
         check_type(name, kind, value)?;

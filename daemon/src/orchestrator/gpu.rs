@@ -206,9 +206,7 @@ impl GpuScheduler {
         let mut tentative_ram = 0u64;
         let mut out = Vec::new();
         for job in jobs {
-            let Some(assignment) = self.pick(job, &tentative, tentative_ram) else {
-                return None;
-            };
+            let assignment = self.pick(job, &tentative, tentative_ram)?;
             tentative_ram = tentative_ram.saturating_add(assignment.ram_bytes);
             if let Some(index) = assignment.gpu_index {
                 let slot_index = self.position_of(&assignment.node_id, index)?;
@@ -304,7 +302,7 @@ impl GpuScheduler {
             }
         }
         let device = &self.slots[slot_index].device;
-        let reserved = if multi.len() == 2 { need.unwrap_or(0) } else { need.unwrap_or(0) };
+        let reserved = need.unwrap_or(0);
         let reason = if multi.len() == 2 {
             format!(
                 "backend multi-GPU on {:?} ; each card reserved {reserved} bytes separately",

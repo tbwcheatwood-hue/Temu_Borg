@@ -55,6 +55,7 @@ fn tool_choice_is_none(body: &Value) -> bool {
 
 /// Translate one client turn. `messages` may already contain tool results
 /// from the client; those are context, not calls to run again.
+#[allow(clippy::too_many_arguments)]
 pub async fn translate(
     client: &reqwest::Client,
     kind: &InferKind,
@@ -256,31 +257,30 @@ fn assisted_history(messages: &[Value]) -> Vec<Value> {
                     )
                 });
             }
-            if role == "assistant" {
-                if let Some(calls) = message.get("tool_calls").and_then(|v| v.as_array()) {
-                    if !calls.is_empty() {
-                        let rendered = calls
-                            .iter()
-                            .filter_map(|call| {
-                                let name = call.pointer("/function/name")?.as_str()?;
-                                let args = call
-                                    .pointer("/function/arguments")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("{}");
-                                Some(format!("{{\"tool\":\"{name}\",\"arguments\":{args}}}"))
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let mut content = message_text(message);
-                        if !rendered.is_empty() {
-                            if !content.is_empty() {
-                                content.push('\n');
-                            }
-                            content.push_str(&rendered);
-                        }
-                        return json!({"role": "assistant", "content": content});
+            if role == "assistant"
+                && let Some(calls) = message.get("tool_calls").and_then(|v| v.as_array())
+                && !calls.is_empty()
+            {
+                let rendered = calls
+                    .iter()
+                    .filter_map(|call| {
+                        let name = call.pointer("/function/name")?.as_str()?;
+                        let args = call
+                            .pointer("/function/arguments")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("{}");
+                        Some(format!("{{\"tool\":\"{name}\",\"arguments\":{args}}}"))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let mut content = message_text(message);
+                if !rendered.is_empty() {
+                    if !content.is_empty() {
+                        content.push('\n');
                     }
+                    content.push_str(&rendered);
                 }
+                return json!({"role": "assistant", "content": content});
             }
             message.clone()
         })
@@ -300,9 +300,10 @@ fn message_text(message: &Value) -> String {
 }
 
 fn append_guidance(messages: &mut Vec<Value>, guidance: &str) {
-    if let Some(first) = messages.first_mut() {
-        if first.get("role").and_then(|v| v.as_str()) == Some("system") {
-            match first.get_mut("content") {
+    if let Some(first) = messages.first_mut()
+        && first.get("role").and_then(|v| v.as_str()) == Some("system")
+    {
+        match first.get_mut("content") {
                 Some(Value::String(text)) => {
                     text.push_str("\n\n");
                     text.push_str(guidance);
@@ -313,7 +314,6 @@ fn append_guidance(messages: &mut Vec<Value>, guidance: &str) {
                     return;
                 }
                 _ => {}
-            }
         }
     }
     messages.insert(0, json!({"role": "system", "content": guidance}));

@@ -127,6 +127,7 @@ async fn serve_node(
         llama: Arc::new(crate::data::gateway::LlamaRuntime::new(false, LlamaBins { server: None, rpc: None }, 0, None, None)),
         orchestrator: crate::orchestrator::Orchestrator::new(config.orchestrator.clone(), Some(Arc::clone(&store))),
         ide_workspace: data_dir.join("ide"),
+        ide_allow_remote: false,
         swarm,
     };
     let (stop, stop_rx) = tokio::sync::oneshot::channel();
@@ -365,6 +366,106 @@ async fn add_node_accepts_hostname_with_scheme_and_trailing_slash() {
     assert_eq!(added.status(), 200, "{}", added.text().await.unwrap());
     let body: serde_json::Value = added.json().await.unwrap();
     assert_eq!(body["node_id"], b_id);
+}
+
+#[tokio::test]
+async fn ide_and_admin_endpoints_enforce_loopback_auth_and_origin() {
+    let root = tempfile::tempdir().unwrap();
+    let a_dir = root.path().join("a");
+    std::fs::create_dir_all(a_dir.join("ide")).unwrap();
+    let a_store = Arc::new(Store::open(&a_dir.join("swarm.db")).unwrap());
+    let a_ident = NodeIdentity::generate("alpha".into()).unwrap();
+    let a = serve_node(a_ident, a_store, a_dir, 1234, Vec::new(), false).await;
+
+    // /api/fs/list is properly nested at /api/fs/list, enforces admin auth, and succeeds on loopback.
+    let unauth_fs = client()
+        .get(format!("http://{}/api/fs/list?path=.", a.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_fs.status(), 401);
+
+    let ok_fs = authed(
+        reqwest::Method::GET,
+        &format!("http://{}/api/fs/list?path=.", a.addr),
+        true,
+        None,
+    )
+    .await;
+    assert_eq!(ok_fs.status(), 200, "{}", ok_fs.text().await.unwrap());
+
+    // Non-loopback Origin is rejected on both IDE and admin routes.
+    let bad_ide_origin = client()
+        .get(format!("http://{}/api/fs/list?path=.", a.addr))
+        .header("Authorization", "Bearer admin-key")
+        .header("Origin", "http://192.168.1.50:5173")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ide_origin.status(), 403);
+
+    let bad_admin_origin = client()
+        .get(format!("http://{}/api/nodes", a.addr))
+        .header("Authorization", "Bearer admin-key")
+        .header("Origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_admin_origin.status(), 403);
+
+    // Non-loopback peer IP is rejected by require_ide_loopback unless ide_allow_remote = true.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let mut remote_state = a.state.clone();
+    remote_state.ide_allow_remote = false;
+    let fake_remote_router = app(remote_state).layer(axum::Extension(axum::extract::ConnectInfo(
+        "100.64.0.20:45000".parse::<SocketAddr>().unwrap(),
+    )));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, fake_remote_router).await;
+    });
+
+    let blocked_fs = client()
+        .get(format!("http://{proxy_addr}/api/fs/list?path=."))
+        .header("Authorization", "Bearer admin-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_fs.status(), 403);
+
+    let blocked_term = client()
+        .get(format!("http://{proxy_addr}/api/terminal"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_term.status(), 403);
+
+    // Opt-in ide_allow_remote = true allows non-loopback peers (still enforcing admin key).
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let optin_addr = listener2.local_addr().unwrap();
+    let mut optin_state = a.state.clone();
+    optin_state.ide_allow_remote = true;
+    let optin_router = app(optin_state).layer(axum::Extension(axum::extract::ConnectInfo(
+        "100.64.0.20:45000".parse::<SocketAddr>().unwrap(),
+    )));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener2, optin_router).await;
+    });
+
+    let optin_unauth = client()
+        .get(format!("http://{optin_addr}/api/fs/list?path=."))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(optin_unauth.status(), 401);
+
+    let optin_ok = client()
+        .get(format!("http://{optin_addr}/api/fs/list?path=."))
+        .header("Authorization", "Bearer admin-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(optin_ok.status(), 200);
 }
 
 fn signed_beacon(ident: &NodeIdentity, api_port: u16) -> Beacon {

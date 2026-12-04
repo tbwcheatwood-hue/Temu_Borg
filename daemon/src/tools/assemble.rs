@@ -36,19 +36,19 @@ impl Assembler {
         replace_arguments: bool,
     ) {
         let slot = self.slots.entry(index).or_default();
-        if let Some(id) = id {
-            if !id.is_empty() {
-                slot.id = id.to_string();
-            }
+        if let Some(id) = id
+            && !id.is_empty()
+        {
+            slot.id = id.to_string();
         }
-        if let Some(name) = name {
-            if !name.is_empty() {
-                // A later fragment may repeat the full name or extend it.
-                if slot.name.is_empty() || name.starts_with(&slot.name) {
-                    slot.name = name.to_string();
-                } else if !slot.name.ends_with(name) {
-                    slot.name.push_str(name);
-                }
+        if let Some(name) = name
+            && !name.is_empty()
+        {
+            // A later fragment may repeat the full name or extend it.
+            if slot.name.is_empty() || name.starts_with(&slot.name) {
+                slot.name = name.to_string();
+            } else if !slot.name.ends_with(name) {
+                slot.name.push_str(name);
             }
         }
         if let Some(arguments) = arguments {

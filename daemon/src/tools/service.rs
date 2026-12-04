@@ -34,6 +34,8 @@ pub struct Limits {
     pub max_output_tokens: u64,
 }
 
+pub type RegistryHook = Arc<dyn Fn(&str, bool) + Send + Sync>;
+
 pub struct ToolService {
     registry: ToolRegistry,
     policy: SandboxPolicy,
@@ -42,7 +44,7 @@ pub struct ToolService {
     http: reqwest::Client,
     config: ToolsConfig,
     executors: RwLock<HashMap<String, Exec>>,
-    registry_hook: RwLock<Option<Arc<dyn Fn(&str, bool) + Send + Sync>>>,
+    registry_hook: RwLock<Option<RegistryHook>>,
 }
 
 impl ToolService {
@@ -186,7 +188,7 @@ impl ToolService {
             .collect()
     }
 
-    pub fn set_registry_hook(&self, hook: Arc<dyn Fn(&str, bool) + Send + Sync>) {
+    pub fn set_registry_hook(&self, hook: RegistryHook) {
         *self.registry_hook.write().unwrap() = Some(hook);
     }
 
@@ -209,10 +211,10 @@ impl ToolService {
             Exec::Builtin(kind) => Some(kind.definition()),
             Exec::Mcp { .. } => self.registry.by_name(&call.name),
         };
-        if let Some(definition) = definition.as_ref() {
-            if let Err(error) = schema::validate(&definition.parameters, &call.arguments) {
-                return ToolResult { id: call.id.clone(), name: call.name.clone(), ok: false, output: error };
-            }
+        if let Some(definition) = definition.as_ref()
+            && let Err(error) = schema::validate(&definition.parameters, &call.arguments)
+        {
+            return ToolResult { id: call.id.clone(), name: call.name.clone(), ok: false, output: error };
         }
         match exec {
             Exec::Builtin(kind) => super::builtin::run(kind, &call.id, &call.arguments, policy).await,
