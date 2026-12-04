@@ -35,7 +35,6 @@ import {
   type SchedulingView,
   type WorkflowView,
   workspacePng,
-  setRole,
 } from "../lib/api";
 
 const AUTO_MODEL = "(auto: first loaded)";
@@ -50,7 +49,8 @@ interface ToolTrace {
 
 function formatVram(used: number | null, total: number | null): string {
   const gib = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
-  return used == null ? (total == null ? "VRAM unknown" : gib(total)) : `${gib(used)} / ${gib(total)}`;
+  if (used == null) return total == null ? "VRAM unknown" : gib(total);
+  return `${gib(used)} / ${total == null ? "?" : gib(total)}`;
 }
 export { formatVram };
 function formatTemp(celsius: number | null | undefined): string {
@@ -451,6 +451,8 @@ export function AssistantPanel() {
         }
         if (workflow.error) setError(workflow.error);
         setOutput(assistant);
+      } else if (!chosen) {
+        return;
       } else if (useTools) {
         await agentCompletion(
           { model: chosen, messages: outbound, protocol, backend },

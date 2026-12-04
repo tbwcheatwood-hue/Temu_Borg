@@ -219,7 +219,7 @@ const ADD_ERROR_LABELS: Record<string, string> = {
 };
 
 export function NodeManagement() {
-  const { activeActivity, setNodeGridVisible } = useWorkspace();
+  const { activeActivity, nodeGridVisible, setNodeGridVisible } = useWorkspace();
   const [nodes, setNodes] = useState<NodeInfo[] | null>(null);
   const [error, setError] = useState("");
   const [adding, setAdding] = useState(false);
@@ -307,7 +307,7 @@ export function NodeManagement() {
         <h2 className="text-[11px] uppercase tracking-wider text-muted shrink-0">Nodes</h2>
         <div className="flex items-center gap-1">
           <button
-            onClick={() => setNodeGridVisible((v) => !v)}
+            onClick={() => setNodeGridVisible(!nodeGridVisible)}
             className="px-2 py-1 text-xs"
             title="Toggle grid view"
           >
