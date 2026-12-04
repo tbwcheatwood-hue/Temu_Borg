@@ -33,9 +33,11 @@ export function endpointUrl(): string {
 
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  category?: string;
+  constructor(status: number, message: string, category?: string) {
     super(message);
     this.status = status;
+    this.category = category;
   }
 }
 
@@ -54,12 +56,15 @@ async function request(path: string, init: RequestInit = {}, auth: AuthKind = "g
   if (!res.ok) {
     const text = await res.text().catch(() => "");
     let message = text;
+    let category: string | undefined;
     try {
-      message = JSON.parse(text)?.error?.message ?? text;
+      const parsed = JSON.parse(text);
+      message = parsed?.error?.message ?? text;
+      category = parsed?.error?.category;
     } catch {
       // plain-text error body
     }
-    throw new ApiError(res.status, message || `HTTP ${res.status}`);
+    throw new ApiError(res.status, message || `HTTP ${res.status}`, category);
   }
   return res;
 }
@@ -143,6 +148,9 @@ export interface NodeInfo {
   hostname?: string;
   self?: boolean;
   address: string;
+  bind_addr?: string | null;
+  lan_ips?: string[];
+  tailscale_ips?: string[];
   api_port: number;
   os?: string;
   arch?: string;

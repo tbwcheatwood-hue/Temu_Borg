@@ -199,6 +199,83 @@ pub fn is_tailscale_cgnat(ip: Ipv4Addr) -> bool {
     a == 100 && (64..=127).contains(&b)
 }
 
+/// True for any `IpAddr` inside Tailscale's CGNAT range (`100.64.0.0/10`).
+pub fn is_tailscale_ip(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v4) if is_tailscale_cgnat(v4))
+}
+
+/// Reachable IPv4 addresses of this host, grouped into LAN and Tailscale ranges.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalReachableAddresses {
+    pub lan_ips: Vec<String>,
+    pub tailscale_ips: Vec<String>,
+}
+
+fn is_ignored_virtual_iface(iface: &LocalInterface) -> bool {
+    if iface.network_type == NetworkType::Virtual {
+        return true;
+    }
+    let lower = iface.name.to_ascii_lowercase();
+    lower.starts_with("docker")
+        || lower.starts_with("br-")
+        || lower.starts_with("veth")
+        || lower.starts_with("virbr")
+        || lower.starts_with("cni")
+        || lower.starts_with("flannel")
+        || lower.starts_with("kube")
+        || lower.starts_with("podman")
+}
+
+/// Classify active non-loopback IPv4 interfaces into reachable LAN and Tailscale IPs.
+pub fn classify_reachable_interfaces(ifaces: &[LocalInterface]) -> LocalReachableAddresses {
+    let mut lan_ips = Vec::new();
+    let mut tailscale_ips = Vec::new();
+    let mut lan_candidates: Vec<&LocalInterface> = Vec::new();
+
+    for iface in ifaces {
+        if !iface.is_up || iface.is_loopback {
+            continue;
+        }
+        let IpAddr::V4(v4) = iface.addr else {
+            continue;
+        };
+        if v4.is_unspecified() || v4.is_link_local() {
+            continue;
+        }
+        let ip_str = v4.to_string();
+        if is_tailscale_cgnat(v4) || iface.name.to_ascii_lowercase().starts_with("tailscale") {
+            if !tailscale_ips.contains(&ip_str) {
+                tailscale_ips.push(ip_str);
+            }
+            continue;
+        }
+        if is_ignored_virtual_iface(iface) {
+            continue;
+        }
+        lan_candidates.push(iface);
+    }
+
+    // Put Ethernet and Wi-Fi before other non-virtual interfaces.
+    lan_candidates.sort_by_key(|iface| match iface.network_type {
+        NetworkType::Ethernet => 0u8,
+        NetworkType::Wifi => 1u8,
+        _ => 2u8,
+    });
+    for iface in lan_candidates {
+        let ip_str = iface.addr.to_string();
+        if !lan_ips.contains(&ip_str) {
+            lan_ips.push(ip_str);
+        }
+    }
+
+    LocalReachableAddresses { lan_ips, tailscale_ips }
+}
+
+/// Enumerate active interfaces on this host and return its reachable LAN & Tailscale IPv4 addresses.
+pub fn local_reachable_addresses() -> LocalReachableAddresses {
+    classify_reachable_interfaces(&enumerate_interfaces())
+}
+
 /// True for loopback, RFC1918/link-local/Tailscale CGNAT IPv4, and ULA/link-local IPv6 (excluding tunnels).
 pub fn is_local_or_private_ip(ip: IpAddr) -> bool {
     match ip {
@@ -765,5 +842,20 @@ IP address       HW type     Flags       HW address            Mask     Device
         // On Unix systems in CI/containers there should at least be loopback.
         #[cfg(unix)]
         assert!(!ifaces.is_empty());
+    }
+
+    #[test]
+    fn classify_reachable_interfaces_separates_lan_and_tailscale() {
+        let ifaces = vec![
+            iface("lo", "127.0.0.1", 8, None, NetworkType::Loopback),
+            iface("docker0", "172.17.0.1", 16, Some("172.17.255.255"), NetworkType::Virtual),
+            iface("eth0", "169.254.10.5", 16, None, NetworkType::Ethernet),
+            iface("wlan0", "192.168.1.42", 24, Some("192.168.1.255"), NetworkType::Wifi),
+            iface("eth1", "10.0.0.15", 24, Some("10.0.0.255"), NetworkType::Ethernet),
+            iface("tailscale0", "100.88.12.34", 32, None, NetworkType::Unknown),
+        ];
+        let classified = classify_reachable_interfaces(&ifaces);
+        assert_eq!(classified.lan_ips, vec!["10.0.0.15", "192.168.1.42"]);
+        assert_eq!(classified.tailscale_ips, vec!["100.88.12.34"]);
     }
 }

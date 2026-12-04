@@ -54,6 +54,22 @@ pub fn api_error(status: StatusCode, message: impl Into<String>) -> Response {
         .into_response()
 }
 
+/// Error shape used for `/api` responses that carry a machine-readable failure category.
+pub fn api_error_with_category(status: StatusCode, category: &str, message: impl Into<String>) -> Response {
+    (
+        status,
+        axum::Json(serde_json::json!({
+            "error": {
+                "message": message.into(),
+                "type": "gateway_error",
+                "category": category,
+                "code": status.as_u16()
+            }
+        })),
+    )
+        .into_response()
+}
+
 /// OpenAI-style error for `/v1`.
 fn openai_error(status: StatusCode, message: impl Into<String>) -> (StatusCode, axum::Json<serde_json::Value>) {
     (
@@ -693,13 +709,41 @@ fn node_json(swarm: &SwarmControl, n: &crate::control::NodeInfo) -> serde_json::
             })),
         }))
         .collect();
+    let is_self = n.node_id == swarm.identity();
+    let (display_address, bind_addr_value, lan_ips, tailscale_ips) = if is_self {
+        let bind_addr = swarm.config().gateway.bind_addr;
+        let bind_str = bind_addr.to_string();
+        if bind_addr.ip().is_unspecified() {
+            let reachable = crate::discovery::local_reachable_addresses();
+            let preferred = reachable
+                .lan_ips
+                .first()
+                .or_else(|| reachable.tailscale_ips.first())
+                .cloned()
+                .unwrap_or_else(|| n.address.to_string());
+            (preferred, serde_json::Value::String(bind_str), reachable.lan_ips, reachable.tailscale_ips)
+        } else if bind_addr.ip().is_loopback() {
+            (bind_addr.ip().to_string(), serde_json::Value::String(bind_str), Vec::new(), Vec::new())
+        } else if crate::discovery::is_tailscale_ip(bind_addr.ip()) {
+            let ip_str = bind_addr.ip().to_string();
+            (ip_str.clone(), serde_json::Value::String(bind_str), Vec::new(), vec![ip_str])
+        } else {
+            let ip_str = bind_addr.ip().to_string();
+            (ip_str.clone(), serde_json::Value::String(bind_str), vec![ip_str], Vec::new())
+        }
+    } else {
+        (n.address.to_string(), serde_json::Value::Null, Vec::new(), Vec::new())
+    };
     let hw = n.hardware.as_ref();
     serde_json::json!({
         "node_id": n.node_id.to_hex(),
         "name": n.name,
         "hostname": n.hostname,
-        "self": n.node_id == swarm.identity(),
-        "address": n.address.to_string(),
+        "self": is_self,
+        "address": display_address,
+        "bind_addr": bind_addr_value,
+        "lan_ips": lan_ips,
+        "tailscale_ips": tailscale_ips,
         "api_port": n.api_port,
         "os": n.os,
         "arch": n.arch,
@@ -805,6 +849,42 @@ async fn set_node_trust(
     .into_response()
 }
 
+fn probe_error_rank(category: &str) -> u8 {
+    match category {
+        "auth_mismatch" => 4,
+        "connection_refused" => 3,
+        "connection_timed_out" => 2,
+        "invalid_response" => 1,
+        _ => 0,
+    }
+}
+
+async fn probe_peer_candidates(
+    state: &GatewayState,
+    allowed: Vec<SocketAddr>,
+    display_target: &str,
+) -> Result<(SocketAddr, Beacon), crate::control::swarm_broker::PeerProbeError> {
+    let mut best_err: Option<crate::control::swarm_broker::PeerProbeError> = None;
+    for candidate in allowed {
+        match state.node_client.fetch_identity_classified(candidate, display_target).await {
+            Ok(beacon) => return Ok((candidate, beacon)),
+            Err(err) => {
+                let replace = best_err
+                    .as_ref()
+                    .is_none_or(|prev| probe_error_rank(err.category) > probe_error_rank(prev.category));
+                if replace {
+                    best_err = Some(err);
+                }
+            }
+        }
+    }
+    Err(best_err.unwrap_or_else(|| crate::control::swarm_broker::PeerProbeError {
+        category: "unreachable",
+        status: 502,
+        message: format!("Could not reach {display_target}."),
+    }))
+}
+
 /// Manually add a peer by its gateway address (`host:port` or `ip:port`). The gateway calls
 /// `GET /api/node/identity` on the target to obtain its signed beacon, then
 /// registers it through the same discovery path used by UDP beacons. Trust is
@@ -834,10 +914,11 @@ async fn add_node(
     };
     let resolved = match parsed.resolve().await {
         Ok(addrs) => addrs,
-        Err(e) => {
-            return api_error(
+        Err(_) => {
+            return api_error_with_category(
                 StatusCode::BAD_GATEWAY,
-                format!("could not resolve peer '{address}': {e}"),
+                "dns_error",
+                format!("Could not resolve hostname '{address}' — check DNS or MagicDNS spelling."),
             )
         }
     };
@@ -846,33 +927,26 @@ async fn add_node(
         .filter(|sa| state.swarm.subnet_filter().allows_ip(sa.ip()))
         .collect();
     if allowed.is_empty() {
-        return api_error(
+        return api_error_with_category(
             StatusCode::FORBIDDEN,
-            "peer address is outside authorized local subnets",
+            "subnet_denied",
+            "Peer address is outside authorized local/Tailscale subnets.",
         );
     }
 
-    let mut chosen: Option<(SocketAddr, Beacon)> = None;
-    let mut last_err = String::new();
-    for candidate in allowed {
-        match state.node_client.identity_beacon(candidate).await {
-            Ok(beacon) => {
-                chosen = Some((candidate, beacon));
-                break;
-            }
-            Err(e) => {
-                last_err = e.to_string();
-            }
+    let (addr, beacon) = match probe_peer_candidates(&state, allowed, address).await {
+        Ok(res) => res,
+        Err(err) => {
+            let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_GATEWAY);
+            return api_error_with_category(status, err.category, err.message);
         }
-    }
-    let Some((addr, beacon)) = chosen else {
-        return api_error(
-            StatusCode::BAD_GATEWAY,
-            format!("could not reach peer at {address}: {last_err}"),
-        );
     };
     let Some(mut peer) = peer_from_verified_beacon(&beacon, addr.ip()) else {
-        return api_error(StatusCode::UNAUTHORIZED, "peer identity failed signature verification");
+        return api_error_with_category(
+            StatusCode::UNAUTHORIZED,
+            "auth_mismatch",
+            "Peer identity failed signature verification — verify pairing/trust.",
+        );
     };
     // The port we connected to is the gateway, even if the beacon names another one.
     peer.api_port = addr.port();
@@ -924,10 +998,11 @@ async fn add_node_endpoint(
     };
     let resolved = match parsed.resolve().await {
         Ok(addrs) => addrs,
-        Err(e) => {
-            return api_error(
+        Err(_) => {
+            return api_error_with_category(
                 StatusCode::BAD_GATEWAY,
-                format!("could not resolve endpoint '{address}': {e}"),
+                "dns_error",
+                format!("Could not resolve hostname '{address}' — check DNS or MagicDNS spelling."),
             )
         }
     };
@@ -936,27 +1011,25 @@ async fn add_node_endpoint(
         .filter(|sa| state.swarm.subnet_filter().allows_ip(sa.ip()))
         .collect();
     if allowed.is_empty() {
-        return api_error(StatusCode::FORBIDDEN, "endpoint address is outside authorized local subnets");
-    }
-    let mut chosen: Option<(SocketAddr, Beacon)> = None;
-    let mut last_err = String::new();
-    for candidate in allowed {
-        match state.node_client.identity_beacon(candidate).await {
-            Ok(beacon) => {
-                chosen = Some((candidate, beacon));
-                break;
-            }
-            Err(e) => last_err = e.to_string(),
-        }
-    }
-    let Some((addr, beacon)) = chosen else {
-        return api_error(
-            StatusCode::BAD_GATEWAY,
-            format!("could not reach endpoint {address}: {last_err}"),
+        return api_error_with_category(
+            StatusCode::FORBIDDEN,
+            "subnet_denied",
+            "Peer address is outside authorized local/Tailscale subnets.",
         );
+    }
+    let (addr, beacon) = match probe_peer_candidates(&state, allowed, address).await {
+        Ok(res) => res,
+        Err(err) => {
+            let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_GATEWAY);
+            return api_error_with_category(status, err.category, err.message);
+        }
     };
     let Some(verified) = peer_from_verified_beacon(&beacon, addr.ip()) else {
-        return api_error(StatusCode::UNAUTHORIZED, "endpoint identity failed signature verification");
+        return api_error_with_category(
+            StatusCode::UNAUTHORIZED,
+            "auth_mismatch",
+            "Peer identity failed signature verification — verify pairing/trust.",
+        );
     };
     if verified.node_id != id {
         return api_error(

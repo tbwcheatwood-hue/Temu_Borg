@@ -6,6 +6,7 @@ import { useWorkspace } from "../lib/store";
 import { useTelemetrySocket } from "../lib/telemetrySocket";
 import {
   addNode,
+  ApiError,
   connectNode,
   disconnectNode,
   formatGb,
@@ -87,10 +88,34 @@ function NodeRow({
         {node.link_quality?.rtt_ms != null ? ` (${node.link_quality.rtt_ms.toFixed(1)} ms)` : ""}
         {(node.endpoints?.length ?? 0) > 1 ? ` · ${node.endpoints?.length} paths` : ""}
       </div>
-      {node.address && node.address !== "0.0.0.0" && (
-        <div className="mt-1 text-[10px] text-muted truncate" title={node.node_id}>
+      {(node.self || (node.address && node.address !== "0.0.0.0")) && (
+        <div className="mt-1 text-[10px] text-muted break-words" title={node.node_id}>
           {node.hostname ? `${node.hostname} · ` : ""}
-          {node.address}:{node.api_port}
+          {node.self ? (
+            (node.lan_ips?.length ?? 0) > 0 || (node.tailscale_ips?.length ?? 0) > 0 ? (
+              <>
+                {node.lan_ips?.map((ip, i) => (
+                  <span key={`lan-${ip}`}>
+                    {i > 0 ? " · " : ""}
+                    LAN {ip}:{node.api_port}
+                  </span>
+                ))}
+                {node.tailscale_ips?.map((ip, i) => (
+                  <span key={`ts-${ip}`}>
+                    {(node.lan_ips?.length ?? 0) > 0 || i > 0 ? " · " : ""}
+                    Tailscale {ip}:{node.api_port}
+                  </span>
+                ))}
+              </>
+            ) : (
+              <>
+                {node.address}:{node.api_port}
+                {(node.address === "127.0.0.1" || node.address === "::1") && " (loopback only)"}
+              </>
+            )
+          ) : (
+            `${node.address}:${node.api_port}`
+          )}
         </div>
       )}
       {(node.cpu_cores || node.ram_total_bytes) && (
@@ -183,13 +208,23 @@ function NodeRow({
   );
 }
 
+const ADD_ERROR_LABELS: Record<string, string> = {
+  connection_refused: "Connection refused",
+  connection_timed_out: "Connection timed out",
+  auth_mismatch: "Auth / pairing mismatch",
+  dns_error: "DNS error",
+  subnet_denied: "Subnet blocked",
+  unreachable: "Peer unreachable",
+  invalid_response: "Invalid peer response",
+};
+
 export function NodeManagement() {
   const { activeActivity, setNodeGridVisible } = useWorkspace();
   const [nodes, setNodes] = useState<NodeInfo[] | null>(null);
   const [error, setError] = useState("");
   const [adding, setAdding] = useState(false);
   const [addAddress, setAddAddress] = useState("");
-  const [addError, setAddError] = useState("");
+  const [addError, setAddError] = useState<{ category?: string; message: string } | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
   const refreshInterval = useRef<number | null>(null);
 
@@ -247,14 +282,18 @@ export function NodeManagement() {
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
-    setAddError("");
+    setAddError(null);
     setAdding(true);
     try {
       await addNode(normalizePeerAddress(addAddress));
       setAddAddress("");
       await refresh();
     } catch (e) {
-      setAddError(e instanceof Error ? e.message : String(e));
+      if (e instanceof ApiError) {
+        setAddError({ category: e.category, message: e.message });
+      } else {
+        setAddError({ message: e instanceof Error ? e.message : String(e) });
+      }
     } finally {
       setAdding(false);
     }
@@ -304,7 +343,16 @@ export function NodeManagement() {
               {adding ? "adding…" : "add node"}
             </button>
           </form>
-          {addError && <div className="mt-1 text-xs text-accent">{addError}</div>}
+          {addError && (
+            <div className="mt-1.5 p-1.5 text-xs text-accent border border-accent/20 rounded bg-raised/40">
+              {addError.category && (
+                <span className="font-semibold mr-1.5">
+                  [{ADD_ERROR_LABELS[addError.category] ?? addError.category}]
+                </span>
+              )}
+              <span>{addError.message}</span>
+            </div>
+          )}
         </div>
         {nodes ? (
           nodes.length === 0 ? (

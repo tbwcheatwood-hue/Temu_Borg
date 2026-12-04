@@ -23,6 +23,83 @@ use tracing::{info, warn};
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Classified peer probe failure suitable for displaying in operator UI without raw HTTP client internals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerProbeError {
+    pub category: &'static str,
+    pub status: u16,
+    pub message: String,
+}
+
+fn error_chain_has_io_kind(err: &(dyn std::error::Error + 'static), kind: std::io::ErrorKind) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>()
+            && io_err.kind() == kind
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+/// Classify a transport/connect error into a concise operator-facing category and message.
+pub fn classify_connect_error(target: &str, err: &reqwest::Error) -> PeerProbeError {
+    let lower = err.to_string().to_ascii_lowercase();
+    if err.is_timeout()
+        || error_chain_has_io_kind(err, std::io::ErrorKind::TimedOut)
+        || lower.contains("timed out")
+    {
+        return PeerProbeError {
+            category: "connection_timed_out",
+            status: 504,
+            message: format!(
+                "Connection timed out reaching {target} — check firewall rules for port 8080, subnet/VLAN routing, or VPN route conflicts."
+            ),
+        };
+    }
+    if error_chain_has_io_kind(err, std::io::ErrorKind::ConnectionRefused)
+        || (err.is_connect() && lower.contains("connection refused"))
+        || lower.contains("connection refused")
+    {
+        return PeerProbeError {
+            category: "connection_refused",
+            status: 502,
+            message: format!(
+                "Connection refused by {target} — the lm-swarm daemon may not be running on that peer or is bound to 127.0.0.1 instead of 0.0.0.0."
+            ),
+        };
+    }
+    PeerProbeError {
+        category: "unreachable",
+        status: 502,
+        message: format!(
+            "Could not reach {target} — verify the host is online, on an allowed LAN/Tailscale network, and listening on the configured port."
+        ),
+    }
+}
+
+/// Classify a non-200 HTTP response returned during peer identity probing.
+pub fn classify_http_status(target: &str, status: u16) -> PeerProbeError {
+    if status == 401 || status == 403 {
+        return PeerProbeError {
+            category: "auth_mismatch",
+            status,
+            message: format!(
+                "Authentication rejected by {target} (HTTP {status}) — verify gateway/admin key or peer pairing/trust settings."
+            ),
+        };
+    }
+    PeerProbeError {
+        category: "unreachable",
+        status: 502,
+        message: format!(
+            "Peer {target} returned unexpected HTTP {status} on /api/node/identity — verify the target port is an lm-swarm daemon."
+        ),
+    }
+}
+
 /// A node's lifecycle state as reported by `GET /api/node/status`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NodeStatus {
@@ -223,6 +300,33 @@ impl NodeClient {
         Beacon::from_bytes(text.as_bytes()).map_err(|e| BrokerError::Unavailable(format!("bad identity payload: {e}")))
     }
 
+    /// Fetch a peer's signed beacon and classify any failure for operator-facing UI errors.
+    pub async fn fetch_identity_classified(
+        &self,
+        addr: SocketAddr,
+        display_target: &str,
+    ) -> Result<Beacon, PeerProbeError> {
+        let url = format!("http://{addr}/api/node/identity");
+        let response = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| classify_connect_error(display_target, &e))?;
+        let status = response.status().as_u16();
+        let text = response.text().await.map_err(|e| classify_connect_error(display_target, &e))?;
+        if status != 200 {
+            return Err(classify_http_status(display_target, status));
+        }
+        Beacon::from_bytes(text.as_bytes()).map_err(|_| PeerProbeError {
+            category: "invalid_response",
+            status: 502,
+            message: format!(
+                "Peer {display_target} returned an invalid /api/node/identity payload — verify it is running lm-swarm."
+            ),
+        })
+    }
+
     /// Fetch a peer's beacon as JSON. Callers that admit the peer must verify the signature.
     pub async fn identity(&self, addr: SocketAddr) -> Result<serde_json::Value, BrokerError> {
         let beacon = self.identity_beacon(addr).await?;
@@ -287,5 +391,82 @@ impl NodeClient {
             400..=499 => BrokerError::Rejected(message),
             _ => BrokerError::Unavailable(format!("HTTP {status}: {message}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn classify_http_status_handles_auth_and_unexpected_codes() {
+        let e401 = classify_http_status("peer.local:8080", 401);
+        assert_eq!(e401.category, "auth_mismatch");
+        assert_eq!(e401.status, 401);
+        assert!(e401.message.contains("Authentication rejected"));
+
+        let e403 = classify_http_status("peer.local:8080", 403);
+        assert_eq!(e403.category, "auth_mismatch");
+        assert_eq!(e403.status, 403);
+
+        let e500 = classify_http_status("peer.local:8080", 500);
+        assert_eq!(e500.category, "unreachable");
+        assert_eq!(e500.status, 502);
+        assert!(e500.message.contains("unexpected HTTP 500"));
+    }
+
+    #[tokio::test]
+    async fn fetch_identity_classified_reports_connection_refused_without_raw_reqwest() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let client = NodeClient::new(
+            SigningKey::from_bytes(&[2u8; 32]),
+            NodeId::from_bytes([1u8; 32]),
+            hex::encode([3u8; 32]),
+            Duration::from_secs(2),
+        );
+        let err = client
+            .fetch_identity_classified(closed_addr, "127.0.0.1:8080")
+            .await
+            .unwrap_err();
+        assert_eq!(err.category, "connection_refused");
+        assert_eq!(err.status, 502);
+        assert!(err.message.contains("127.0.0.1"));
+        assert!(!err.message.contains("error sending request for url"));
+    }
+
+    #[tokio::test]
+    async fn fetch_identity_classified_reports_auth_mismatch_on_401() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let client = NodeClient::new(
+            SigningKey::from_bytes(&[2u8; 32]),
+            NodeId::from_bytes([1u8; 32]),
+            hex::encode([3u8; 32]),
+            Duration::from_secs(2),
+        );
+        let err = client
+            .fetch_identity_classified(addr, "peer-a:8080")
+            .await
+            .unwrap_err();
+        assert_eq!(err.category, "auth_mismatch");
+        assert_eq!(err.status, 401);
+        assert!(err.message.contains("Authentication rejected"));
+        let _ = srv.await;
     }
 }
