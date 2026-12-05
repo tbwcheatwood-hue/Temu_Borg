@@ -20,6 +20,9 @@ import {
   ApiError,
   agentCompletion,
   chatCompletion,
+  checkpointDiff,
+  checkpointRevert,
+  fsRead,
   getApiKey,
   getContextBudget,
   health,
@@ -29,8 +32,10 @@ import {
   submitTask,
   cancelTask,
   type AgentEvent,
+  type CheckpointDiff,
   type ContextBudgetResponse,
   type DiffDecisionRecord,
+  type IdeMode,
   type ModelInfo,
   type ResponseTelemetry,
   type RunMode,
@@ -70,6 +75,74 @@ function vramPercent(used: number | null | undefined, total: number | null | und
   return `${Math.round((used / total) * 100)}%`;
 }
 export { vramPercent };
+type IdePlan = {
+  stack?: string;
+  create?: unknown;
+  modify?: unknown;
+  verify?: string;
+  steps?: unknown;
+};
+
+type TimelineStep = {
+  id: string;
+  label: string;
+  node: string;
+  ms?: number;
+  pending: boolean;
+};
+
+function asList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.map((item) => (typeof item === "string" ? item : JSON.stringify(item)));
+}
+
+function argText(value: unknown, key: string): string {
+  if (!value || typeof value !== "object") return "";
+  const raw = (value as Record<string, unknown>)[key];
+  return typeof raw === "string" ? raw : "";
+}
+
+function resultLabel(event: AgentEvent, args: unknown): string {
+  const name = event.name || "tool";
+  const mark = event.ok ? "PASS" : "FAIL";
+  if (name === "list_files") {
+    const n = (event.output || "").split("\n").filter((line) => line && line !== "(no files)" && line !== "[truncated]").length;
+    return `Listed ${n} files`;
+  }
+  if (name === "search_code") {
+    const n = (event.output || "").split("\n").filter(Boolean).length;
+    return `Searched code · ${n} hits`;
+  }
+  if (name === "read_file") return `Read ${argText(args, "path") || "file"}`;
+  if (name === "write_file" || name === "edit_file" || name === "delete_file") {
+    return `Edited ${argText(args, "path") || "file"}`;
+  }
+  if (name === "run_command") {
+    const cmd = argText(args, "cmd") || argText(args, "command") || "command";
+    return `Ran ${cmd} (${mark})`;
+  }
+  return `${name} (${mark})`;
+}
+
+function collapseEdits(steps: TimelineStep[]): TimelineStep[] {
+  const out: TimelineStep[] = [];
+  for (const step of steps) {
+    const prev = out[out.length - 1];
+    if (step.label.startsWith("Edited ") && prev?.label.startsWith("Edited ") && !step.pending && !prev.pending) {
+      const prevN = prev.label.includes(" files") ? Number(prev.label.match(/(\d+)/)?.[1] ?? 1) : 1;
+      out[out.length - 1] = {
+        ...prev,
+        label: `Edited ${prevN + 1} files`,
+        ms: (prev.ms ?? 0) + (step.ms ?? 0),
+        node: step.node || prev.node,
+      };
+    } else {
+      out.push(step);
+    }
+  }
+  return out;
+}
+
 function qrNames(...chunks: Array<string | null | undefined>): string[] {
   const found = new Set<string>();
   for (const chunk of chunks) {
@@ -116,6 +189,7 @@ export function AssistantPanel() {
     workspaceFiles,
     refreshWorkspaceFiles,
     openFile,
+    reloadOpenFile,
     pendingAssistantDraft,
     clearAssistantDraft,
   } = useWorkspace();
@@ -137,6 +211,15 @@ export function AssistantPanel() {
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [useTools, setUseTools] = useState(true);
   const [runMode, setRunMode] = useState<RunMode>("automatic");
+  const [ideMode, setIdeMode] = useState<IdeMode>("agent");
+  const [timeline, setTimeline] = useState<TimelineStep[]>([]);
+  const [timelineOpen, setTimelineOpen] = useState(true);
+  const [planCard, setPlanCard] = useState<IdePlan | null>(null);
+  const [review, setReview] = useState<CheckpointDiff | null>(null);
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [diffTab, setDiffTab] = useState("");
+  const [kept, setKept] = useState(false);
+  const [reverting, setReverting] = useState(false);
   const [stages, setStages] = useState<WorkflowView["nodes"]>([]);
   const [consensusLine, setConsensusLine] = useState("");
   const [protocol, setProtocol] = useState<"auto" | "native" | "assisted">("auto");
@@ -156,6 +239,10 @@ export function AssistantPanel() {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
+  const openFilesRef = useRef(openFiles);
+  openFilesRef.current = openFiles;
+  const nodeNameRef = useRef("");
+  const toolArgsRef = useRef<Map<string, unknown>>(new Map());
 
   const currentMeta = useCallback(
     (): ConversationMeta => ({ model, backend, protocol, runMode, tools: useTools }),
@@ -487,6 +574,118 @@ export function AssistantPanel() {
     }
   };
 
+  const noteIdeEvent = (event: AgentEvent, mode: IdeMode) => {
+    if (event.type === "telemetry" && event.node_name) nodeNameRef.current = event.node_name;
+    if (event.type === "tool_start" && event.id) toolArgsRef.current.set(event.id, event.arguments);
+    if (event.type === "file_changed" && event.path) {
+      const path = event.path;
+      void refreshWorkspaceFiles(true);
+      const existing = openFilesRef.current.find((file) => file.path === path);
+      if (!existing) openFile(path);
+      else {
+        void fsRead(path)
+          .then((body) => reloadOpenFile(path, body.content, true))
+          .catch(() => undefined);
+      }
+    }
+    if ((event.type === "checkpoint_created" || event.type === "turn_complete") && event.turn_id) {
+      const turnId = event.turn_id;
+      if (event.type === "turn_complete") {
+        void checkpointDiff(turnId)
+          .then((diff) => {
+            if (diff.files.length > 0) {
+              setReview(diff);
+              setDiffTab(diff.files[0]?.path ?? "");
+              setDiffOpen(false);
+              setKept(false);
+            }
+          })
+          .catch(() => undefined);
+      }
+    }
+    if (event.type === "plan_ready" && mode === "plan" && event.plan && typeof event.plan === "object") {
+      setPlanCard(event.plan as IdePlan);
+    }
+    if (event.type === "phase_change" && event.phase) {
+      const phase = event.phase;
+      const label = phase === "planning" ? "Planning" : phase === "editing" ? "Editing" : phase === "verifying" ? "Verifying" : phase === "fixing" ? "Fixing" : phase;
+      setTimeline((prev) => [
+        ...prev,
+        { id: `phase-${prev.length}-${phase}`, label, node: nodeNameRef.current, pending: false },
+      ]);
+    }
+    if (event.type === "tool_start") {
+      setTimeline((prev) => [
+        ...prev,
+        { id: event.id || `start-${prev.length}`, label: `Running ${event.name || "tool"}…`, node: nodeNameRef.current, pending: true },
+      ]);
+    }
+    if (event.type === "tool_result") {
+      const args = event.id ? toolArgsRef.current.get(event.id) : undefined;
+      const label = resultLabel(event, args);
+      setTimeline((prev) => {
+        const next = [...prev];
+        let idx = -1;
+        for (let i = next.length - 1; i >= 0; i -= 1) {
+          if (next[i].pending) {
+            idx = i;
+            break;
+          }
+        }
+        const step: TimelineStep = {
+          id: event.id || `result-${next.length}`,
+          label,
+          node: nodeNameRef.current,
+          ms: event.duration_ms,
+          pending: false,
+        };
+        if (idx >= 0) next[idx] = step;
+        else next.push(step);
+        return collapseEdits(next);
+      });
+    }
+    if (event.type === "verify_result") {
+      const mark = event.ok ? "PASS" : "FAIL";
+      setTimeline((prev) => [
+        ...prev,
+        {
+          id: `verify-${prev.length}`,
+          label: `Ran ${event.command || "verify"} (${mark})`,
+          node: nodeNameRef.current,
+          pending: false,
+        },
+      ]);
+    }
+    if (event.type === "checkpoint_created") {
+      setTimeline((prev) => [...prev, { id: `ckpt-${prev.length}`, label: "Checkpoint saved", node: nodeNameRef.current, pending: false }]);
+    }
+  };
+
+  const revertTurn = async () => {
+    if (!review || reverting) return;
+    setReverting(true);
+    try {
+      await checkpointRevert(review.turn_id);
+      setReview(null);
+      setDiffOpen(false);
+      await refreshWorkspaceFiles(true);
+      await Promise.all(
+        openFilesRef.current.map(async (file) => {
+          try {
+            const body = await fsRead(file.path);
+            reloadOpenFile(file.path, body.content, true);
+          } catch {
+            // The file was removed with the turn.
+          }
+        }),
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setReverting(false);
+    }
+  };
+
   const handleResolveApproval = async (approvalId: string, approved: boolean) => {
     await resolveAgentApproval(approvalId, sessionIdRef.current, approved);
     setToolCards((current) =>
@@ -654,14 +853,15 @@ export function AssistantPanel() {
     });
   };
 
-  const sendWithPrompt = async (overridePrompt?: string) => {
+  const sendWithPrompt = async (overridePrompt?: string, modeOverride?: IdeMode) => {
     const visiblePrompt = (overridePrompt ?? prompt).trim();
     if (!visiblePrompt || busy) return;
+    const mode = modeOverride ?? ideMode;
     const direct = runMode === "direct";
     const pool = backend === "ollama" ? ollamaModels.map((id) => ({ id, loaded: true, local: true })) : models;
     const chosen =
       model === AUTO_MODEL ? (pool.find((m) => m.loaded && m.local) ?? pool.find((m) => m.local))?.id : model;
-    if (direct && !chosen) {
+    if ((direct || useTools) && !chosen) {
       setError(backend === "ollama" ? "No Ollama model is listed." : "No model available. Wait for the model list to load.");
       return;
     }
@@ -716,6 +916,12 @@ export function AssistantPanel() {
     setStages([]);
     setConsensusLine("");
     setError("");
+    setTimeline([]);
+    setPlanCard(null);
+    setReview(null);
+    setKept(false);
+    toolArgsRef.current = new Map();
+    nodeNameRef.current = "";
     thinkStartRef.current = null;
     thinkDurationRef.current = null;
     stickToBottomRef.current = true;
@@ -728,7 +934,37 @@ export function AssistantPanel() {
     const images: string[] = [];
     let assistant = "";
     try {
-      if (!direct) {
+      if (useTools && chosen) {
+        await agentCompletion(
+          {
+            model: chosen,
+            messages: apiMessages,
+            protocol,
+            backend,
+            session_id: sessionIdRef.current,
+            mode,
+            max_steps: mode === "agent" ? 25 : 8,
+          },
+          (event) => {
+            applyAgentEvent(event, streamed, cardAcc, telemetryAcc);
+            noteIdeEvent(event, mode);
+            if (event.type === "tool_result") {
+              const status = event.ok ? "ok" : "error";
+              toolNotes.push(`${event.name || "tool"}: ${status} ${(event.output || "").slice(0, 400)}`);
+              if (event.preview) images.push(event.preview);
+            }
+            if (event.type === "text" && event.delta) {
+              assistant += event.delta;
+              updateThinkingTimers(assistant);
+            }
+            if (event.type === "done" && event.content) {
+              assistant = event.content;
+              updateThinkingTimers(assistant);
+            }
+          },
+          controller.signal,
+        );
+      } else if (!direct) {
         const id = crypto.randomUUID().replace(/-/g, "");
         orchId.current = id;
         const orchestratorPrompt = builtContext.contextBlock
@@ -771,30 +1007,7 @@ export function AssistantPanel() {
         }
         if (workflow.error) setError(workflow.error);
         setOutput(assistant);
-      } else if (!chosen) {
-        return;
-      } else if (useTools) {
-        await agentCompletion(
-          { model: chosen, messages: apiMessages, protocol, backend, session_id: sessionIdRef.current },
-          (event) => {
-            applyAgentEvent(event, streamed, cardAcc, telemetryAcc);
-            if (event.type === "tool_result") {
-              const status = event.ok ? "ok" : "error";
-              toolNotes.push(`${event.name || "tool"}: ${status} ${(event.output || "").slice(0, 400)}`);
-              if (event.preview) images.push(event.preview);
-            }
-            if (event.type === "text" && event.delta) {
-              assistant += event.delta;
-              updateThinkingTimers(assistant);
-            }
-            if (event.type === "done" && event.content) {
-              assistant = event.content;
-              updateThinkingTimers(assistant);
-            }
-          },
-          controller.signal,
-        );
-      } else {
+      } else if (chosen) {
         await chatCompletion(
           { model: chosen, messages: apiMessages, session_id: sessionIdRef.current },
           (t) => {
@@ -867,6 +1080,12 @@ export function AssistantPanel() {
   };
 
   const send = () => sendWithPrompt();
+
+  const approvePlan = () => {
+    setIdeMode("agent");
+    setPlanCard(null);
+    void sendWithPrompt("Approved. Execute the plan.", "agent");
+  };
 
   useEffect(() => {
     if (!pendingAssistantDraft) return;
@@ -1117,7 +1336,7 @@ export function AssistantPanel() {
           );
         })}
 
-        {(output || busy || toolCards.length > 0 || stages.length > 0) && (
+        {(output || busy || toolCards.length > 0 || stages.length > 0 || timeline.length > 0) && (
           <div className="rounded-md border border-border/80 bg-bg/50 px-2.5 py-2 space-y-2">
             <div className="text-[10px] uppercase tracking-wide text-muted">assistant</div>
             {stages.length > 0 && (
@@ -1127,6 +1346,29 @@ export function AssistantPanel() {
                     {st.role}: {st.state}
                   </span>
                 ))}
+              </div>
+            )}
+            {timeline.length > 0 && (
+              <div className="text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setTimelineOpen((open) => !open)}
+                  className="text-muted hover:text-foreground"
+                >
+                  {timelineOpen ? "▾" : "▸"} {timeline.length} steps
+                </button>
+                {timelineOpen && (
+                  <ol className="mt-1 space-y-0.5">
+                    {timeline.map((step) => (
+                      <li key={step.id} className="flex items-baseline justify-between gap-2">
+                        <span className="truncate">{step.label}</span>
+                        <span className="text-muted shrink-0">
+                          {[step.node, step.ms != null ? `${step.ms}ms` : ""].filter(Boolean).join(" · ")}
+                        </span>
+                      </li>
+                    ))}
+                  </ol>
+                )}
               </div>
             )}
             {consensusLine && <div className="text-[11px] text-accent">{consensusLine}</div>}
@@ -1164,6 +1406,62 @@ export function AssistantPanel() {
 
       {/* Composer */}
       <div className="relative border-t border-border bg-surface p-2.5 flex-shrink-0 space-y-2">
+        {planCard && (
+          <div className="rounded border border-accent/40 bg-raised/70 p-2 space-y-1.5 text-xs">
+            <div className="text-[10px] uppercase tracking-wide text-accent">Plan ready</div>
+            {planCard.stack && <div>Stack: {planCard.stack}</div>}
+            {planCard.verify && <div className="text-muted">Verify: {planCard.verify}</div>}
+            {asList(planCard.steps).length > 0 && (
+              <ol className="list-decimal pl-4 space-y-0.5">
+                {asList(planCard.steps).map((step, index) => (
+                  <li key={`${index}-${step}`}>{step}</li>
+                ))}
+              </ol>
+            )}
+            {asList(planCard.create).length > 0 && <div className="text-muted">Create: {asList(planCard.create).join(", ")}</div>}
+            {asList(planCard.modify).length > 0 && <div className="text-muted">Modify: {asList(planCard.modify).join(", ")}</div>}
+            <button type="button" disabled={busy} onClick={approvePlan} className="btn btn-primary px-2 py-1 text-[11px]">
+              Approve & Execute (Switch to Agent)
+            </button>
+          </div>
+        )}
+        {review && !kept && (
+          <div className="rounded border border-border bg-raised/80 px-2 py-1.5 space-y-1">
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span>
+                {review.files.length} files changed (+{review.added} / -{review.removed})
+              </span>
+              <button type="button" onClick={() => setDiffOpen((open) => !open)} className="btn px-1.5 py-0.5 text-[10px]">
+                View Diffs
+              </button>
+              <button type="button" onClick={() => setKept(true)} className="btn px-1.5 py-0.5 text-[10px]">
+                Keep All
+              </button>
+              <button type="button" onClick={() => void revertTurn()} disabled={reverting} className="btn px-1.5 py-0.5 text-[10px]">
+                {reverting ? "Reverting…" : "Revert Turn"}
+              </button>
+            </div>
+            {diffOpen && (
+              <div>
+                <div className="flex gap-1 overflow-x-auto">
+                  {review.files.map((file) => (
+                    <button
+                      key={file.path}
+                      type="button"
+                      onClick={() => setDiffTab(file.path)}
+                      className={`pill px-1.5 py-0.5 text-[10px] shrink-0 ${diffTab === file.path ? "text-foreground border-accent" : "text-muted"}`}
+                    >
+                      {file.path} (+{file.added}/-{file.removed})
+                    </button>
+                  ))}
+                </div>
+                <pre className="mt-1 max-h-48 overflow-auto rounded bg-bg/80 p-2 text-[10px] font-mono whitespace-pre-wrap text-foreground">
+                  {review.files.find((file) => file.path === diffTab)?.diff || review.files[0]?.diff}
+                </pre>
+              </div>
+            )}
+          </div>
+        )}
         {atTrigger && (
           <ContextAutocomplete
             query={atTrigger.query}
@@ -1282,6 +1580,23 @@ export function AssistantPanel() {
             await chats.compact(chats.active.id, model === AUTO_MODEL ? undefined : model);
           }}
         />
+        <div className="flex items-center justify-between gap-2">
+          <div role="group" aria-label="IDE mode" className="inline-flex overflow-hidden rounded border border-border">
+            {(["ask", "plan", "agent"] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                aria-pressed={ideMode === mode}
+                onClick={() => setIdeMode(mode)}
+                className={`px-2 py-0.5 text-[10px] capitalize ${
+                  ideMode === mode ? "bg-accent/20 text-foreground" : "text-muted hover:text-foreground"
+                }`}
+              >
+                {mode}
+              </button>
+            ))}
+          </div>
+        </div>
         <div className="flex gap-1.5 items-end">
           <textarea
             ref={promptRef}
@@ -1310,7 +1625,7 @@ export function AssistantPanel() {
           />
           <div className="flex flex-col gap-1">
             <button onClick={send} disabled={busy || !prompt.trim()} className="btn btn-primary px-3 py-1.5 text-xs">
-              {busy ? (runMode === "direct" ? "streaming…" : "working…") : "send"}
+              {busy ? (useTools || runMode === "direct" ? "streaming…" : "working…") : "send"}
             </button>
             {busy && (
               <button type="button" onClick={stop} className="btn px-3 py-1 text-xs">

@@ -471,6 +471,8 @@ export interface ChatRequest {
   max_tokens?: number;
 }
 
+export type IdeMode = "ask" | "plan" | "agent";
+
 export interface AgentRequest {
   model: string;
   messages: ChatMessage[];
@@ -480,6 +482,9 @@ export interface AgentRequest {
   session_id?: string;
   temperature?: number;
   max_tokens?: number;
+  mode?: IdeMode | "legacy";
+  max_steps?: number;
+  diff_review?: boolean;
 }
 
 export interface AgentEvent {
@@ -520,6 +525,42 @@ export interface AgentEvent {
   total_duration_ms?: number;
   tool_duration_ms?: number;
   final_sample?: boolean;
+  phase?: string;
+  plan?: unknown;
+  path?: string;
+  turn_id?: string;
+  command?: string;
+  exit_code?: number;
+}
+
+export interface CheckpointFileDiff {
+  path: string;
+  added: number;
+  removed: number;
+  diff: string;
+}
+
+export interface CheckpointDiff {
+  turn_id: string;
+  files: CheckpointFileDiff[];
+  added: number;
+  removed: number;
+  tree?: string | null;
+}
+
+export async function checkpointDiff(turnId: string): Promise<CheckpointDiff> {
+  const body = await (
+    await request(`/api/ide/checkpoints/${encodeURIComponent(turnId)}/diff`, {}, "admin")
+  ).json();
+  return body as CheckpointDiff;
+}
+
+export async function checkpointRevert(turnId: string): Promise<void> {
+  await request(
+    `/api/ide/checkpoints/${encodeURIComponent(turnId)}/revert`,
+    { method: "POST" },
+    "admin",
+  );
 }
 
 export async function resolveAgentApproval(
