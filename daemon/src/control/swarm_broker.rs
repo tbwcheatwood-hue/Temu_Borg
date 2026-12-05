@@ -21,7 +21,8 @@ use std::time::Duration;
 use tracing::{info, warn};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const TCP_KEEPALIVE: Duration = Duration::from_secs(15);
 
 /// Classified peer probe failure suitable for displaying in operator UI without raw HTTP client internals.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,11 +215,13 @@ impl NodeClient {
         Self {
             client: Client::builder()
                 .connect_timeout(CONNECT_TIMEOUT)
+                .tcp_keepalive(TCP_KEEPALIVE)
                 .timeout(CALL_TIMEOUT)
                 .build()
                 .expect("building node client"),
             lifecycle_client: Client::builder()
                 .connect_timeout(CONNECT_TIMEOUT)
+                .tcp_keepalive(TCP_KEEPALIVE)
                 .timeout(load_timeout + Duration::from_secs(15))
                 .build()
                 .expect("building node lifecycle client"),

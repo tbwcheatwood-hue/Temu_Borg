@@ -97,7 +97,9 @@ impl Orchestrator {
         }
     }
 
-    /// Update the per-node network circuit breaker from peer availability state.
+    /// Update the per-node network circuit breaker.
+    /// `unavailable` is true only after three missed heartbeats. One clean
+    /// check closes the breaker, including a half-open trial.
     pub fn observe_peer_network(&self, node_id: &str, unavailable: bool, reason: &str) {
         let mut inner = self.inner.lock().expect("orchestrator");
         let key = format!("node:{node_id}");

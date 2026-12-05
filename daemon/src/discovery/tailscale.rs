@@ -30,7 +30,8 @@ use tracing::{debug, info};
 /// Timeout for `tailscale status --json` subprocess execution.
 const STATUS_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 /// TCP connect timeout when probing candidate Tailscale peers.
-const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const PROBE_TCP_KEEPALIVE: Duration = Duration::from_secs(15);
 /// Total HTTP request timeout when fetching `/api/node/identity`.
 const PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum concurrent HTTP identity probes per poll cycle.
@@ -361,6 +362,7 @@ pub async fn discover_tailscale_peers_once(
     let total_candidates = candidates.len();
     let Ok(client) = reqwest::Client::builder()
         .connect_timeout(PROBE_CONNECT_TIMEOUT)
+        .tcp_keepalive(PROBE_TCP_KEEPALIVE)
         .timeout(PROBE_TOTAL_TIMEOUT)
         .build()
     else {
@@ -489,6 +491,7 @@ pub async fn run_tailscale_supervisor(
 ) {
     let Ok(client) = reqwest::Client::builder()
         .connect_timeout(PROBE_CONNECT_TIMEOUT)
+        .tcp_keepalive(PROBE_TCP_KEEPALIVE)
         .timeout(PROBE_TOTAL_TIMEOUT)
         .build()
     else {
@@ -784,6 +787,7 @@ mod tests {
 
         let client = reqwest::Client::builder()
             .connect_timeout(PROBE_CONNECT_TIMEOUT)
+        .tcp_keepalive(PROBE_TCP_KEEPALIVE)
             .timeout(PROBE_TOTAL_TIMEOUT)
             .build()
             .unwrap();
