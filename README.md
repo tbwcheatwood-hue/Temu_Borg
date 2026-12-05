@@ -236,7 +236,8 @@ stages:
 ![Continuous Link Quality Monitoring and Peer Availability Lifecycle](docs/images/link-quality-lifecycle.svg)
 
 - **Discovery Protocols**: Tailscale CLI + CGNAT probing (`discovery/tailscale.rs`), UDP directed subnet broadcast + IPv4/IPv6 multicast (`discovery/beacon.rs`), mDNS `_lm-swarm._tcp.local.` (`discovery/mdns.rs`), manual MagicDNS/IP seeds, and optional `/proc/net/arp` diagnostics.
-- **One Logical `NodeId`, Many Paths**: Discovering the same machine over Tailscale, Ethernet, Wi-Fi, IPv4, and IPv6 attaches multiple `PeerEndpoint`s under one `NodeId` (`MAX_PEERS = 256`, `MAX_ENDPOINTS_PER_PEER = 8`) persisted in SQLite (`peer_endpoints`).
+- **One Logical `NodeId`, Many Paths**: Discovering the same machine over Tailscale, Ethernet, Wi-Fi, IPv4, and IPv6 attaches multiple `PeerEndpoint`s under one `NodeId` (`MAX_PEERS = 256`, `MAX_ENDPOINTS_PER_PEER = 8`) persisted in SQLite (`peer_endpoints`). The live route prefers the lowest-RTT healthy path and moves to a saved backup address when the primary stops answering.
+- **Restart and reconnect**: Discovered and manually added peers, including LAN, Tailscale, and MagicDNS addresses, are reloaded from SQLite after a reboot. A dropped peer stays on its card as `reconnecting` and is probed on a jittered backoff (`1s`, `2s`, `5s`, `15s`, then `30s`). Three missed heartbeats are required before that change. Inter-node HTTP uses a 3s connect timeout, a 15s TCP keepalive, and a long idle timeout so a slow prefill is not treated as a disconnect. A request that fails before the first token is tried on the next healthy node; bytes already streamed to the client are not replayed.
 - **32-Sample `EndpointQualityTracker`**: Measures real median/min/max RTT, jitter, packet loss, TCP connect latency, and 1 MiB `/api/node/probe` throughput (`Mbps`), driving hysteresis path switching (`15s` cooldown, `0.12` margin) and TCP connect-phase-only failover.
 
 ---
@@ -257,7 +258,7 @@ cd frontend && npm install && npm run build && cd ..
 
 ### 2. Install & Run on Ubuntu Linux
 
-`services/install.sh` defaults to `0.0.0.0:8080` (`allow_plaintext_lan = true`), merges `--seed` peers and API keys cleanly, opens TCP `8080` for `tailscale0` + local LAN (`ufw` / `firewalld`), and starts `lm-swarm.service`:
+`services/install.sh` defaults to `0.0.0.0:8080` (`allow_plaintext_lan = true`), merges `--seed` peers and API keys cleanly, opens TCP `8080` for `tailscale0` + local LAN (`ufw` / `firewalld`), and starts `lm-swarm.service`. The unit waits for `network-online.target` and `tailscaled.service`, then uses `Restart=always`, `RestartSec=3`, and no start-rate limit:
 
 ```bash
 # Recommended on desktop/workstation rigs: systemd --user service (sees user's `lms` CLI & LM Studio)
@@ -280,7 +281,7 @@ services/install.sh --build
 
 ### 3. Install & Run on Windows 11
 
-Requires `lm-swarm.exe` built natively on Windows (`cargo build --release`) and [WinSW](https://github.com/winsw/winsw/releases) (`winsw.exe`) placed beside `services/windows/install-lm-swarm.ps1`:
+Requires `lm-swarm.exe` built natively on Windows (`cargo build --release`) and [WinSW](https://github.com/winsw/winsw/releases) (`winsw.exe`) placed beside `services/windows/install-lm-swarm.ps1`. The installer sets delayed auto-start and restarts the service 3 seconds after a crash. `-DisableNicPowerSave` turns off sleep on active physical adapters:
 
 ```powershell
 # Elevated PowerShell: opens Windows Defender Firewall for Tailscale (100.64.0.0/10) + LocalSubnet
