@@ -12,6 +12,7 @@ pub mod harness;
 pub mod infer;
 pub mod prompt;
 pub mod qr;
+pub mod repo_map;
 pub mod registry;
 pub mod sandbox;
 pub mod schema;

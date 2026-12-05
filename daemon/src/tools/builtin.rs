@@ -158,13 +158,25 @@ pub async fn run(kind: Builtin, id: &str, args: &Value, policy: &SandboxPolicy) 
             Err(e) => Err(e),
         },
         Builtin::WriteFile => match (arg(args, "path"), arg(args, "content")) {
-            (Ok(path), Ok(content)) => sandbox::write_file(&policy.root, path, content, policy.max_write),
+            (Ok(path), Ok(content)) => match sandbox::write_file(&policy.root, path, content, policy.max_write) {
+                Ok(wrote) => {
+                    super::repo_map::note_change(&policy.root, path);
+                    Ok(wrote)
+                }
+                Err(err) => Err(err),
+            },
             (Err(e), _) | (_, Err(e)) => Err(e),
         },
         Builtin::EditFile => match arg(args, "path") {
             Ok(path) => match opt_str(args, "search_block").or_else(|| opt_str(args, "old")) {
                 Some(search) => match args.get("replace_block").or_else(|| args.get("new")).and_then(|v| v.as_str()) {
-                    Some(replace) => super::workspace::edit_block(&policy.root, path, search, replace, policy.max_write),
+                    Some(replace) => match super::workspace::edit_block(&policy.root, path, search, replace, policy.max_write) {
+                        Ok(edited) => {
+                            super::repo_map::note_change(&policy.root, path);
+                            Ok(edited)
+                        }
+                        Err(err) => Err(err),
+                    },
                     None => Err("argument `replace_block` (or `new`) must be a string".into()),
                 },
                 None => Err("argument `search_block` (or `old`) must be a non-empty string".into()),
@@ -172,7 +184,13 @@ pub async fn run(kind: Builtin, id: &str, args: &Value, policy: &SandboxPolicy) 
             Err(e) => Err(e),
         },
         Builtin::DeleteFile => match arg(args, "path") {
-            Ok(path) => super::workspace::delete_file(&policy.root, path),
+            Ok(path) => match super::workspace::delete_file(&policy.root, path) {
+                Ok(deleted) => {
+                    super::repo_map::note_change(&policy.root, path);
+                    Ok(deleted)
+                }
+                Err(err) => Err(err),
+            },
             Err(e) => Err(e),
         },
         Builtin::RunCommand => match opt_str(args, "cmd").or_else(|| opt_str(args, "command")) {

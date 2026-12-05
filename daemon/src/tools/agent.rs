@@ -212,7 +212,7 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
     let definitions = service.agent_definitions();
     let schemas: Vec<Value> = definitions.iter().map(openai_tool).collect();
     let mut messages = request.messages.clone();
-    install_guidance(&mut messages, protocol, &schemas);
+    install_guidance(&mut messages, protocol, &schemas, &request.workspace);
 
     let policy = service.policy_for(&request.workspace);
     let limits = service.limits();
@@ -245,6 +245,7 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
         if events.is_closed() {
             return;
         }
+        messages = super::assemble::prune_messages(&messages, 6, 24_000);
         if orchestrator.delegate(turn).is_err() {
             let message = format!("stopped: turn limit {} reached", limits.max_turns);
             let _ = events.send(AgentEvent::Error { message: message.clone() }).await;
@@ -328,7 +329,7 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
                             messages.push(json!({"role":"user","content": "That reply did not call a tool. Call one tool with the tool API. Do not describe the command in prose."}));
                         } else {
                             protocol = Protocol::Assisted;
-                            install_guidance(&mut messages, protocol, &schemas);
+                            install_guidance(&mut messages, protocol, &schemas, &request.workspace);
                             messages.push(json!({"role":"user","content": NUDGE}));
                         }
                         let _ = events
@@ -1155,11 +1156,16 @@ fn native_assistant(content: &str, calls: &[ToolCall]) -> Value {
     })
 }
 
-fn install_guidance(messages: &mut Vec<Value>, protocol: Protocol, schemas: &[Value]) {
-    let guidance = match protocol {
+fn install_guidance(messages: &mut Vec<Value>, protocol: Protocol, schemas: &[Value], workspace: &Path) {
+    let mut guidance = match protocol {
         Protocol::Native => prompt::native_instructions().to_string(),
         Protocol::Assisted => prompt::assisted_instructions(schemas),
     };
+    let map = super::repo_map::compact(workspace, 1800);
+    if !map.is_empty() && !guidance.contains("REPO MAP:") {
+        guidance.push_str("\n\nREPO MAP:\n");
+        guidance.push_str(&map);
+    }
     if let Some(first) = messages.first_mut()
         && first.get("role").and_then(|v| v.as_str()) == Some("system")
     {
