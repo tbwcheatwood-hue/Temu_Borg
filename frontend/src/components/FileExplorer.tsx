@@ -10,6 +10,7 @@ import {
   fsList,
   fsMkdir,
   fsRename,
+  fsGit,
   fsSearch,
   type FsEntry,
   type FsSearchHit,
@@ -56,6 +57,8 @@ export function FileExplorer() {
     renameOpenPaths,
     setTerminalCollapsed,
     dispatchTerminalAction,
+    agentTouched,
+    queueChatAttachment,
   } = useWorkspace();
   const [path, setPath] = useState("");
   const [entries, setEntries] = useState<FsEntry[]>([]);
@@ -74,6 +77,7 @@ export function FileExplorer() {
   const [searchError, setSearchError] = useState("");
   const [searching, setSearching] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
+  const [gitStatus, setGitStatus] = useState<Map<string, string>>(new Map());
   const scrollerRef = useRef<HTMLDivElement>(null);
   const openDirsRef = useRef(openDirs);
   openDirsRef.current = openDirs;
@@ -107,6 +111,12 @@ export function FileExplorer() {
         }
       }
       setTree(next);
+      try {
+        const git = await fsGit();
+        setGitStatus(new Map(git.files.map((file) => [file.path, file.status])));
+      } catch {
+        setGitStatus(new Map());
+      }
     } catch {
       setEntries([]);
     }
@@ -123,7 +133,11 @@ export function FileExplorer() {
   useTelemetrySocket((data) => {
     try {
       const frame = JSON.parse(data) as { type?: string };
-      if (frame.type === "fs_changed") void refreshTree();
+      if (frame.type === "fs_changed") {
+        const git = (frame as { git?: { path: string; status: string }[] }).git;
+        if (Array.isArray(git)) setGitStatus(new Map(git.map((file) => [file.path, file.status])));
+        void refreshTree();
+      }
     } catch {
       // hardware samples are ignored here
     }
@@ -395,6 +409,7 @@ export function FileExplorer() {
           <MenuButton label="Delete" onClick={() => { setMenu(null); void removeEntry(menu.path, menu.entry); }} />
           <MenuButton label="Copy Relative Path" onClick={() => { void navigator.clipboard.writeText(menu.path); pushToast({ tone: "success", title: "Copied relative path" }); setMenu(null); }} />
           <MenuButton label="Reveal in Terminal" onClick={() => { revealInTerminal(menu.path, menu.entry); setMenu(null); }} />
+          <MenuButton label="Add to Chat" onClick={() => { queueChatAttachment({ kind: menu.entry.type === "dir" ? "folder" : "file", path: menu.path, name: menu.entry.name }); setMenu(null); }} />
         </div>
       )}
     </div>
@@ -411,7 +426,7 @@ export function FileExplorer() {
           <div
             data-path={full}
             style={{ paddingLeft: `${depth * 12 + 4}px` }}
-            className={`group flex items-center gap-1 pr-1 py-0.5 rounded text-xs select-none ${selected === full ? "bg-elevated" : "hover:bg-elevated/60"} ${dropTarget === full ? "ring-1 ring-accent" : ""} ${entry.ignored ? "opacity-45" : ""}`}
+            className={`group flex items-center gap-1 pr-1 py-0.5 rounded text-xs select-none ${agentTouched.includes(full) ? "bg-accent/15" : selected === full ? "bg-elevated" : "hover:bg-elevated/60"} ${dropTarget === full ? "ring-1 ring-accent" : ""} ${entry.ignored ? "opacity-45" : ""} ${gitStatus.get(full) === "D" ? "line-through" : ""}`}
             draggable
             onDragStart={(event) => {
               event.dataTransfer.setData("text/plain", full);
@@ -458,7 +473,22 @@ export function FileExplorer() {
             >
               <span className="text-[10px] text-muted w-3 shrink-0">{entry.type === "dir" ? (expanded ? "▾" : "▸") : ""}</span>
               <span className={`w-7 shrink-0 text-[8px] font-semibold tracking-wide ${icon.className}`}>{icon.label}</span>
-              <span className={`truncate ${entry.type === "dir" ? "text-foreground font-medium" : "text-foreground"}`} title={full}>{entry.name}</span>
+              <span className={`truncate ${statusClass(gitStatus.get(full))} ${entry.type === "dir" ? "font-medium" : ""}`} title={full}>{entry.name}</span>
+              {entry.type === "dir" && directoryDirty(full, gitStatus) && <span className="h-1.5 w-1.5 rounded-full bg-amber-300 shrink-0" title="modified inside" />}
+              {entry.type !== "dir" && gitStatus.get(full) && (
+                <span className={`text-[9px] font-semibold shrink-0 ${statusClass(gitStatus.get(full))}`}>{gitStatus.get(full)}</span>
+              )}
+            </button>
+            <button
+              type="button"
+              title="Add to Chat"
+              className="opacity-0 group-hover:opacity-100 px-1 text-[11px] text-muted hover:text-accent shrink-0"
+              onClick={(event) => {
+                event.stopPropagation();
+                queueChatAttachment({ kind: entry.type === "dir" ? "folder" : "file", path: full, name: entry.name });
+              }}
+            >
+              +
             </button>
           </div>
           {creating?.kind === "rename" && creating.path === full && (
@@ -478,6 +508,20 @@ export function FileExplorer() {
     }
     return rows;
   }
+}
+
+function statusClass(status: string | undefined): string {
+  if (status === "M" || status === "R") return "text-amber-200";
+  if (status === "U" || status === "A") return "text-emerald-200";
+  if (status === "D") return "text-red-300";
+  return "text-foreground";
+}
+
+function directoryDirty(dir: string, git: Map<string, string>): boolean {
+  for (const path of git.keys()) {
+    if (path === dir || path.startsWith(`${dir}/`)) return true;
+  }
+  return false;
 }
 
 function findEntry(entries: FsEntry[], tree: Map<string, FsEntry[]>, path: string): FsEntry | null {

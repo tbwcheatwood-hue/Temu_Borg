@@ -40,6 +40,13 @@ export interface TerminalCommandAction {
   cwd?: string;
 }
 
+export interface ChatAttachmentRequest {
+  id: string;
+  kind: "file" | "folder";
+  path: string;
+  name: string;
+}
+
 export interface PipelineLaunchRequest {
   id: string;
   prompt?: string;
@@ -229,6 +236,12 @@ interface WorkspaceState {
   explorerView: "files" | "search";
   setExplorerView: (view: "files" | "search") => void;
   requestExplorerSearch: () => void;
+  agentTouched: string[];
+  noteAgentTouch: (path: string) => void;
+  clearAgentTouched: () => void;
+  pendingChatAttachment: ChatAttachmentRequest | null;
+  queueChatAttachment: (attachment: Omit<ChatAttachmentRequest, "id">) => void;
+  clearChatAttachment: () => void;
   centerView: CenterView;
   setCenterView: (v: CenterView) => void;
   nodeGridVisible: boolean;
@@ -342,6 +355,17 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     setActiveActivity("explorer");
     setExplorerView("search");
   }, []);
+  const [agentTouched, setAgentTouched] = useState<string[]>([]);
+  const noteAgentTouch = useCallback((path: string) => {
+    setAgentTouched((prev) => (prev.includes(path) ? prev : [...prev, path]));
+  }, []);
+  const clearAgentTouched = useCallback(() => setAgentTouched([]), []);
+  const [pendingChatAttachment, setPendingChatAttachment] = useState<ChatAttachmentRequest | null>(null);
+  const queueChatAttachment = useCallback((attachment: Omit<ChatAttachmentRequest, "id">) => {
+    setAssistantVisible(true);
+    setPendingChatAttachment({ ...attachment, id: crypto.randomUUID() });
+  }, []);
+  const clearChatAttachment = useCallback(() => setPendingChatAttachment(null), []);
   const [centerView, setCenterView] = useState<CenterView>("editor");
   const [nodeGridVisible, setNodeGridVisible] = useState(true);
   const [pendingEditorJump, setPendingEditorJump] = useState<PendingEditorJump | null>(null);
@@ -869,6 +893,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       explorerView,
       setExplorerView,
       requestExplorerSearch,
+      agentTouched,
+      noteAgentTouch,
+      clearAgentTouched,
+      pendingChatAttachment,
+      queueChatAttachment,
+      clearChatAttachment,
       centerView,
       setCenterView,
       nodeGridVisible,
@@ -943,6 +973,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       activeActivity,
       explorerView,
       requestExplorerSearch,
+      agentTouched,
+      pendingChatAttachment,
       centerView,
       nodeGridVisible,
     ],

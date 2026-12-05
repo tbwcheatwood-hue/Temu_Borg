@@ -192,6 +192,10 @@ export function AssistantPanel() {
     reloadOpenFile,
     pendingAssistantDraft,
     clearAssistantDraft,
+    pendingChatAttachment,
+    clearChatAttachment,
+    noteAgentTouch,
+    clearAgentTouched,
   } = useWorkspace();
   const [apiKey] = useState(getApiKey);
   const [models, setModels] = useState<ModelInfo[]>([]);
@@ -579,6 +583,7 @@ export function AssistantPanel() {
     if (event.type === "tool_start" && event.id) toolArgsRef.current.set(event.id, event.arguments);
     if (event.type === "file_changed" && event.path) {
       const path = event.path;
+      noteAgentTouch(path);
       void refreshWorkspaceFiles(true);
       const existing = openFilesRef.current.find((file) => file.path === path);
       if (!existing) openFile(path);
@@ -776,6 +781,8 @@ export function AssistantPanel() {
         ) {
           return prev;
         }
+      } else if (next.kind === "folder") {
+        if (prev.some((item) => item.kind === "folder" && item.path === next.path)) return prev;
       } else if (next.kind === "terminal") {
         const filtered = prev.filter((item) => !(item.kind === "terminal" && item.sessionId === next.sessionId));
         return [...filtered, next];
@@ -856,6 +863,7 @@ export function AssistantPanel() {
   const sendWithPrompt = async (overridePrompt?: string, modeOverride?: IdeMode) => {
     const visiblePrompt = (overridePrompt ?? prompt).trim();
     if (!visiblePrompt || busy) return;
+    clearAgentTouched();
     const mode = modeOverride ?? ideMode;
     const direct = runMode === "direct";
     const pool = backend === "ollama" ? ollamaModels.map((id) => ({ id, loaded: true, local: true })) : models;
@@ -1100,6 +1108,13 @@ export function AssistantPanel() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingAssistantDraft]);
+
+  useEffect(() => {
+    if (!pendingChatAttachment) return;
+    const item = pendingChatAttachment;
+    clearChatAttachment();
+    addAttachment({ id: item.id, kind: item.kind, path: item.path, name: item.name });
+  }, [pendingChatAttachment, clearChatAttachment]);
 
   const stop = () => {
     const id = orchId.current;

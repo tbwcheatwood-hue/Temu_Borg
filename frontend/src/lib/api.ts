@@ -392,7 +392,7 @@ export function telemetryUrl(): string {
 }
 
 export interface ContextAttachmentSummary {
-  kind: "file" | "active" | "selection" | "terminal";
+  kind: "file" | "active" | "selection" | "terminal" | "folder";
   label: string;
   path?: string;
   lineRange?: string;
@@ -924,6 +924,16 @@ export async function fsSearch(
   if (includeIgnored) params.set("include_ignored", "true");
   const body = await (await request(`/api/fs/search?${params.toString()}`, {}, "admin")).json();
   return body as { matches: FsSearchHit[]; truncated: boolean };
+}
+
+export interface FsGitFile {
+  path: string;
+  status: string;
+}
+
+export async function fsGit(): Promise<{ files: FsGitFile[] }> {
+  const body = await (await request("/api/fs/git", {}, "admin")).json();
+  return body as { files: FsGitFile[] };
 }
 
 export async function fsDelete(path: string, recursive = false): Promise<{ ok: boolean; message: string }> {

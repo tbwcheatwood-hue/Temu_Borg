@@ -1,4 +1,4 @@
-import { fsRead, type ContextAttachmentSummary } from "./api";
+import { fsList, fsRead, type ContextAttachmentSummary } from "./api";
 import type {
   EditorSelection,
   OpenFile,
@@ -6,7 +6,7 @@ import type {
   WorkspaceFileEntry,
 } from "./store";
 
-export type ContextKind = "file" | "active" | "selection" | "terminal";
+export type ContextKind = "file" | "active" | "selection" | "terminal" | "folder";
 export type { ContextAttachmentSummary };
 
 export interface FileContextAttachment {
@@ -27,6 +27,13 @@ export interface SelectionContextAttachment {
   text: string;
 }
 
+export interface FolderContextAttachment {
+  id: string;
+  kind: "folder";
+  path: string;
+  name: string;
+}
+
 export interface TerminalContextAttachment {
   id: string;
   kind: "terminal";
@@ -40,6 +47,7 @@ export interface TerminalContextAttachment {
 
 export type ContextAttachment =
   | FileContextAttachment
+  | FolderContextAttachment
   | SelectionContextAttachment
   | TerminalContextAttachment;
 
@@ -184,6 +192,20 @@ export async function buildContextPayload(
         truncated,
         charCount: text.length,
       });
+    } else if (att.kind === "folder") {
+      try {
+        const listed = await fsList(att.path || ".");
+        const raw = listed.entries.map((entry) => `${entry.type}\t${entry.name}`).join("\n");
+        const { text, truncated } = truncateDeterministic(raw, itemLimit);
+        remaining = Math.max(0, remaining - text.length);
+        blocks.push(`<folder path="${escapeAttr(att.path)}"${truncated ? ' truncated="true"' : ""}>\n${text}\n</folder>`);
+        summaries.push({ kind: "folder", label: att.name, path: att.path, truncated, charCount: text.length });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        warnings.push(`Could not list ${att.path}: ${message}`);
+        blocks.push(`<folder path="${escapeAttr(att.path)}" status="unavailable">${escapeAttr(message)}</folder>`);
+        summaries.push({ kind: "folder", label: att.name, path: att.path, error: message, charCount: 0 });
+      }
     } else if (att.kind === "selection") {
       const current =
         activeSelection && activeSelection.filePath === att.path && activeSelection.hasSelection
