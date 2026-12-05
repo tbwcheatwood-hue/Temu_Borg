@@ -722,6 +722,23 @@ export async function listOllamaModels(): Promise<string[]> {
 }
 
 /** Integrated IDE filesystem API (admin key). All paths are relative to the IDE workspace. */
+let activeFsNode = "";
+
+/** Empty selects this daemon. Any other id proxies `/api/nodes/:id/ide/fs`. */
+export function setActiveFsNode(nodeId: string | null) {
+  activeFsNode = nodeId?.trim() || "";
+}
+
+export function getActiveFsNode(): string {
+  return activeFsNode;
+}
+
+function ideFs(suffix: string): string {
+  const path = suffix.startsWith("/") ? suffix : `/${suffix}`;
+  if (!activeFsNode) return `/api/fs${path}`;
+  return `/api/nodes/${encodeURIComponent(activeFsNode)}/ide/fs${path}`;
+}
+
 export interface FsEntry {
   name: string;
   type: "dir" | "file" | "symlink";
@@ -733,7 +750,7 @@ export interface FsEntry {
 export async function fsList(path: string, includeIgnored = false): Promise<{ path: string; entries: FsEntry[] }> {
   const params = new URLSearchParams({ path });
   if (includeIgnored) params.set("include_ignored", "true");
-  const body = await (await request(`/api/fs/list?${params.toString()}`, {}, "admin")).json();
+  const body = await (await request(ideFs(`/list?${params.toString()}`), {}, "admin")).json();
   return body as { path: string; entries: FsEntry[] };
 }
 
@@ -744,7 +761,7 @@ export async function fsStat(path: string): Promise<{
   size: number;
   modified: string | null;
 }> {
-  const body = await (await request(`/api/fs/stat?path=${encodeURIComponent(path)}`, {}, "admin")).json();
+  const body = await (await request(ideFs(`/stat?path=${encodeURIComponent(path)}`), {}, "admin")).json();
   return body;
 }
 
@@ -755,7 +772,7 @@ export async function fsRead(path: string): Promise<{
   truncated: boolean;
   sha256?: string;
 }> {
-  const body = await (await request(`/api/fs/read?path=${encodeURIComponent(path)}`, {}, "admin")).json();
+  const body = await (await request(ideFs(`/read?path=${encodeURIComponent(path)}`), {}, "admin")).json();
   return body;
 }
 
@@ -816,7 +833,7 @@ export interface RevertPatchResponse {
 export async function fsApply(edits: FileEditRequest[]): Promise<ApplyPatchResponse> {
   return (
     await request(
-      "/api/fs/apply",
+      ideFs("/apply"),
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -830,7 +847,7 @@ export async function fsApply(edits: FileEditRequest[]): Promise<ApplyPatchRespo
 export async function fsRevert(snapshotId: string, force = false): Promise<RevertPatchResponse> {
   return (
     await request(
-      "/api/fs/revert",
+      ideFs("/revert"),
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -844,7 +861,7 @@ export async function fsRevert(snapshotId: string, force = false): Promise<Rever
 export async function fsWrite(path: string, content: string): Promise<{ ok: boolean; message: string }> {
   const body = await (
     await request(
-      `/api/fs/write?path=${encodeURIComponent(path)}`,
+      ideFs(`/write?path=${encodeURIComponent(path)}`),
       { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content }) },
       "admin",
     )
@@ -854,7 +871,7 @@ export async function fsWrite(path: string, content: string): Promise<{ ok: bool
 
 export async function fsCreateFile(path: string): Promise<{ ok: boolean; message: string }> {
   const body = await (
-    await request(`/api/fs/file?path=${encodeURIComponent(path)}`, { method: "POST" }, "admin")
+    await request(ideFs(`/file?path=${encodeURIComponent(path)}`), { method: "POST" }, "admin")
   ).json();
   return body;
 }
@@ -862,7 +879,7 @@ export async function fsCreateFile(path: string): Promise<{ ok: boolean; message
 export async function fsRename(from: string, to: string): Promise<{ ok: boolean; message: string }> {
   const body = await (
     await request(
-      "/api/fs/rename",
+      ideFs("/rename"),
       { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ from, to }) },
       "admin",
     )
@@ -873,7 +890,7 @@ export async function fsRename(from: string, to: string): Promise<{ ok: boolean;
 export async function fsDuplicate(path: string, dest?: string): Promise<{ ok: boolean; path: string; message: string }> {
   const body = await (
     await request(
-      "/api/fs/duplicate",
+      ideFs("/duplicate"),
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -888,7 +905,7 @@ export async function fsDuplicate(path: string, dest?: string): Promise<{ ok: bo
 export async function fsMkdir(path: string): Promise<{ ok: boolean; message: string }> {
   const body = await (
     await request(
-      `/api/fs/mkdir?path=${encodeURIComponent(path)}`,
+      ideFs(`/mkdir?path=${encodeURIComponent(path)}`),
       { method: "POST", headers: { "Content-Type": "application/json" } },
       "admin",
     )
@@ -903,7 +920,7 @@ export interface FsIndexedFile {
 
 export async function fsFiles(includeIgnored = false): Promise<{ files: FsIndexedFile[]; truncated: boolean }> {
   const query = includeIgnored ? "?include_ignored=true" : "";
-  const body = await (await request(`/api/fs/files${query}`, {}, "admin")).json();
+  const body = await (await request(ideFs(`/files${query}`), {}, "admin")).json();
   return body as { files: FsIndexedFile[]; truncated: boolean };
 }
 
@@ -922,7 +939,7 @@ export async function fsSearch(
   const params = new URLSearchParams({ q });
   if (regex) params.set("regex", "true");
   if (includeIgnored) params.set("include_ignored", "true");
-  const body = await (await request(`/api/fs/search?${params.toString()}`, {}, "admin")).json();
+  const body = await (await request(ideFs(`/search?${params.toString()}`), {}, "admin")).json();
   return body as { matches: FsSearchHit[]; truncated: boolean };
 }
 
@@ -932,14 +949,35 @@ export interface FsGitFile {
 }
 
 export async function fsGit(): Promise<{ files: FsGitFile[] }> {
-  const body = await (await request("/api/fs/git", {}, "admin")).json();
+  const body = await (await request(ideFs("/git"), {}, "admin")).json();
   return body as { files: FsGitFile[] };
+}
+
+export interface FsWorkspace {
+  path: string;
+  recent: string[];
+}
+
+export async function fsWorkspace(): Promise<FsWorkspace> {
+  const body = await (await request(ideFs("/workspace"), {}, "admin")).json();
+  return body as FsWorkspace;
+}
+
+export async function fsSetWorkspace(path: string): Promise<FsWorkspace> {
+  const body = await (
+    await request(
+      ideFs("/workspace"),
+      { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path }) },
+      "admin",
+    )
+  ).json();
+  return body as FsWorkspace;
 }
 
 export async function fsDelete(path: string, recursive = false): Promise<{ ok: boolean; message: string }> {
   const body = await (
     await request(
-      `/api/fs/delete?path=${encodeURIComponent(path)}&recursive=${recursive}`,
+      ideFs(`/delete?path=${encodeURIComponent(path)}&recursive=${recursive}`),
       { method: "DELETE" },
       "admin",
     )

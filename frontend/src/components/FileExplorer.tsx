@@ -2,18 +2,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useWorkspace } from "../lib/store";
 import { useTelemetrySocket } from "../lib/telemetrySocket";
-import { getApiKey } from "../lib/api";
 import {
   fsCreateFile,
   fsDelete,
   fsDuplicate,
+  fsGit,
   fsList,
   fsMkdir,
   fsRename,
-  fsGit,
   fsSearch,
+  fsSetWorkspace,
+  fsWorkspace,
+  getApiKey,
+  listNodes,
+  setActiveFsNode,
   type FsEntry,
   type FsSearchHit,
+  type NodeInfo,
 } from "../lib/api";
 
 type CreateMode = { parent: string; kind: "file" | "dir" } | { path: string; kind: "rename" };
@@ -59,7 +64,12 @@ export function FileExplorer() {
     dispatchTerminalAction,
     agentTouched,
     queueChatAttachment,
+    closeAllFiles,
   } = useWorkspace();
+  const [fsNode, setFsNode] = useState("");
+  const [nodes, setNodes] = useState<NodeInfo[]>([]);
+  const [workspaceInfo, setWorkspaceInfo] = useState<{ path: string; recent: string[] }>({ path: "", recent: [] });
+  const [workspaceDraft, setWorkspaceDraft] = useState("");
   const [path, setPath] = useState("");
   const [entries, setEntries] = useState<FsEntry[]>([]);
   const [tree, setTree] = useState<Map<string, FsEntry[]>>(new Map());
@@ -123,12 +133,78 @@ export function FileExplorer() {
     requestAnimationFrame(() => {
       if (scrollerRef.current) scrollerRef.current.scrollTop = top;
     });
-  }, [listingRoot, loadDir, mergeWorkspaceEntries]);
+  }, [listingRoot, loadDir, mergeWorkspaceEntries, fsNode]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const tick = () => {
+      void listNodes()
+        .then((list) => {
+          if (!cancelled) setNodes(list);
+        })
+        .catch(() => undefined);
+    };
+    tick();
+    const timer = window.setInterval(tick, 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  useEffect(() => {
+    setActiveFsNode(fsNode || null);
+    let cancelled = false;
+    void fsWorkspace()
+      .then((body) => {
+        if (cancelled) return;
+        setWorkspaceInfo(body);
+        setWorkspaceDraft(body.path);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [fsNode]);
 
   useEffect(() => {
     if (activeActivity !== "explorer") return;
     void refreshTree();
   }, [activeActivity, refreshTree, showIgnored]);
+
+  const chooseNode = (nodeId: string) => {
+    if (nodeId === fsNode) return;
+    setActiveFsNode(nodeId || null);
+    closeAllFiles();
+    setOpenDirs(new Set());
+    setTree(new Map());
+    setSelected("");
+    setPath("");
+    setFsNode(nodeId);
+  };
+
+  const switchWorkspace = async (nextPath: string) => {
+    const trimmed = nextPath.trim();
+    if (!trimmed) return;
+    try {
+      const body = await fsSetWorkspace(trimmed);
+      setWorkspaceInfo(body);
+      setWorkspaceDraft(body.path);
+      closeAllFiles();
+      setOpenDirs(new Set());
+      setTree(new Map());
+      setSelected("");
+      setPath("");
+      await refreshTree();
+      pushToast({ tone: "success", title: "Workspace switched", detail: body.path });
+    } catch (err) {
+      pushToast({
+        tone: "danger",
+        title: "Workspace switch failed",
+        detail: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
 
   useTelemetrySocket((data) => {
     try {
@@ -342,6 +418,16 @@ export function FileExplorer() {
 
   return (
     <div className="flex flex-col h-full min-h-0 bg-panel">
+      <NodeWorkspaceBar
+        nodes={nodes}
+        fsNode={fsNode}
+        workspacePath={workspaceInfo.path}
+        recent={workspaceInfo.recent}
+        draft={workspaceDraft}
+        onDraft={setWorkspaceDraft}
+        onNode={chooseNode}
+        onWorkspace={(next) => void switchWorkspace(next)}
+      />
       <div className="sticky top-0 z-10 flex items-center gap-1 px-2 py-2 border-b border-border bg-elevated/80 shrink-0">
         <h2 className="text-[11px] uppercase tracking-wider text-muted shrink-0">Explorer</h2>
         <button type="button" onClick={() => setExplorerView("files")} className={`btn px-1.5 py-0.5 text-[10px] ${explorerView === "files" ? "text-foreground" : "text-muted"}`}>Files</button>
@@ -508,6 +594,87 @@ export function FileExplorer() {
     }
     return rows;
   }
+}
+
+function NodeWorkspaceBar({
+  nodes,
+  fsNode,
+  workspacePath,
+  recent,
+  draft,
+  onDraft,
+  onNode,
+  onWorkspace,
+}: {
+  nodes: NodeInfo[];
+  fsNode: string;
+  workspacePath: string;
+  recent: string[];
+  draft: string;
+  onDraft: (value: string) => void;
+  onNode: (nodeId: string) => void;
+  onWorkspace: (path: string) => void;
+}) {
+  const local = nodes.find((node) => node.self);
+  const peers = nodes.filter(
+    (node) => !node.self && (node.online || node.connection_state === "connected" || node.connection_state === "reconnecting"),
+  );
+  const active = fsNode ? nodes.find((node) => node.node_id === fsNode) : local;
+  const label = active?.name || (fsNode ? fsNode.slice(0, 8) : "This machine");
+  const remote = Boolean(fsNode);
+  const choices = Array.from(new Set([workspacePath, ...recent].filter(Boolean)));
+  return (
+    <div className="flex flex-col gap-1 px-2 py-1.5 border-b border-border bg-recessed/50 shrink-0">
+      <div className="flex items-center gap-1">
+        <span className={`rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide ${remote ? "bg-sky-400/15 text-sky-200" : "bg-accent/15 text-accent"}`}>
+          {remote ? "remote" : "local"}
+        </span>
+        <span className="truncate text-[10px] text-foreground" title={label}>{label}</span>
+        <select
+          aria-label="Filesystem node"
+          value={fsNode}
+          onChange={(event) => onNode(event.target.value)}
+          className="field ml-auto max-w-[9rem] px-1 py-0.5 text-[10px]"
+        >
+          <option value="">{local?.name || "This machine"}</option>
+          {peers.map((node) => (
+            <option key={node.node_id} value={node.node_id}>
+              {node.name || node.node_id.slice(0, 8)}
+            </option>
+          ))}
+        </select>
+      </div>
+      <form
+        className="flex items-center gap-1"
+        onSubmit={(event) => {
+          event.preventDefault();
+          onWorkspace(draft);
+        }}
+      >
+        <select
+          aria-label="Recent workspaces"
+          value={workspacePath}
+          onChange={(event) => onWorkspace(event.target.value)}
+          className="field max-w-[7rem] px-1 py-0.5 text-[10px]"
+          title="Recent workspace roots"
+        >
+          {choices.length === 0 && <option value="">workspace</option>}
+          {choices.map((item) => (
+            <option key={item} value={item}>
+              {item.split("/").pop() || item}
+            </option>
+          ))}
+        </select>
+        <input
+          value={draft}
+          onChange={(event) => onDraft(event.target.value)}
+          className="field min-w-0 flex-1 px-1.5 py-0.5 text-[10px] font-mono"
+          aria-label="Workspace root"
+          spellCheck={false}
+        />
+      </form>
+    </div>
+  );
 }
 
 function statusClass(status: string | undefined): string {

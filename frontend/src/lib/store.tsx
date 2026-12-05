@@ -179,6 +179,7 @@ interface WorkspaceState {
   setFileDirty: (id: string, dirty: boolean) => void;
   closeFile: (id: string) => void;
   closeOthers: (id: string) => void;
+  closeAllFiles: () => void;
   renameOpenPaths: (from: string, to: string) => void;
   registerEditorBridge: (bridge: EditorBridge | null) => void;
   insertAtCursor: (text: string) => InsertAtCursorResult;
@@ -537,6 +538,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     setActiveFileId(id);
   }, []);
 
+  const closeAllFiles = useCallback(() => {
+    setOpenFiles([]);
+    setActiveFileId(null);
+  }, []);
+
   const renameOpenPaths = useCallback((from: string, to: string) => {
     const rewrite = (path: string) => {
       if (path === from) return to;
@@ -836,6 +842,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setFileDirty,
       closeFile,
       closeOthers,
+      closeAllFiles,
       renameOpenPaths,
       registerEditorBridge,
       insertAtCursor,
@@ -922,6 +929,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setFileDirty,
       closeFile,
       closeOthers,
+      closeAllFiles,
       renameOpenPaths,
       registerEditorBridge,
       insertAtCursor,
