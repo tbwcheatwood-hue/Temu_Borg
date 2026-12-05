@@ -22,6 +22,7 @@ use crate::data::gateway::node_api::authenticated_node_body;
 use crate::identity::NodeId;
 use crate::store::Store;
 use crate::tools::sandbox;
+use notify::Watcher;
 
 const INDEX_TTL: std::time::Duration = std::time::Duration::from_millis(1500);
 const MAX_INDEX_FILES: usize = 8_000;
@@ -35,6 +36,8 @@ pub struct IdeWorkspace {
     root: Arc<RwLock<PathBuf>>,
     index: Arc<Mutex<Option<IndexCache>>>,
     index_gen: Arc<AtomicU64>,
+    root_epoch: Arc<AtomicU64>,
+    events: tokio::sync::broadcast::Sender<String>,
 }
 
 struct IndexCache {
@@ -48,10 +51,13 @@ struct IndexCache {
 
 impl IdeWorkspace {
     pub fn new(path: PathBuf) -> Self {
+        let (events, _) = tokio::sync::broadcast::channel(64);
         Self {
             root: Arc::new(RwLock::new(path)),
             index: Arc::new(Mutex::new(None)),
             index_gen: Arc::new(AtomicU64::new(0)),
+            root_epoch: Arc::new(AtomicU64::new(0)),
+            events,
         }
     }
 
@@ -61,7 +67,20 @@ impl IdeWorkspace {
 
     pub fn set_root(&self, path: PathBuf) {
         *self.root.write().unwrap_or_else(|err| err.into_inner()) = path;
+        self.root_epoch.fetch_add(1, Ordering::Relaxed);
         self.invalidate();
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.events.subscribe()
+    }
+
+    fn publish(&self, event: String) {
+        let _ = self.events.send(event);
+    }
+
+    fn root_epoch(&self) -> u64 {
+        self.root_epoch.load(Ordering::Relaxed)
     }
 
     pub fn invalidate(&self) {
@@ -1274,6 +1293,99 @@ pub async fn node_ide_fs(State(state): State<GatewayState>, req: Request) -> Res
     run_op(&state, &method, op, &query, &bytes).await
 }
 
+const WATCH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Watch the active workspace and publish debounced `fs_changed` events.
+/// Rebinds when the workspace root changes.
+pub fn spawn_watcher(workspace: IdeWorkspace, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+    tokio::spawn(async move {
+        let mut epoch = workspace.root_epoch();
+        loop {
+            if *shutdown.borrow() {
+                return;
+            }
+            let root = std::fs::canonicalize(workspace.root()).unwrap_or_else(|_| workspace.root());
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<PathBuf>(512);
+            let mut watcher = match notify::recommended_watcher(
+                move |result: Result<notify::Event, notify::Error>| {
+                    let Ok(event) = result else { return };
+                    if matches!(event.kind, notify::EventKind::Access(_) | notify::EventKind::Other) {
+                        return;
+                    }
+                    for path in event.paths {
+                        let _ = tx.try_send(path);
+                    }
+                },
+            ) {
+                Ok(watcher) => watcher,
+                Err(_) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    continue;
+                }
+            };
+            if watcher.watch(&root, notify::RecursiveMode::Recursive).is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                continue;
+            }
+            let mut pending = Vec::new();
+            let sleep = tokio::time::sleep(WATCH_DEBOUNCE);
+            tokio::pin!(sleep);
+            sleep.as_mut().reset(tokio::time::Instant::now() + std::time::Duration::from_secs(3600));
+            let mut armed = false;
+            loop {
+                tokio::select! {
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return;
+                        }
+                    }
+                    incoming = rx.recv() => {
+                        let Some(path) = incoming else { break };
+                        if let Some(rel) = watched_relative(&root, &path) {
+                            if !pending.iter().any(|existing| existing == &rel) {
+                                pending.push(rel);
+                            }
+                            armed = true;
+                            sleep.as_mut().reset(tokio::time::Instant::now() + WATCH_DEBOUNCE);
+                        }
+                    }
+                    _ = &mut sleep, if armed => {
+                        let paths = std::mem::take(&mut pending);
+                        armed = false;
+                        sleep.as_mut().reset(tokio::time::Instant::now() + std::time::Duration::from_secs(3600));
+                        if paths.is_empty() {
+                            continue;
+                        }
+                        workspace.invalidate();
+                        let git = git_status_inner(&root);
+                        workspace.publish(serde_json::json!({
+                            "type": "fs_changed",
+                            "paths": paths,
+                            "git": git,
+                        }).to_string());
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
+                        if workspace.root_epoch() != epoch {
+                            epoch = workspace.root_epoch();
+                            break;
+                        }
+                    }
+                }
+            }
+            drop(watcher);
+        }
+    });
+}
+
+fn watched_relative(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    let text = rel.to_string_lossy().replace('\\', "/");
+    if text.is_empty() || text.split('/').any(hard_skip) {
+        return None;
+    }
+    Some(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1494,6 +1606,59 @@ mod tests {
         let again = store.recent_workspaces().unwrap();
         assert_eq!(again[0], path.to_string_lossy());
         assert!(switch_workspace(&workspace, &store, dir.path().join("missing").to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn watcher_ignores_git_target_and_node_modules() {
+        let root = PathBuf::from("/work");
+        assert_eq!(watched_relative(&root, Path::new("/work/src/main.rs")).as_deref(), Some("src/main.rs"));
+        assert!(watched_relative(&root, Path::new("/work/.git/HEAD")).is_none());
+        assert!(watched_relative(&root, Path::new("/work/target/debug/lib")).is_none());
+        assert!(watched_relative(&root, Path::new("/work/node_modules/pkg/index.js")).is_none());
+        assert!(watched_relative(&root, Path::new("/other/src/main.rs")).is_none());
+    }
+
+    #[tokio::test]
+    async fn watcher_publishes_debounced_fs_changed_and_rebinds() {
+        let dir = TempDir::new().unwrap();
+        let workspace = IdeWorkspace::new(dir.path().to_path_buf());
+        let mut events = workspace.subscribe();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        spawn_watcher(workspace.clone(), shutdown);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        sync_fs::create_dir_all(dir.path().join("target")).unwrap();
+        sync_fs::write(dir.path().join("target/junk.txt"), b"nope").unwrap();
+        sync_fs::write(dir.path().join("keep.txt"), b"yes").unwrap();
+        let payload = tokio::time::timeout(std::time::Duration::from_secs(3), events.recv())
+            .await
+            .expect("timed out waiting for fs_changed")
+            .expect("watcher closed");
+        let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(value["type"], "fs_changed");
+        assert!(value["git"].is_array(), "{payload}");
+        let changed = value["paths"].as_array().cloned().unwrap_or_default();
+        assert!(changed.iter().any(|path| path.as_str() == Some("keep.txt")), "{payload}");
+        assert!(
+            changed.iter().all(|path| path.as_str().map(|text| !text.contains("target/")).unwrap_or(false)),
+            "{payload}"
+        );
+
+        let next = TempDir::new().unwrap();
+        workspace.set_root(next.path().to_path_buf());
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        sync_fs::write(next.path().join("moved.txt"), b"next").unwrap();
+        let rebound = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let payload = events.recv().await.expect("watcher closed");
+                if payload.contains("moved.txt") {
+                    return payload;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for rebound event");
+        assert!(rebound.contains("moved.txt"));
+        let _ = stop.send(true);
     }
 }
 

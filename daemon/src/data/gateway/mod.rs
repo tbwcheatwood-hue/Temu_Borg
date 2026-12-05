@@ -569,7 +569,8 @@ async fn telemetry_ws(
         .into_response();
     }
     let auth = Arc::clone(&state.auth);
-    ws.on_upgrade(move |socket| telemetry_socket(socket, state.telemetry.clone(), state.swarm.clone(), auth))
+    let workspace = state.ide_workspace.clone();
+    ws.on_upgrade(move |socket| telemetry_socket(socket, state.telemetry.clone(), state.swarm.clone(), auth, workspace))
 }
 
 /// First text frame when auth is on: `{"api_key":"..."}`. Anything else is refused.
@@ -584,6 +585,7 @@ async fn telemetry_socket(
     hub: Arc<TelemetryHub>,
     swarm: Arc<SwarmControl>,
     auth: Arc<GatewayAuth>,
+    workspace: crate::ide::fs::IdeWorkspace,
 ) {
     if auth.enabled {
         let key = match tokio::time::timeout(Duration::from_secs(5), socket.recv()).await {
@@ -605,19 +607,34 @@ async fn telemetry_socket(
             return;
         }
     }
-    let mut rx = hub.subscribe();
+    let mut samples = hub.subscribe();
+    let mut fs_events = workspace.subscribe();
     loop {
-        let sample = match rx.recv().await {
-            Ok(sample) => sample,
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-        };
-        let text = match serde_json::to_string(&sample) {
-            Ok(text) => text,
-            Err(_) => continue,
-        };
-        if socket.send(Message::Text(text.into())).await.is_err() {
-            break;
+        tokio::select! {
+            sample = samples.recv() => {
+                let sample = match sample {
+                    Ok(sample) => sample,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                let text = match serde_json::to_string(&sample) {
+                    Ok(text) => text,
+                    Err(_) => continue,
+                };
+                if socket.send(Message::Text(text.into())).await.is_err() {
+                    break;
+                }
+            }
+            event = fs_events.recv() => {
+                let text = match event {
+                    Ok(text) => text,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                if socket.send(Message::Text(text.into())).await.is_err() {
+                    break;
+                }
+            }
         }
     }
 }

@@ -253,6 +253,7 @@ pub async fn run(config: Config) -> Result<()> {
         Arc::clone(&node_client),
         Arc::clone(&mcp_router),
     ));
+    let ide_handle = crate::ide::fs::IdeWorkspace::new(ide_workspace);
     let state = GatewayState {
         swarm: Arc::clone(&swarm),
         router: Arc::clone(&data_router),
@@ -288,7 +289,7 @@ pub async fn run(config: Config) -> Result<()> {
             orch.vram_safety_margin_bytes = config.vram.safety_margin_bytes;
             crate::orchestrator::Orchestrator::new(orch, Some(Arc::clone(&store)))
         },
-        ide_workspace: crate::ide::fs::IdeWorkspace::new(ide_workspace),
+        ide_workspace: ide_handle.clone(),
         ide_snapshots: Arc::new(crate::ide::patch::IdeSnapshotStore::new()),
         ide_allow_remote: config.ide.allow_remote,
         terminals: Arc::new(crate::ide::terminal::TerminalSessionRegistry::new()),
@@ -297,6 +298,7 @@ pub async fn run(config: Config) -> Result<()> {
     };
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    crate::ide::fs::spawn_watcher(ide_handle, shutdown_rx.clone());
 
     // --- Discovery (UDP broadcast + multicast + IPv6 supervisor) ---
     let mut background: Vec<tokio::task::JoinHandle<()>> = Vec::new();

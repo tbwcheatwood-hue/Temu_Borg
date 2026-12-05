@@ -76,6 +76,7 @@ image = "0.25"
 
 # Workspace search for the agent tool belt. No network index.
 regex = "1"
+notify = "6.1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
