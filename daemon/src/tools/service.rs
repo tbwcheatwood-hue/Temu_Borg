@@ -82,7 +82,17 @@ impl ToolService {
             executors: RwLock::new(HashMap::new()),
             registry_hook: RwLock::new(None),
         };
-        for kind in [Builtin::ListDir, Builtin::ReadFile, Builtin::WriteFile, Builtin::EditFile, Builtin::RunCommand, Builtin::Qr] {
+        for kind in [
+            Builtin::ListDir,
+            Builtin::ListFiles,
+            Builtin::SearchCode,
+            Builtin::ReadFile,
+            Builtin::WriteFile,
+            Builtin::EditFile,
+            Builtin::DeleteFile,
+            Builtin::RunCommand,
+            Builtin::Qr,
+        ] {
             service.install_builtin(kind);
         }
         for server in &config.mcp {

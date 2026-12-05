@@ -322,6 +322,7 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
                         && (must_retry_tool || (!model_turn.truncated && retry_broken));
                     if can_retry {
                         bad_format += 1;
+                        record_parse_error(&events, &mut messages, &text, turn).await;
                         messages.push(json!({"role":"assistant","content": text}));
                         if matches!(request.protocol, ProtocolChoice::Fixed(Protocol::Native)) {
                             messages.push(json!({"role":"user","content": "That reply did not call a tool. Call one tool with the tool API. Do not describe the command in prose."}));
@@ -481,6 +482,7 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
                         || super::extract::looks_like_broken_call(&model_turn.content);
                     if must_retry_tool || retry_broken {
                         bad_format += 1;
+                        record_parse_error(&events, &mut messages, &model_turn.content, turn).await;
                         if bad_format > limits.max_format_retries || model_turn.truncated {
                             if request.need_artifact && tool_calls_used == 0 {
                                 let message: String =
@@ -658,6 +660,33 @@ fn native_step(turn: &ModelTurn, n: usize) -> NativeStep {
         return NativeStep::Answer(turn.content.clone());
     }
     NativeStep::Calls { structured: false, calls }
+}
+
+async fn record_parse_error(events: &mpsc::Sender<AgentEvent>, messages: &mut Vec<Value>, text: &str, turn: usize) {
+    let Some(call) = super::extract::structured_parse_error(text, &format!("parse_{turn}")) else {
+        return;
+    };
+    let output = call
+        .parse_error
+        .clone()
+        .unwrap_or_else(|| "could not parse a tool call".to_string());
+    let _ = events
+        .send(AgentEvent::ToolResult {
+            id: call.id,
+            name: call.name,
+            ok: false,
+            output: output.clone(),
+            preview: None,
+            execution_id: None,
+            session_id: None,
+            approval_state: Some("not_required".into()),
+            stdout: None,
+            stderr: Some(output.clone()),
+            duration_ms: Some(0),
+            timestamp_ms: Some(epoch_ms()),
+        })
+        .await;
+    messages.push(prompt::tool_result_message("tool_call", &output, false));
 }
 
 fn done_request(call: &ToolCall) -> AgentEvent {

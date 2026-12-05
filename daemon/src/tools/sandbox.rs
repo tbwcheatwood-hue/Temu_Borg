@@ -359,6 +359,214 @@ pub async fn run_command(policy: &SandboxPolicy, command: &str) -> Result<String
     }
 }
 
+/// Structured command result for the agent tool belt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandReport {
+    pub exit_code: i32,
+    pub timed_out: bool,
+    pub stdout_tail: String,
+    pub stderr_tail: String,
+}
+
+impl CommandReport {
+    pub fn to_json(&self) -> String {
+        serde_json::json!({
+            "exit_code": self.exit_code,
+            "timed_out": self.timed_out,
+            "stdout_tail": self.stdout_tail,
+            "stderr_tail": self.stderr_tail,
+        })
+        .to_string()
+    }
+}
+
+/// Run `command` inside the workspace jail and return the last 100 lines of each stream.
+///
+/// `cwd` is resolved inside the workspace. `timeout` overrides the policy timeout.
+/// Policy violations return `Err`. A non-zero exit or a timeout is still `Ok` so the
+/// caller can hand the JSON report back to the model.
+pub async fn run_command_json(
+    policy: &SandboxPolicy,
+    command: &str,
+    cwd: Option<&str>,
+    timeout: Option<Duration>,
+) -> Result<CommandReport, String> {
+    if policy.denied.iter().any(|p| p == "process.exec") {
+        return Err("process execution is disabled".into());
+    }
+    command_allowed(command)?;
+    let root = std::fs::canonicalize(&policy.root).map_err(|e| format!("workspace unavailable: {e}"))?;
+    let cwd_path = match cwd {
+        Some(dir) => resolve(&root, dir)?,
+        None => root.clone(),
+    };
+    if !cwd_path.is_dir() {
+        return Err("cwd is not a directory".into());
+    }
+    let timeout = timeout.unwrap_or(policy.command_timeout);
+    let tmp = root.join(".tmp");
+    std::fs::create_dir_all(&tmp).map_err(|e| format!("workspace temp dir: {e}"))?;
+    let sandboxed = policy.bwrap && which_bwrap();
+    if !sandboxed && !policy.allow_host_shell {
+        return Err("host shell is disabled; install bubblewrap or set tools.allow_host_shell".into());
+    }
+    let script = if sandboxed {
+        format!("{}{command}", shell_cd_prefix(&root, &cwd_path)?)
+    } else {
+        command.to_string()
+    };
+    let mut cmd = if sandboxed {
+        bubblewrap(&root, &script)?
+    } else {
+        let mut cmd = tokio::process::Command::new(bash());
+        cmd.arg("-c").arg(script);
+        cmd.env_clear();
+        cmd.current_dir(&cwd_path);
+        cmd.env("HOME", &root);
+        cmd.env("TMPDIR", &tmp);
+        cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+        cmd.env("LANG", "C.UTF-8");
+        cmd.env("LC_ALL", "C.UTF-8");
+        cmd.env("PYTHONUNBUFFERED", "1");
+        cmd
+    };
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn().map_err(|e| format!("failed to start command: {e}"))?;
+    let child_pid = child.id();
+    struct JsonKillGuard {
+        #[cfg(unix)]
+        pgid: Option<i32>,
+        disarmed: bool,
+    }
+    impl Drop for JsonKillGuard {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            if !self.disarmed
+                && let Some(pgid) = self.pgid
+            {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    let mut pg_guard = JsonKillGuard {
+        #[cfg(unix)]
+        pgid: child_pid.and_then(|p| i32::try_from(p).ok()),
+        disarmed: false,
+    };
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    match tokio::time::timeout(timeout, async {
+        let (out, err) = drain_tails(&mut stdout, &mut stderr).await;
+        let status = child.wait().await.map_err(|e| format!("waiting for command: {e}"))?;
+        Ok::<_, String>((status, out, err))
+    })
+    .await
+    {
+        Ok(Ok((status, out, err))) => {
+            pg_guard.disarmed = true;
+            Ok(CommandReport {
+                exit_code: status.code().unwrap_or(-1),
+                timed_out: false,
+                stdout_tail: tail_lines(&out, 100),
+                stderr_tail: tail_lines(&err, 100),
+            })
+        }
+        Ok(Err(e)) => {
+            kill_child_tree(&mut child, child_pid).await;
+            pg_guard.disarmed = true;
+            Err(e)
+        }
+        Err(_) => {
+            drop(stdout);
+            drop(stderr);
+            kill_child_tree(&mut child, child_pid).await;
+            pg_guard.disarmed = true;
+            Ok(CommandReport {
+                exit_code: -1,
+                timed_out: true,
+                stdout_tail: String::new(),
+                stderr_tail: format!("command timed out after {}s", timeout.as_secs()),
+            })
+        }
+    }
+}
+
+async fn drain_tails(
+    stdout: &mut Option<tokio::process::ChildStdout>,
+    stderr: &mut Option<tokio::process::ChildStderr>,
+) -> (String, String) {
+    let mut out = String::new();
+    let mut err = String::new();
+    let mut out_buf = [0u8; 8192];
+    let mut err_buf = [0u8; 8192];
+    let mut out_done = stdout.is_none();
+    let mut err_done = stderr.is_none();
+    while !out_done || !err_done {
+        tokio::select! {
+            biased;
+            result = read_ready(stdout, &mut out_buf), if !out_done => {
+                match result {
+                    Ok(0) | Err(_) => out_done = true,
+                    Ok(n) => append_tail(&mut out, &out_buf[..n]),
+                }
+            }
+            result = read_ready(stderr, &mut err_buf), if !err_done => {
+                match result {
+                    Ok(0) | Err(_) => err_done = true,
+                    Ok(n) => append_tail(&mut err, &err_buf[..n]),
+                }
+            }
+        }
+    }
+    (out, err)
+}
+
+fn append_tail(into: &mut String, chunk: &[u8]) {
+    into.push_str(&String::from_utf8_lossy(chunk));
+    if into.len() > 64 * 1024 {
+        let kept = tail_lines(into, 120);
+        into.clear();
+        into.push_str(&kept);
+    }
+}
+
+fn shell_cd_prefix(root: &Path, cwd: &Path) -> Result<String, String> {
+    let rel = cwd.strip_prefix(root).map_err(|_| "cwd escapes the workspace".to_string())?;
+    if rel.as_os_str().is_empty() {
+        return Ok(String::new());
+    }
+    let text = rel.to_string_lossy().replace('\\', "/");
+    if text.contains('\'') || text.contains('\n') || text.contains('\r') {
+        return Err("cwd contains unsupported characters".into());
+    }
+    Ok(format!("cd '{text}' && "))
+}
+
+pub fn tail_lines(text: &str, max_lines: usize) -> String {
+    let max_lines = max_lines.max(1);
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..]
+        .iter()
+        .map(|line| clip_chars(line, 500))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    text.chars().take(max_chars).collect()
+}
+
 async fn kill_child_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pgid) = pid.and_then(|p| i32::try_from(p).ok()) {

@@ -16,6 +16,31 @@ const PAIRS: &[(&str, &str)] = &[
     ("<tool>", "</tool>"),
 ];
 
+/// A fenced or tagged reply that names a tool but is not valid JSON.
+///
+/// The agent loop returns this as a tool result so the model can correct the
+/// call instead of ending the turn.
+pub fn structured_parse_error(text: &str, id: &str) -> Option<ToolCall> {
+    let source = strip_think(text);
+    if !extract_calls(&source, id).is_empty() {
+        return None;
+    }
+    if !looks_like_broken_call(&source) {
+        return None;
+    }
+    let raw: String = source.chars().take(500).collect();
+    Some(ToolCall {
+        id: id.to_string(),
+        name: "tool_call".into(),
+        arguments: Value::Null,
+        arguments_raw: raw,
+        parse_error: Some(
+            "could not parse a tool call. Reply with one JSON object {\"tool\":\"<name>\",\"arguments\":{...}} and no other text."
+                .into(),
+        ),
+    })
+}
+
 /// First tool intent in `text`, if one can be recovered.
 pub fn extract_call(text: &str, id: &str) -> Option<ToolCall> {
     extract_calls(text, id).into_iter().next()
@@ -628,6 +653,25 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "read_file");
         assert_eq!(calls[0].id, "b");
+    }
+
+    #[test]
+    fn extracts_a_tool_call_that_follows_a_think_block() {
+        let raw = "<think>I should edit the file, not describe it.</think>\n```json\n{\"tool\":\"edit_file\",\"arguments\":{\"path\":\"a.rs\",\"search_block\":\"old\",\"replace_block\":\"new\",}}\n```";
+        let call = extract_call(raw, "t").unwrap();
+        assert_eq!(call.name, "edit_file");
+        assert_eq!(call.arguments["path"], "a.rs");
+        assert_eq!(call.arguments["search_block"], "old");
+        assert!(call.parse_error.is_none());
+    }
+
+    #[test]
+    fn broken_fence_is_a_structured_parse_error() {
+        let raw = "```json\n{\"tool\":\"read_file\",\"arguments\":{\"path\":\n```";
+        assert!(extract_call(raw, "e").is_none());
+        let err = structured_parse_error(raw, "e").unwrap();
+        assert_eq!(err.name, "tool_call");
+        assert!(err.parse_error.unwrap().contains("could not parse"));
     }
 
     #[test]

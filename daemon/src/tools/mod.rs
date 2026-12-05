@@ -16,6 +16,7 @@ pub mod registry;
 pub mod sandbox;
 pub mod schema;
 pub mod service;
+pub mod workspace;
 
 pub use registry::{Tool, ToolRegistry};
 pub use service::ToolService;

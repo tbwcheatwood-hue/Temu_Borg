@@ -31,7 +31,15 @@ impl Capability {
 
     pub fn tool_names(self) -> &'static [&'static str] {
         match self {
-            Self::FileOperations => &["list_dir", "read_file", "write_file", "edit_file"],
+            Self::FileOperations => &[
+                "list_dir",
+                "list_files",
+                "search_code",
+                "read_file",
+                "write_file",
+                "edit_file",
+                "delete_file",
+            ],
             Self::CodeExecution => &["run_command"],
             Self::QrGeneration => &["qr_generate"],
             _ => &[],
