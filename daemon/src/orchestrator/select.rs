@@ -33,6 +33,35 @@ pub struct ModelChoice {
 
 const QUANT_LADDER: &[&str] = &["q8", "q6", "q5", "q4", "q3", "q2"];
 
+/// Plan and repair roles prefer the largest healthy model. Routine roles keep the normal score.
+pub fn select_for_turn(
+    role: &str,
+    preferred: Option<&str>,
+    catalog: &[ModelCand],
+    visited: &HashSet<String>,
+    resource_saver: bool,
+) -> Option<ModelChoice> {
+    let role_l = role.to_ascii_lowercase();
+    let heavy = ["planner", "architect", "debugging", "debug", "judge", "security"].iter().any(|hint| role_l.contains(hint));
+    if resource_saver || !heavy {
+        return select(role, preferred, catalog, visited, resource_saver);
+    }
+    let mut matches: Vec<&ModelCand> = catalog
+        .iter()
+        .filter(|model| model.healthy && !visited.contains(&model.id))
+        .filter(|model| {
+            model.roles.iter().any(|item| item.eq_ignore_ascii_case(role) || item.to_ascii_lowercase().contains(&role_l))
+        })
+        .collect();
+    if matches.is_empty() {
+        return select(role, preferred, catalog, visited, false);
+    }
+    matches.sort_by_key(|model| std::cmp::Reverse(model.memory.unwrap_or(0)));
+    let chosen = matches[0];
+    let substituted_from = preferred.filter(|id| *id != chosen.id).map(|id| id.to_string());
+    Some(choice(chosen, substituted_from))
+}
+
 /// Pick a model for `role`. `visited` models are skipped. The caller inserts a model after it fails.
 pub fn select(
     role: &str,

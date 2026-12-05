@@ -92,8 +92,8 @@ impl Orchestrator {
             let prefer = if spec.role == AgentRole::Synthesizer { preferred } else { None };
             let choice = {
                 let saver = self.mode_of(id) == OrchestratorMode::ResourceSaver;
-                let fresh = select::select(role, prefer, catalog, &used_in_wave, saver);
-                fresh.or_else(|| select::select(role, prefer, catalog, &HashSet::new(), saver))
+                let fresh = select::select_for_turn(role, prefer, catalog, &used_in_wave, saver);
+                fresh.or_else(|| select::select_for_turn(role, prefer, catalog, &HashSet::new(), saver))
             };
             let Some(choice) = choice else {
                 self.fail_node(id, &spec.id, "no healthy model is available");

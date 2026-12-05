@@ -67,6 +67,10 @@ impl Orchestrator {
         self.cfg.enabled
     }
 
+    pub fn wants_diff_review(&self) -> bool {
+        self.cfg.enabled && self.cfg.mode == crate::config::OrchestratorMode::Consensus
+    }
+
     pub fn observe_host(&self, total: Option<u64>, available: Option<u64>, reserve: u64, offload: bool) {
         let mut inner = self.inner.lock().expect("orchestrator");
         inner.gpus.observe_host(total, available, reserve, offload);

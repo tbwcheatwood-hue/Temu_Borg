@@ -101,6 +101,11 @@ pub struct AgentRequest {
     pub approval: Option<ApprovalContext>,
     pub node_id: Option<String>,
     pub node_name: Option<String>,
+    /// `legacy` keeps the original loop. `ask`, `plan`, and `agent` are the IDE modes.
+    pub ide_mode: super::ide_loop::IdeMode,
+    /// `0` uses the configured turn limit. IDE agent runs default to 25.
+    pub max_steps: usize,
+    pub diff_review: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -183,6 +188,12 @@ pub enum AgentEvent {
     },
     Error { message: String },
     Done { content: String, turns: usize, protocol: String },
+    PhaseChange { phase: String },
+    PlanReady { plan: Value },
+    FileChanged { path: String, turn_id: String },
+    VerifyResult { command: String, exit_code: i32, ok: bool, output: String },
+    CheckpointCreated { turn_id: String },
+    TurnComplete { turn_id: String, content: String },
 }
 
 fn epoch_ms() -> u64 {
@@ -209,10 +220,14 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
         })
         .await;
 
-    let definitions = service.agent_definitions();
+    let definitions: Vec<_> = service
+        .agent_definitions()
+        .into_iter()
+        .filter(|tool| super::ide_loop::tool_visible(request.ide_mode, &tool.name))
+        .collect();
     let schemas: Vec<Value> = definitions.iter().map(openai_tool).collect();
     let mut messages = request.messages.clone();
-    install_guidance(&mut messages, protocol, &schemas, &request.workspace);
+    install_guidance(&mut messages, protocol, &schemas, &request.workspace, request.ide_mode);
 
     let policy = service.policy_for(&request.workspace);
     let limits = service.limits();
@@ -225,6 +240,24 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
     let mut outcomes: Vec<Outcome> = Vec::new();
     let offered: Vec<String> = definitions.iter().map(|tool| tool.name.clone()).collect();
     let mut final_text = String::new();
+    let mut ide = IdeRuntime {
+        mode: request.ide_mode,
+        turn_id: uuid::Uuid::new_v4().simple().to_string(),
+        checkpointed: false,
+        mutated: false,
+        repairs: 0,
+        guard: super::ide_loop::LoopGuard::default(),
+        verify_cmd: None,
+        halt: false,
+        stop_note: None,
+    };
+    if request.ide_mode != crate::tools::ide_loop::IdeMode::Legacy {
+        let phase = match request.ide_mode {
+            super::ide_loop::IdeMode::Plan | super::ide_loop::IdeMode::Ask => "planning",
+            _ => "editing",
+        };
+        let _ = events.send(AgentEvent::PhaseChange { phase: phase.into() }).await;
+    }
     let run_started = Instant::now();
     let mut first_ttft_ms: Option<u64> = None;
     let mut total_tokens_generated: Option<u64> = None;
@@ -246,6 +279,12 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
             return;
         }
         messages = super::assemble::prune_messages(&messages, 6, 24_000);
+        if request.max_steps > 0 && turn >= request.max_steps {
+            let message = format!("stopped: max_steps {} reached", request.max_steps);
+            let _ = events.send(AgentEvent::Error { message: message.clone() }).await;
+            final_text = message;
+            break;
+        }
         if orchestrator.delegate(turn).is_err() {
             let message = format!("stopped: turn limit {} reached", limits.max_turns);
             let _ = events.send(AgentEvent::Error { message: message.clone() }).await;
@@ -329,7 +368,7 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
                             messages.push(json!({"role":"user","content": "That reply did not call a tool. Call one tool with the tool API. Do not describe the command in prose."}));
                         } else {
                             protocol = Protocol::Assisted;
-                            install_guidance(&mut messages, protocol, &schemas, &request.workspace);
+                            install_guidance(&mut messages, protocol, &schemas, &request.workspace, request.ide_mode);
                             messages.push(json!({"role":"user","content": NUDGE}));
                         }
                         let _ = events
@@ -343,8 +382,24 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
                         final_text = message;
                         break;
                     }
+                    if request.ide_mode == super::ide_loop::IdeMode::Plan
+                        && let Some(plan) = super::ide_loop::parse_plan(&text)
+                    {
+                        let _ = events.send(AgentEvent::PlanReady { plan: plan.clone() }).await;
+                        final_text = plan.to_string();
+                        let _ = events.send(AgentEvent::Text { delta: final_text.clone() }).await;
+                        break;
+                    }
                     if hold_finish(&mut messages, &mut finish_rejects, limits.max_format_retries, &text, &text, true, &request.workspace, &outcomes, &events).await {
                         continue;
+                    }
+                    if consider_finish(&request, &mut ide, &mut messages, &policy, &events).await {
+                        continue;
+                    }
+                    if let Some(note) = ide.stop_note.take() {
+                        final_text = note;
+                        let _ = events.send(AgentEvent::Text { delta: final_text.clone() }).await;
+                        break;
                     }
                     if !text.is_empty() {
                         let _ = events.send(AgentEvent::Text { delta: text.clone() }).await;
@@ -390,6 +445,16 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
                                 rejected_finish = true;
                                 break;
                             }
+                            if consider_finish(&request, &mut ide, &mut messages, &policy, &events).await {
+                                rejected_finish = true;
+                                break;
+                            }
+                            if let Some(note) = ide.stop_note.take() {
+                                final_text = note;
+                                let _ = events.send(AgentEvent::Text { delta: final_text.clone() }).await;
+                                finished = true;
+                                break;
+                            }
                             final_text = summary;
                             if !final_text.is_empty() {
                                 let _ = events.send(AgentEvent::Text { delta: final_text.clone() }).await;
@@ -409,11 +474,21 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
                             request.approval.as_ref(),
                             &execution_id,
                             &session_id,
+                            &mut ide,
                         )
                         .await
                         else {
                             return;
                         };
+                        if ide.halt {
+                            let message = format!(
+                                "stopped: `{}` failed twice with the same arguments. Change the call or try a different tool.",
+                                call.name
+                            );
+                            let _ = events.send(AgentEvent::Error { message: message.clone() }).await;
+                            final_text = message;
+                            break;
+                        }
                         total_tool_duration_ms = total_tool_duration_ms.saturating_add(tool_ms);
                         outcomes.push(Outcome { name: result.name.clone(), ok: result.ok, output: result.output.clone() });
                         if structured {
@@ -425,6 +500,9 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
                         } else {
                             messages.push(prompt::tool_result_message(&result.name, &result.output, result.ok));
                         }
+                    }
+                    if ide.halt {
+                        break;
                     }
                     if rejected_finish {
                         continue;
@@ -470,6 +548,14 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
                         .await
                         {
                             continue;
+                        }
+                        if consider_finish(&request, &mut ide, &mut messages, &policy, &events).await {
+                            continue;
+                        }
+                        if let Some(note) = ide.stop_note.take() {
+                            final_text = note;
+                            let _ = events.send(AgentEvent::Text { delta: final_text.clone() }).await;
+                            break;
                         }
                         final_text = summary;
                         if !final_text.is_empty() {
@@ -526,6 +612,14 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
                         {
                             continue;
                         }
+                        if consider_finish(&request, &mut ide, &mut messages, &policy, &events).await {
+                            continue;
+                        }
+                        if let Some(note) = ide.stop_note.take() {
+                            final_text = note;
+                            let _ = events.send(AgentEvent::Text { delta: final_text.clone() }).await;
+                            break;
+                        }
                         final_text = model_turn.content.clone();
                         if !final_text.is_empty() {
                             let _ = events.send(AgentEvent::Text { delta: final_text.clone() }).await;
@@ -567,14 +661,27 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
                             request.approval.as_ref(),
                             &execution_id,
                             &session_id,
+                            &mut ide,
                         )
                         .await
                         else {
                             return;
                         };
+                        if ide.halt {
+                            let message = format!(
+                                "stopped: `{}` failed twice with the same arguments. Change the call or try a different tool.",
+                                call.name
+                            );
+                            let _ = events.send(AgentEvent::Error { message: message.clone() }).await;
+                            final_text = message;
+                            break;
+                        }
                         total_tool_duration_ms = total_tool_duration_ms.saturating_add(tool_ms);
                         outcomes.push(Outcome { name: result.name.clone(), ok: result.ok, output: result.output.clone() });
                         messages.push(prompt::tool_result_message(&result.name, &result.output, result.ok));
+                    }
+                    if ide.halt {
+                        break;
                     }
                     if let Some(done) = finish_if_qr_ready(&outcomes, &request.messages) {
                         final_text = done.clone();
@@ -597,6 +704,11 @@ pub async fn run(service: &ToolService, request: AgentRequest, events: mpsc::Sen
     )
     .await;
 
+    if request.ide_mode != crate::tools::ide_loop::IdeMode::Legacy {
+        let _ = events
+            .send(AgentEvent::TurnComplete { turn_id: ide.turn_id.clone(), content: final_text.clone() })
+            .await;
+    }
     let _ = events
         .send(AgentEvent::Done { content: final_text, turns: turn, protocol: protocol.as_str().into() })
         .await;
@@ -699,6 +811,88 @@ fn done_request(call: &ToolCall) -> AgentEvent {
     }
 }
 
+struct IdeRuntime {
+    mode: super::ide_loop::IdeMode,
+    turn_id: String,
+    checkpointed: bool,
+    mutated: bool,
+    repairs: u8,
+    guard: super::ide_loop::LoopGuard,
+    verify_cmd: Option<String>,
+    halt: bool,
+    stop_note: Option<String>,
+}
+
+/// `true` means the loop should take another step (verification asked for a fix).
+async fn consider_finish(
+    request: &AgentRequest,
+    ide: &mut IdeRuntime,
+    messages: &mut Vec<Value>,
+    policy: &super::sandbox::SandboxPolicy,
+    events: &mpsc::Sender<AgentEvent>,
+) -> bool {
+    if ide.mode == super::ide_loop::IdeMode::Agent && ide.mutated {
+        let _ = events.send(AgentEvent::PhaseChange { phase: "verifying".into() }).await;
+    }
+    let (mut decision, mut message) = super::ide_loop::finish_gate(
+        ide.mode,
+        ide.mutated,
+        &mut ide.repairs,
+        &request.workspace,
+        policy,
+        &mut ide.verify_cmd,
+    )
+    .await;
+    if ide.mode == super::ide_loop::IdeMode::Agent && ide.mutated && !message.is_empty() {
+        let ok = matches!(decision, super::ide_loop::FinishDecision::Accept);
+        let _ = events
+            .send(AgentEvent::VerifyResult {
+                command: ide.verify_cmd.clone().unwrap_or_default(),
+                exit_code: if ok { 0 } else { 1 },
+                ok,
+                output: message.clone(),
+            })
+            .await;
+    }
+    if request.diff_review
+        && matches!(decision, super::ide_loop::FinishDecision::Accept)
+        && ide.checkpointed
+        && let Ok(turn) = crate::ide::checkpoint::diff(&request.workspace, &ide.turn_id)
+    {
+            let text = turn.files.iter().map(|file| file.diff.as_str()).collect::<Vec<_>>().join("\n");
+            let review = crate::orchestrator::consensus::review_diff(&text);
+            let _ = events
+                .send(AgentEvent::VerifyResult {
+                    command: "diff-review".into(),
+                    exit_code: if review.approved { 0 } else { 1 },
+                    ok: review.approved,
+                    output: review.summary.clone(),
+                })
+                .await;
+            if !review.approved {
+                ide.repairs = ide.repairs.saturating_add(1);
+                message = format!("DIFF REVIEW FAILED: {}", review.summary);
+                decision = if ide.repairs >= 3 {
+                    super::ide_loop::FinishDecision::Stopped
+                } else {
+                    super::ide_loop::FinishDecision::Repair
+                };
+            }
+    }
+    match decision {
+        super::ide_loop::FinishDecision::Accept => false,
+        super::ide_loop::FinishDecision::Repair => {
+            let _ = events.send(AgentEvent::PhaseChange { phase: "fixing".into() }).await;
+            messages.push(json!({"role":"user","content": message}));
+            true
+        }
+        super::ide_loop::FinishDecision::Stopped => {
+            ide.stop_note = Some(message);
+            false
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_one(
     service: &ToolService,
@@ -711,6 +905,7 @@ async fn execute_one(
     approval: Option<&ApprovalContext>,
     execution_id: &str,
     session_id: &str,
+    ide: &mut IdeRuntime,
 ) -> Option<(ToolResult, u64)> {
     let args = if call.arguments.is_null() {
         json!({})
@@ -748,6 +943,25 @@ async fn execute_one(
         failures.observe(call, false);
         emit_tool_failure(events, &res, execution_id, session_id, "not_required", 0, &out).await;
         return Some((res, 0));
+    }
+    if let Err(message) = super::ide_loop::authorize(ide.mode, &call.name) {
+        let res = ToolResult { id: call.id.clone(), name: call.name.clone(), ok: false, output: message.clone() };
+        failures.observe(call, false);
+        emit_tool_failure(events, &res, execution_id, session_id, "not_required", 0, &message).await;
+        return Some((res, 0));
+    }
+    if super::ide_loop::is_mutation(&call.name) && ide.mode == super::ide_loop::IdeMode::Agent && !ide.checkpointed {
+        match crate::ide::checkpoint::create(workspace, &ide.turn_id) {
+            Ok(_) => {
+                ide.checkpointed = true;
+                let _ = events.send(AgentEvent::CheckpointCreated { turn_id: ide.turn_id.clone() }).await;
+            }
+            Err(message) => {
+                let res = ToolResult { id: call.id.clone(), name: call.name.clone(), ok: false, output: message.clone() };
+                emit_tool_failure(events, &res, execution_id, session_id, "not_required", 0, &message).await;
+                return Some((res, 0));
+            }
+        }
     }
     if call.name.is_empty() {
         let out = "tool call has no name".to_string();
@@ -844,6 +1058,22 @@ async fn execute_one(
     let tool_started = Instant::now();
     let mut result = until_disconnect(events, service.execute(policy, call)).await?;
     let tool_duration_ms = tool_started.elapsed().as_millis() as u64;
+    if result.ok && matches!(call.name.as_str(), "write_file" | "edit_file" | "delete_file") {
+        ide.mutated = true;
+        if let Some(path) = call.arguments.get("path").and_then(|v| v.as_str()) {
+            let _ = events
+                .send(AgentEvent::FileChanged { path: path.to_string(), turn_id: ide.turn_id.clone() })
+                .await;
+        }
+    }
+    if ide.mode != crate::tools::ide_loop::IdeMode::Legacy
+        && matches!(
+            ide.guard.observe(&call.name, &call.arguments.to_string(), result.ok),
+            super::ide_loop::LoopAction::Halt
+        )
+    {
+        ide.halt = true;
+    }
 
     let seen = failures.observe(call, result.ok);
     if !result.ok
@@ -1156,7 +1386,7 @@ fn native_assistant(content: &str, calls: &[ToolCall]) -> Value {
     })
 }
 
-fn install_guidance(messages: &mut Vec<Value>, protocol: Protocol, schemas: &[Value], workspace: &Path) {
+fn install_guidance(messages: &mut Vec<Value>, protocol: Protocol, schemas: &[Value], workspace: &Path, mode: super::ide_loop::IdeMode) {
     let mut guidance = match protocol {
         Protocol::Native => prompt::native_instructions().to_string(),
         Protocol::Assisted => prompt::assisted_instructions(schemas),
@@ -1165,6 +1395,11 @@ fn install_guidance(messages: &mut Vec<Value>, protocol: Protocol, schemas: &[Va
     if !map.is_empty() && !guidance.contains("REPO MAP:") {
         guidance.push_str("\n\nREPO MAP:\n");
         guidance.push_str(&map);
+    }
+    let mode_text = super::ide_loop::mode_instructions(mode);
+    if !mode_text.is_empty() && !guidance.contains(mode_text.as_str()) {
+        guidance.push_str("\n\n");
+        guidance.push_str(&mode_text);
     }
     if let Some(first) = messages.first_mut()
         && first.get("role").and_then(|v| v.as_str()) == Some("system")
@@ -1331,6 +1566,9 @@ mod tests {
             approval: None,
             node_id: None,
             node_name: None,
+            ide_mode: crate::tools::ide_loop::IdeMode::Legacy,
+            max_steps: 0,
+            diff_review: false,
         };
         run(&service, request, tx).await;
         let text = std::fs::read_to_string(root.path().join("job/hello.txt")).unwrap();
@@ -1401,6 +1639,9 @@ mod tests {
             approval: None,
             node_id: None,
             node_name: None,
+            ide_mode: crate::tools::ide_loop::IdeMode::Legacy,
+            max_steps: 0,
+            diff_review: false,
         };
         run(&service, request, tx).await;
         let text = std::fs::read_to_string(root.path().join("job/note.txt")).unwrap();
@@ -1453,6 +1694,9 @@ mod tests {
             approval: None,
             node_id: None,
             node_name: None,
+            ide_mode: crate::tools::ide_loop::IdeMode::Legacy,
+            max_steps: 0,
+            diff_review: false,
         };
         let task = tokio::spawn(async move { run(&service, request, tx).await });
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -1546,6 +1790,9 @@ mod tests {
             approval: None,
             node_id: None,
             node_name: None,
+            ide_mode: crate::tools::ide_loop::IdeMode::Legacy,
+            max_steps: 0,
+            diff_review: false,
         };
         run(&service, request, tx).await;
         assert_eq!(std::fs::read_to_string(root.path().join("job/hello.txt")).unwrap(), "hello");
@@ -1615,6 +1862,9 @@ mod tests {
             approval: None,
             node_id: None,
             node_name: None,
+            ide_mode: crate::tools::ide_loop::IdeMode::Legacy,
+            max_steps: 0,
+            diff_review: false,
         };
         run(&service, request, tx).await;
         let mut saw = false;
@@ -1701,6 +1951,9 @@ mod tests {
             }),
             node_id: Some("node-1".into()),
             node_name: Some("alpha".into()),
+            ide_mode: crate::tools::ide_loop::IdeMode::Legacy,
+            max_steps: 0,
+            diff_review: false,
         };
         let service_c = Arc::clone(&service);
         let task = tokio::spawn(async move { run(service_c.as_ref(), req_deny, tx).await });
@@ -1733,6 +1986,9 @@ mod tests {
             }),
             node_id: Some("node-1".into()),
             node_name: Some("alpha".into()),
+            ide_mode: crate::tools::ide_loop::IdeMode::Legacy,
+            max_steps: 0,
+            diff_review: false,
         };
         let service_c2 = Arc::clone(&service);
         let task2 = tokio::spawn(async move { run(service_c2.as_ref(), req_allow, tx2).await });
@@ -1808,6 +2064,9 @@ mod tests {
                 approval: None,
                 node_id: None,
                 node_name: None,
+                ide_mode: crate::tools::ide_loop::IdeMode::Legacy,
+                max_steps: 0,
+                diff_review: false,
             };
             run(&service, request, tx).await;
             let mut saw_error = false;
@@ -1878,6 +2137,9 @@ mod tests {
             approval: None,
             node_id: None,
             node_name: None,
+            ide_mode: crate::tools::ide_loop::IdeMode::Legacy,
+            max_steps: 0,
+            diff_review: false,
         };
         run(&service, request, tx).await;
         let mut saw_error = false;
@@ -1948,6 +2210,9 @@ mod tests {
             approval: None,
             node_id: None,
             node_name: None,
+            ide_mode: crate::tools::ide_loop::IdeMode::Legacy,
+            max_steps: 0,
+            diff_review: false,
         };
         run(&service, request, tx).await;
         let mut list_dir_ok = false;
@@ -2015,6 +2280,9 @@ mod tests {
             approval: None,
             node_id: None,
             node_name: None,
+            ide_mode: crate::tools::ide_loop::IdeMode::Legacy,
+            max_steps: 0,
+            diff_review: false,
         };
         run(&service, request, tx).await;
         let mut errors = Vec::new();

@@ -78,6 +78,16 @@ pub async fn run_with_session(
     let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let temperature = body.get("temperature").and_then(|v| v.as_f64());
     let max_tokens = body.get("max_tokens").and_then(|v| v.as_u64());
+    let ide_mode = match crate::tools::ide_loop::IdeMode::parse(body.get("mode").and_then(|v| v.as_str()).unwrap_or("legacy")) {
+        Ok(mode) => mode,
+        Err(message) => return openai(StatusCode::BAD_REQUEST, message),
+    };
+    let max_steps = body.get("max_steps").and_then(|v| v.as_u64()).map(|n| n as usize).unwrap_or(match ide_mode {
+        crate::tools::ide_loop::IdeMode::Agent => 25,
+        crate::tools::ide_loop::IdeMode::Ask | crate::tools::ide_loop::IdeMode::Plan => 8,
+        crate::tools::ide_loop::IdeMode::Legacy => 0,
+    });
+    let diff_review = body.get("diff_review").and_then(|v| v.as_bool()).unwrap_or_else(|| state.orchestrator.wants_diff_review());
     let workspace = match state.tools.prepare_workspace(body.get("workspace").and_then(|v| v.as_str())) {
         Ok(path) => path,
         Err(message) => return openai(StatusCode::BAD_REQUEST, message),
@@ -116,6 +126,9 @@ pub async fn run_with_session(
         }),
         node_id: resolved.node_id,
         node_name: resolved.node_name,
+        ide_mode,
+        max_steps,
+        diff_review,
     };
     let (tx, rx) = mpsc::channel(128);
     let tools = Arc::clone(&state.tools);
@@ -191,7 +204,13 @@ pub async fn run_with_session(
             | AgentEvent::ToolCallDelta { .. }
             | AgentEvent::ToolStart { .. }
             | AgentEvent::ToolApprovalRequired { .. }
-            | AgentEvent::ToolError { .. } => {}
+            | AgentEvent::ToolError { .. }
+            | AgentEvent::PhaseChange { .. }
+            | AgentEvent::PlanReady { .. }
+            | AgentEvent::FileChanged { .. }
+            | AgentEvent::VerifyResult { .. }
+            | AgentEvent::CheckpointCreated { .. }
+            | AgentEvent::TurnComplete { .. } => {}
         }
     }
     Json(json!({
@@ -373,8 +392,8 @@ impl Stream for Sse {
         match Pin::new(&mut this.rx).poll_recv(cx) {
             Poll::Ready(Some(event)) => {
                 let line = match serde_json::to_string(&event) {
-                    Ok(json) => format!("data: {json}\n\n"),
-                    Err(_) => "data: {\"type\":\"error\",\"message\":\"event encoding failed\"}\n\n".into(),
+                    Ok(json) => crate::data::streaming::format_sse(&json),
+                    Err(_) => crate::data::streaming::format_sse("{\"type\":\"error\",\"message\":\"event encoding failed\"}"),
                 };
                 Poll::Ready(Some(Ok(axum::body::Bytes::from(line))))
             }

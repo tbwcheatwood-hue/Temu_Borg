@@ -99,6 +99,23 @@ fn infer_verdict(output: &str) -> Verdict {
     }
 }
 
+/// Local diff review used when the IDE asks for a final check. A security FAIL vetoes the turn.
+pub fn review_diff(diff: &str) -> Consensus {
+    let lower = diff.to_ascii_lowercase();
+    let secret = lower.contains("begin private key") || lower.contains("aws_secret_access_key");
+    let verdict = JudgeVerdict {
+        judge_id: "diff-review".into(),
+        kind: JudgeKind::Security,
+        verdict: if secret { Verdict::Fail } else { Verdict::Pass },
+        confidence: if secret { 0.95 } else { 0.7 },
+        findings: vec![if secret { "secret material in the diff".into() } else { "no secret markers in the diff".into() }],
+        evidence: Vec::new(),
+        risks: if secret { vec!["credential leak".into()] } else { Vec::new() },
+        corrections: if secret { vec!["remove the secret before keeping the turn".into()] } else { Vec::new() },
+    };
+    evaluate(&[verdict], 1)
+}
+
 /// `min_passes` counts primary judges (correctness, security, architecture), not the quality judge.
 pub fn evaluate(verdicts: &[JudgeVerdict], min_passes: usize) -> Consensus {
     if verdicts.is_empty() {

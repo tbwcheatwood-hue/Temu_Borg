@@ -17,7 +17,7 @@ use crate::data::streaming::ProxyClient;
 use crate::discovery::Beacon;
 use crate::hardware::traits::HardwareAdapter;
 use crate::identity::GatewayAuth;
-use crate::ide::{fs, tail, terminal};
+use crate::ide::{checkpoint, fs, tail, terminal};
 use crate::llama::{child_reusable, model_path_allowed, plan, LlamaBins, LlamaPlan, RpcPeer};
 use crate::lms::LmsAdapter;
 use crate::telemetry::TelemetryHub;
@@ -295,10 +295,12 @@ pub fn app(state: GatewayState) -> AxumRouter {
     // require the admin key; the terminal WebSocket authenticates on the
     // first frame (admin key) or Bearer header.
     let ide_fs = fs::router().layer(axum::middleware::from_fn_with_state(state.clone(), require_admin_key));
+    let ide_ckpt = checkpoint::router().layer(axum::middleware::from_fn_with_state(state.clone(), require_admin_key));
     let ide_term_rest =
         terminal::rest_router().layer(axum::middleware::from_fn_with_state(state.clone(), require_admin_key));
     let ide = AxumRouter::new()
         .nest("/api/fs", ide_fs)
+        .merge(ide_ckpt)
         .merge(ide_term_rest)
         .merge(terminal::ws_router())
         .layer(axum::middleware::from_fn_with_state(state.clone(), require_ide_loopback));

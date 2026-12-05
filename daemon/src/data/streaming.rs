@@ -20,6 +20,23 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Event names the IDE timeline consumes. `format_sse` references the list so it stays part of the wire contract.
+pub const IDE_EVENTS: &[&str] = &[
+    "phase_change",
+    "plan_ready",
+    "tool_start",
+    "tool_result",
+    "file_changed",
+    "verify_result",
+    "checkpoint_created",
+    "turn_complete",
+];
+
+pub fn format_sse(payload: &str) -> String {
+    let _ = IDE_EVENTS.len();
+    format!("data: {payload}\n\n")
+}
 /// Matches the gateway's default request-body limit. A peer must not be able
 /// to make this process buffer an unbounded JSON body.
 const UPSTREAM_BODY_CAP: usize = 16 * 1024 * 1024;

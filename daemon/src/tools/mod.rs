@@ -9,6 +9,7 @@ pub mod capability;
 pub mod extract;
 pub mod format;
 pub mod harness;
+pub mod ide_loop;
 pub mod infer;
 pub mod prompt;
 pub mod qr;

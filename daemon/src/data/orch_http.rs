@@ -209,6 +209,9 @@ impl GatewayCompleter {
             approval: None,
             node_id: resolved.node_id.clone(),
             node_name: resolved.node_name.clone(),
+            ide_mode: crate::tools::ide_loop::IdeMode::Legacy,
+            max_steps: 0,
+            diff_review: false,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let tools = std::sync::Arc::clone(&self.state.tools);
