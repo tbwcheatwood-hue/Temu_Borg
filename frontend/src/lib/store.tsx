@@ -34,9 +34,10 @@ export interface TerminalTabSummary {
 
 export interface TerminalCommandAction {
   id: string;
-  kind: "new-tab" | "focus-tab" | "open-tail";
+  kind: "new-tab" | "focus-tab" | "open-tail" | "reveal";
   nodeId?: string;
   tabId?: string;
+  cwd?: string;
 }
 
 export interface PipelineLaunchRequest {
@@ -171,6 +172,7 @@ interface WorkspaceState {
   setFileDirty: (id: string, dirty: boolean) => void;
   closeFile: (id: string) => void;
   closeOthers: (id: string) => void;
+  renameOpenPaths: (from: string, to: string) => void;
   registerEditorBridge: (bridge: EditorBridge | null) => void;
   insertAtCursor: (text: string) => InsertAtCursorResult;
   editorSelection: EditorSelection | null;
@@ -224,6 +226,9 @@ interface WorkspaceState {
   clearPipelineLaunch: () => void;
   activeActivity: "explorer" | "nodes" | "pipelines";
   setActiveActivity: (a: "explorer" | "nodes" | "pipelines") => void;
+  explorerView: "files" | "search";
+  setExplorerView: (view: "files" | "search") => void;
+  requestExplorerSearch: () => void;
   centerView: CenterView;
   setCenterView: (v: CenterView) => void;
   nodeGridVisible: boolean;
@@ -331,6 +336,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [pipelineLaunchRequest, setPipelineLaunchRequest] = useState<PipelineLaunchRequest | null>(null);
 
   const [activeActivity, setActiveActivity] = useState<"explorer" | "nodes" | "pipelines">("explorer");
+  const [explorerView, setExplorerView] = useState<"files" | "search">("files");
+  const requestExplorerSearch = useCallback(() => {
+    setSidebarCollapsed(false);
+    setActiveActivity("explorer");
+    setExplorerView("search");
+  }, []);
   const [centerView, setCenterView] = useState<CenterView>("editor");
   const [nodeGridVisible, setNodeGridVisible] = useState(true);
   const [pendingEditorJump, setPendingEditorJump] = useState<PendingEditorJump | null>(null);
@@ -500,6 +511,21 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const closeOthers = useCallback((id: string) => {
     setOpenFiles((prev) => prev.filter((f) => f.id === id));
     setActiveFileId(id);
+  }, []);
+
+  const renameOpenPaths = useCallback((from: string, to: string) => {
+    const rewrite = (path: string) => {
+      if (path === from) return to;
+      if (path.startsWith(`${from}/`)) return `${to}${path.slice(from.length)}`;
+      return path;
+    };
+    setOpenFiles((prev) =>
+      prev.map((file) => {
+        const next = rewrite(file.path);
+        if (next === file.path) return file;
+        return { ...file, path: next, name: next.split("/").pop() || next };
+      }),
+    );
   }, []);
 
   const setActiveFile = useCallback((id: string | null) => {
@@ -786,6 +812,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setFileDirty,
       closeFile,
       closeOthers,
+      renameOpenPaths,
       registerEditorBridge,
       insertAtCursor,
       editorSelection,
@@ -839,6 +866,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       clearPipelineLaunch,
       activeActivity,
       setActiveActivity,
+      explorerView,
+      setExplorerView,
+      requestExplorerSearch,
       centerView,
       setCenterView,
       nodeGridVisible,
@@ -862,6 +892,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setFileDirty,
       closeFile,
       closeOthers,
+      renameOpenPaths,
       registerEditorBridge,
       insertAtCursor,
       editorSelection,
@@ -910,6 +941,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       requestPipelineLaunch,
       clearPipelineLaunch,
       activeActivity,
+      explorerView,
+      requestExplorerSearch,
       centerView,
       nodeGridVisible,
     ],

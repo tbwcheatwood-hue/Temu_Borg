@@ -727,10 +727,13 @@ export interface FsEntry {
   type: "dir" | "file" | "symlink";
   size: number;
   modified: string | null;
+  ignored?: boolean;
 }
 
-export async function fsList(path: string): Promise<{ path: string; entries: FsEntry[] }> {
-  const body = await (await request(`/api/fs/list?path=${encodeURIComponent(path)}`, {}, "admin")).json();
+export async function fsList(path: string, includeIgnored = false): Promise<{ path: string; entries: FsEntry[] }> {
+  const params = new URLSearchParams({ path });
+  if (includeIgnored) params.set("include_ignored", "true");
+  const body = await (await request(`/api/fs/list?${params.toString()}`, {}, "admin")).json();
   return body as { path: string; entries: FsEntry[] };
 }
 
@@ -849,6 +852,39 @@ export async function fsWrite(path: string, content: string): Promise<{ ok: bool
   return body;
 }
 
+export async function fsCreateFile(path: string): Promise<{ ok: boolean; message: string }> {
+  const body = await (
+    await request(`/api/fs/file?path=${encodeURIComponent(path)}`, { method: "POST" }, "admin")
+  ).json();
+  return body;
+}
+
+export async function fsRename(from: string, to: string): Promise<{ ok: boolean; message: string }> {
+  const body = await (
+    await request(
+      "/api/fs/rename",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ from, to }) },
+      "admin",
+    )
+  ).json();
+  return body;
+}
+
+export async function fsDuplicate(path: string, dest?: string): Promise<{ ok: boolean; path: string; message: string }> {
+  const body = await (
+    await request(
+      "/api/fs/duplicate",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path, dest }),
+      },
+      "admin",
+    )
+  ).json();
+  return body;
+}
+
 export async function fsMkdir(path: string): Promise<{ ok: boolean; message: string }> {
   const body = await (
     await request(
@@ -858,6 +894,36 @@ export async function fsMkdir(path: string): Promise<{ ok: boolean; message: str
     )
   ).json();
   return body;
+}
+
+export interface FsIndexedFile {
+  path: string;
+  ignored: boolean;
+}
+
+export async function fsFiles(includeIgnored = false): Promise<{ files: FsIndexedFile[]; truncated: boolean }> {
+  const query = includeIgnored ? "?include_ignored=true" : "";
+  const body = await (await request(`/api/fs/files${query}`, {}, "admin")).json();
+  return body as { files: FsIndexedFile[]; truncated: boolean };
+}
+
+export interface FsSearchHit {
+  path: string;
+  line: number;
+  column: number;
+  preview: string;
+}
+
+export async function fsSearch(
+  q: string,
+  regex = false,
+  includeIgnored = false,
+): Promise<{ matches: FsSearchHit[]; truncated: boolean }> {
+  const params = new URLSearchParams({ q });
+  if (regex) params.set("regex", "true");
+  if (includeIgnored) params.set("include_ignored", "true");
+  const body = await (await request(`/api/fs/search?${params.toString()}`, {}, "admin")).json();
+  return body as { matches: FsSearchHit[]; truncated: boolean };
 }
 
 export async function fsDelete(path: string, recursive = false): Promise<{ ok: boolean; message: string }> {

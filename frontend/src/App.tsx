@@ -13,6 +13,7 @@ import { TerminalPanel } from "./components/TerminalPanel";
 import { AssistantPanel } from "./components/AssistantPanel";
 import { TelemetryHeader } from "./components/TelemetryHeader";
 import { CommandPalette } from "./components/CommandPalette";
+import { QuickOpen } from "./components/QuickOpen";
 import { ToastStack } from "./components/ToastStack";
 
 const SIDEBAR_MIN = 15;
@@ -142,6 +143,7 @@ export default function App() {
     activeActivity,
     setActiveActivity,
     centerView,
+    requestExplorerSearch,
   } = useWorkspace();
   const { commandPaletteOpen, setCommandPaletteOpen } = useCommandPalette();
 
@@ -178,6 +180,11 @@ export default function App() {
         setCommandPaletteOpen(!commandPaletteOpen);
         return;
       }
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && key === "f") {
+        e.preventDefault();
+        requestExplorerSearch();
+        return;
+      }
       if (commandPaletteOpen) return;
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && key === "z") {
         e.preventDefault();
@@ -201,6 +208,7 @@ export default function App() {
   }, [
     commandPaletteOpen,
     setCommandPaletteOpen,
+    requestExplorerSearch,
     sidebarCollapsed,
     setSidebarCollapsed,
     terminalCollapsed,
@@ -411,6 +419,7 @@ export default function App() {
       </footer>
 
       <CommandPalette />
+      <QuickOpen />
       <ToastStack />
     </div>
   );

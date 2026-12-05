@@ -283,6 +283,16 @@ function TerminalPaneView({
     }
   }, []);
 
+  useEffect(() => {
+    if (!focused) return;
+    const onLine = (event: Event) => {
+      const text = (event as CustomEvent<string>).detail;
+      if (typeof text === "string" && text.length > 0) sendRawToPty(text);
+    };
+    window.addEventListener("lm-swarm-terminal-line", onLine);
+    return () => window.removeEventListener("lm-swarm-terminal-line", onLine);
+  }, [focused, sendRawToPty]);
+
   const sendBroadcastToPty = useCallback((data: string) => {
     const ws = wsRef.current;
     if (!acceptedRef.current || !ws || ws.readyState !== WebSocket.OPEN) {
@@ -1206,6 +1216,10 @@ function SwarmTailView({ active }: { active: boolean }) {
   );
 }
 
+function shellQuote(path: string): string {
+  return `'${path.split("'").join(`'\\''`)}'`;
+}
+
 export const TerminalPanel = memo(function TerminalPanel() {
   const {
     setActiveTerminal,
@@ -1543,8 +1557,17 @@ export const TerminalPanel = memo(function TerminalPanel() {
       setActiveTabId(act.tabId);
     } else if (act.kind === "new-tab") {
       createNewTab(act.nodeId);
+    } else if (act.kind === "reveal") {
+      const cwd = act.cwd || ".";
+      const group = tabs.find((tab) => tab.id === activeTabId);
+      const paneId = group ? focusedPaneByTab[group.id] ?? group.panes[0]?.id : undefined;
+      if (paneId && paneSendersRef.current.has(paneId)) {
+        window.dispatchEvent(new CustomEvent("lm-swarm-terminal-line", { detail: `cd ${shellQuote(cwd)}\n` }));
+      } else {
+        createNewTab(act.nodeId, null, "", cwd);
+      }
     }
-  }, [terminalAction, clearTerminalAction, createNewTab]);
+  }, [terminalAction, clearTerminalAction, createNewTab, tabs, activeTabId, focusedPaneByTab]);
 
   // Escape closes session picker popover cleanly unless Command Palette is on top
   useEffect(() => {
