@@ -150,15 +150,43 @@ pub fn edit_file(root: &Path, user_path: &str, old: &str, new: &str, max_write: 
         return Err("old text is empty; write_file replaces a whole file".into());
     }
     let current = read_file(root, user_path, max_write.max(8 * 1024 * 1024))?;
-    let count = current.matches(old).count();
+    if current.contains("[truncated at ") && current.ends_with(" bytes]") {
+        return Err("file is too large to edit safely".into());
+    }
+    let (matched, replacement) = align_line_endings(&current, old, new)?;
+    let updated = current.replacen(&matched, &replacement, 1);
+    write_file(root, user_path, &updated, max_write)
+}
+
+/// Match `old` against either LF or CRLF text and write `new` with the file's ending.
+fn align_line_endings(current: &str, old: &str, new: &str) -> Result<(String, String), String> {
+    let direct = current.matches(old).count();
+    if direct == 1 {
+        return Ok((old.to_string(), new.to_string()));
+    }
+    if direct > 1 {
+        return Err(format!("old text matched {direct} times; provide a longer unique snippet"));
+    }
+    let current_lf = current.replace("\r\n", "\n");
+    let old_lf = old.replace("\r\n", "\n");
+    let count = current_lf.matches(&old_lf).count();
     if count == 0 {
         return Err("old text was not found in the file".into());
     }
     if count > 1 {
         return Err(format!("old text matched {count} times; provide a longer unique snippet"));
     }
-    let updated = current.replacen(old, new, 1);
-    write_file(root, user_path, &updated, max_write)
+    let file_crlf = current.contains("\r\n");
+    let matched = if file_crlf { old_lf.replace('\n', "\r\n") } else { old_lf.clone() };
+    let replacement = if file_crlf {
+        new.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        new.replace("\r\n", "\n")
+    };
+    if !current.contains(&matched) {
+        return Err("old text was not found in the file".into());
+    }
+    Ok((matched, replacement))
 }
 
 pub fn list_dir(root: &Path, user_path: &str) -> Result<String, String> {
@@ -1076,6 +1104,17 @@ mod tests {
             .find_map(|line| line.strip_prefix("rchar:"))
             .and_then(|value| value.trim().parse().ok())
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn edit_file_accepts_lf_snippets_in_crlf_files_and_keeps_crlf() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("win.txt"), "alpha\r\nbeta\r\n").unwrap();
+        edit_file(dir.path(), "win.txt", "beta\n", "gamma\n", 1_000_000).unwrap();
+        assert_eq!(std::fs::read(dir.path().join("win.txt")).unwrap(), b"alpha\r\ngamma\r\n");
+        std::fs::write(dir.path().join("unix.txt"), "alpha\nbeta\n").unwrap();
+        edit_file(dir.path(), "unix.txt", "beta\r\n", "gamma\r\n", 1_000_000).unwrap();
+        assert_eq!(std::fs::read(dir.path().join("unix.txt")).unwrap(), b"alpha\ngamma\n");
     }
 
     #[test]

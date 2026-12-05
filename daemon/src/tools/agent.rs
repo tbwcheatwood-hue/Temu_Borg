@@ -1061,6 +1061,9 @@ async fn execute_one(
     if result.ok && matches!(call.name.as_str(), "write_file" | "edit_file" | "delete_file") {
         ide.mutated = true;
         if let Some(path) = call.arguments.get("path").and_then(|v| v.as_str()) {
+            if ide.checkpointed && call.name == "write_file" {
+                let _ = crate::ide::checkpoint::note_created(workspace, &ide.turn_id, path);
+            }
             let _ = events
                 .send(AgentEvent::FileChanged { path: path.to_string(), turn_id: ide.turn_id.clone() })
                 .await;
