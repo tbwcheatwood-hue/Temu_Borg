@@ -40,6 +40,10 @@ struct Manifest {
     turn_id: String,
     tree: Option<String>,
     files: Vec<String>,
+    /// Paths created after the snapshot. Revert deletes these and leaves every
+    /// other untracked file alone.
+    #[serde(default)]
+    created: Vec<String>,
 }
 
 pub fn router() -> Router<GatewayState> {
@@ -91,7 +95,7 @@ pub fn create(root: &FsPath, turn_id: &str) -> Result<TurnDiff, String> {
     }
     files.sort();
     let tree = git_write_tree(&root);
-    let manifest = Manifest { turn_id: turn_id.clone(), tree, files };
+    let manifest = Manifest { turn_id: turn_id.clone(), tree, files, created: Vec::new() };
     let raw = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("manifest.json"), raw).map_err(|e| e.to_string())?;
     diff(&root, &turn_id)
@@ -122,18 +126,30 @@ pub fn diff(root: &FsPath, turn_id: &str) -> Result<TurnDiff, String> {
     Ok(TurnDiff { turn_id, files, added, removed, tree: manifest.tree })
 }
 
+pub fn note_created(root: &FsPath, turn_id: &str, rel: &str) -> Result<(), String> {
+    let turn_id = clean_id(turn_id)?;
+    let root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let rel = normalize_rel(rel);
+    if rel.is_empty() || rel.split('/').any(|part| part == "..") {
+        return Ok(());
+    }
+    let mut manifest = load_manifest(&root, &turn_id)?;
+    if manifest.files.iter().any(|file| file == &rel) || manifest.created.iter().any(|file| file == &rel) {
+        return Ok(());
+    }
+    manifest.created.push(rel);
+    write_manifest(&root, &turn_id, &manifest)
+}
+
 pub fn revert(root: &FsPath, turn_id: &str) -> Result<String, String> {
     let turn_id = clean_id(turn_id)?;
     let root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
     let manifest = load_manifest(&root, &turn_id)?;
     let backup = checkpoint_dir(&root, &turn_id)?.join("files");
-    let keep: BTreeSet<&str> = manifest.files.iter().map(String::as_str).collect();
-    for rel in current_files(&root) {
-        if !keep.contains(rel.as_str()) {
-            let path = root.join(&rel);
-            if path.is_file() {
-                std::fs::remove_file(&path).map_err(|e| format!("remove {rel}: {e}"))?;
-            }
+    for rel in &manifest.created {
+        let path = root.join(rel);
+        if path.is_file() {
+            std::fs::remove_file(&path).map_err(|e| format!("remove {rel}: {e}"))?;
         }
     }
     for rel in &manifest.files {
@@ -154,6 +170,16 @@ fn current_files(root: &FsPath) -> Vec<String> {
         .filter(|line| !line.is_empty() && *line != "(no files)" && *line != "[truncated]")
         .map(str::to_string)
         .collect()
+}
+
+fn normalize_rel(path: &str) -> String {
+    path.trim().replace('\\', "/").trim_start_matches("./").trim_matches('/').to_string()
+}
+
+fn write_manifest(root: &FsPath, turn_id: &str, manifest: &Manifest) -> Result<(), String> {
+    let raw = serde_json::to_string_pretty(manifest).map_err(|e| e.to_string())?;
+    let path = checkpoint_dir(root, turn_id)?.join("manifest.json");
+    std::fs::write(path, raw).map_err(|e| e.to_string())
 }
 
 fn load_manifest(root: &FsPath, turn_id: &str) -> Result<Manifest, String> {
@@ -249,6 +275,9 @@ mod tests {
         std::fs::write(dir.path().join("a.txt"), "changed\n").unwrap();
         std::fs::write(dir.path().join("sub/b.txt"), "changed\n").unwrap();
         std::fs::write(dir.path().join("c.txt"), "new\n").unwrap();
+        std::fs::write(dir.path().join("unrelated.txt"), "keep\n").unwrap();
+        std::fs::remove_file(dir.path().join("sub/b.txt")).unwrap();
+        note_created(dir.path(), "turn-1", "c.txt").unwrap();
         let diff = diff(dir.path(), "turn-1").unwrap();
         assert!(diff.files.len() >= 2, "{diff:?}");
         assert!(diff.added >= 2, "{diff:?}");
@@ -256,6 +285,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "alpha\n");
         assert_eq!(std::fs::read_to_string(dir.path().join("sub/b.txt")).unwrap(), "beta\n");
         assert!(!dir.path().join("c.txt").exists());
+        assert_eq!(std::fs::read_to_string(dir.path().join("unrelated.txt")).unwrap(), "keep\n");
     }
 
     #[test]

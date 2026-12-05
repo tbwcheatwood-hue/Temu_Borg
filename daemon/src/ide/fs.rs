@@ -348,6 +348,8 @@ async fn set_workspace(
 // ---------------------------------------------------------------------------
 
 async fn list_dir_inner(root: &Path, user_path: &str) -> Result<Vec<Entry>, String> {
+    let user_path = normalize_user_path(user_path);
+    let user_path = user_path.as_str();
     let path = sandbox::resolve(root, user_path)?;
     if !path.is_dir() {
         return Err(format!("{user_path} is not a directory"));
@@ -382,6 +384,8 @@ async fn list_dir_inner(root: &Path, user_path: &str) -> Result<Vec<Entry>, Stri
 }
 
 async fn stat_inner(root: &Path, user_path: &str) -> Result<StatResponse, String> {
+    let user_path = normalize_user_path(user_path);
+    let user_path = user_path.as_str();
     let path = match sandbox::resolve(root, user_path) {
         Ok(p) => p,
         Err(_) => {
@@ -426,6 +430,8 @@ async fn stat_inner(root: &Path, user_path: &str) -> Result<StatResponse, String
 }
 
 async fn read_file_inner(root: &Path, user_path: &str) -> Result<ReadResponse, String> {
+    let user_path = normalize_user_path(user_path);
+    let user_path = user_path.as_str();
     let path = sandbox::resolve(root, user_path)?;
     if !path.is_file() {
         return Err(format!("{user_path} is not a file"));
@@ -444,6 +450,8 @@ async fn read_file_inner(root: &Path, user_path: &str) -> Result<ReadResponse, S
 }
 
 async fn write_file_inner(root: &Path, user_path: &str, content: &str) -> Result<String, String> {
+    let user_path = normalize_user_path(user_path);
+    let user_path = user_path.as_str();
     const MAX_WRITE: usize = 5_000_000; // 5 MiB
     if content.len() > MAX_WRITE {
         return Err(format!("content exceeds {MAX_WRITE} bytes"));
@@ -479,12 +487,16 @@ async fn place_file(root: &Path, path: &Path, user_path: &str, content: &str) ->
 }
 
 async fn make_dir_inner(root: &Path, user_path: &str) -> Result<String, String> {
+    let user_path = normalize_user_path(user_path);
+    let user_path = user_path.as_str();
     let path = sandbox::resolve(root, user_path)?;
     fs::create_dir_all(&path).await.map_err(|e| e.to_string())?;
     Ok(format!("created directory {}", user_path))
 }
 
 async fn remove_path_inner(root: &Path, user_path: &str, recursive: bool) -> Result<String, String> {
+    let user_path = normalize_user_path(user_path);
+    let user_path = user_path.as_str();
     let root_real = fs::canonicalize(root).await.map_err(|e| e.to_string())?;
     let path = sandbox::resolve(root, user_path)?;
     if path == root_real {
@@ -619,6 +631,8 @@ struct WorkspaceResponse {
 }
 
 async fn create_file_inner(root: &Path, user_path: &str) -> Result<String, String> {
+    let user_path = normalize_user_path(user_path);
+    let user_path = user_path.as_str();
     let path = sandbox::resolve(root, user_path)?;
     if fs::try_exists(&path).await.unwrap_or(false) {
         return Err(format!("{user_path} already exists"));
@@ -628,6 +642,10 @@ async fn create_file_inner(root: &Path, user_path: &str) -> Result<String, Strin
 }
 
 async fn rename_inner(root: &Path, from: &str, to: &str) -> Result<String, String> {
+    let from = normalize_user_path(from);
+    let to = normalize_user_path(to);
+    let from = from.as_str();
+    let to = to.as_str();
     let source = sandbox::resolve(root, from)?;
     let dest = sandbox::resolve(root, to)?;
     let root_real = fs::canonicalize(root).await.map_err(|e| e.to_string())?;
@@ -652,6 +670,10 @@ async fn rename_inner(root: &Path, from: &str, to: &str) -> Result<String, Strin
 }
 
 async fn duplicate_inner(root: &Path, from: &str, dest: Option<&str>) -> Result<DuplicateResponse, String> {
+    let from = normalize_user_path(from);
+    let from = from.as_str();
+    let dest_owned = dest.map(normalize_user_path);
+    let dest = dest_owned.as_deref();
     let source = sandbox::resolve(root, from)?;
     if !fs::try_exists(&source).await.unwrap_or(false) {
         return Err(format!("{from} does not exist"));
@@ -741,6 +763,12 @@ fn mark_ignored(root: &Path, dir: &str, entries: &mut [Entry]) {
 
 fn hard_skip(name: &str) -> bool {
     matches!(name, ".git" | "target" | "node_modules")
+}
+
+fn normalize_user_path(path: &str) -> String {
+    let text = path.trim().replace('\\', "/");
+    let text = text.trim_start_matches("./");
+    if text.is_empty() { ".".into() } else { text.to_string() }
 }
 
 struct IgnoreSet {
@@ -1323,7 +1351,7 @@ pub fn spawn_watcher(workspace: IdeWorkspace, mut shutdown: tokio::sync::watch::
                     continue;
                 }
             };
-            if watcher.watch(&root, notify::RecursiveMode::Recursive).is_err() {
+            if watch_workspace(&mut watcher, &root).is_err() {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 continue;
             }
@@ -1341,6 +1369,9 @@ pub fn spawn_watcher(workspace: IdeWorkspace, mut shutdown: tokio::sync::watch::
                     }
                     incoming = rx.recv() => {
                         let Some(path) = incoming else { break };
+                        if path.is_dir() && watched_relative(&root, &path).is_some() {
+                            let _ = watcher.watch(&path, notify::RecursiveMode::NonRecursive);
+                        }
                         if let Some(rel) = watched_relative(&root, &path) {
                             if !pending.iter().any(|existing| existing == &rel) {
                                 pending.push(rel);
@@ -1375,6 +1406,25 @@ pub fn spawn_watcher(workspace: IdeWorkspace, mut shutdown: tokio::sync::watch::
             drop(watcher);
         }
     });
+}
+
+fn watch_workspace(watcher: &mut notify::RecommendedWatcher, root: &Path) -> Result<(), notify::Error> {
+    watcher.watch(root, notify::RecursiveMode::NonRecursive)?;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else { continue };
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if hard_skip(&name) {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() && watcher.watch(&path, notify::RecursiveMode::NonRecursive).is_ok() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn watched_relative(root: &Path, path: &Path) -> Option<String> {
@@ -1412,6 +1462,8 @@ mod tests {
 
         let read = read_file_inner(&root, "hello.txt").await.unwrap();
         assert_eq!(read.content, "hello");
+        let nested = read_file_inner(&root, "sub\\nested.txt").await.unwrap();
+        assert_eq!(nested.content, "nested");
 
         let stat = stat_inner(&root, "hello.txt").await.unwrap();
         assert!(stat.exists);
