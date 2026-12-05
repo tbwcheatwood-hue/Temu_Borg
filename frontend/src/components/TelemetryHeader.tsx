@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   getAdminKey,
   getApiKey,
@@ -13,10 +13,12 @@ import {
   type TelemetrySample,
   type Thermal,
 } from "../lib/api";
+import { useWorkspace } from "../lib/store";
 import { useTelemetrySocket } from "../lib/telemetrySocket";
+import { TactileSwitch } from "./TactileSwitch";
 import { formatFan, formatGb, formatTemp } from "./AssistantPanel";
 
-function SensorChip({
+const SensorChip = memo(function SensorChip({
   label,
   temp,
   fan,
@@ -29,16 +31,16 @@ function SensorChip({
 }) {
   return (
     <span
-      className="inline-flex items-center gap-1 px-2 py-0.5 text-xs border rounded whitespace-nowrap"
+      className="inline-flex items-center gap-1.5 px-2 py-0.5 text-[11px] border border-border rounded bg-recessed/70 whitespace-nowrap metric-num"
       title={detail}
     >
-      <span className="uppercase tracking-wider">{label}</span>
-      <span className="text-foreground">{temp}</span>
-      <span>{fan}</span>
+      <span className="uppercase tracking-wider text-muted text-[10px]">{label}</span>
+      <span className="text-foreground font-medium min-w-[2.75rem] text-right">{temp}</span>
+      <span className="text-muted min-w-[3rem] text-right">{fan}</span>
       {detail ? <span className="text-muted">{detail}</span> : null}
     </span>
   );
-}
+});
 
 function thermalFromSample(frame: TelemetrySample): Thermal | null {
   const hw = frame.hardware;
@@ -62,7 +64,22 @@ interface TelemetryHeaderProps {
   onKeysChange?: (hasApiKey: boolean, hasAdminKey: boolean) => void;
 }
 
-export function TelemetryHeader({ onKeysChange }: TelemetryHeaderProps) {
+export const TelemetryHeader = memo(function TelemetryHeader({ onKeysChange }: TelemetryHeaderProps) {
+  const {
+    theme,
+    setTheme,
+    sidebarCollapsed,
+    setSidebarCollapsed,
+    terminalCollapsed,
+    setTerminalCollapsed,
+    zenMode,
+    toggleZenMode,
+    centerView,
+    setCenterView,
+    setCommandPaletteOpen,
+    pushToast,
+  } = useWorkspace();
+
   const [apiKey, setApiKeyState] = useState(getApiKey);
   const [adminKey, setAdminKeyState] = useState(getAdminKey);
   const [status, setStatus] = useState("checking...");
@@ -72,13 +89,30 @@ export function TelemetryHeader({ onKeysChange }: TelemetryHeaderProps) {
   const [schedulingError, setSchedulingError] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const localId = useRef("");
+  const knownBreakersRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     let cancelled = false;
     const pull = async () => {
       try {
         const next = await orchestratorStatus();
-        if (!cancelled) setSwarm(next);
+        if (cancelled) return;
+        setSwarm(next);
+        const activeKeys = new Set(
+          (next.circuit_breakers ?? [])
+            .filter((b) => b.state.toLowerCase() !== "closed")
+            .map((b) => b.key),
+        );
+        for (const cb of next.circuit_breakers ?? []) {
+          if (cb.state.toLowerCase() !== "closed" && !knownBreakersRef.current.has(cb.key)) {
+            pushToast({
+              tone: "warning",
+              title: `Circuit breaker ${cb.state}: ${cb.key}`,
+              detail: cb.reason ?? undefined,
+            });
+          }
+        }
+        knownBreakersRef.current = activeKeys;
       } catch {
         if (!cancelled) setSwarm(null);
       }
@@ -89,7 +123,7 @@ export function TelemetryHeader({ onKeysChange }: TelemetryHeaderProps) {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [pushToast]);
 
   useEffect(() => {
     let cancelled = false;
@@ -130,7 +164,7 @@ export function TelemetryHeader({ onKeysChange }: TelemetryHeaderProps) {
   const refreshScheduling = useCallback(async () => {
     if (!getAdminKey()) {
       setSchedulingState(null);
-      setSchedulingError("Admin key. VRAM conservation and hardware weights load with it.");
+      setSchedulingError("Admin key required for VRAM conservation and scheduling profiles.");
       return;
     }
     try {
@@ -150,22 +184,43 @@ export function TelemetryHeader({ onKeysChange }: TelemetryHeaderProps) {
     try {
       await setSchedulingProfile(id);
       await refreshScheduling();
+      pushToast({ tone: "success", title: `Scheduling profile set to ${id}` });
     } catch (e) {
       setSchedulingError(e instanceof Error ? e.message : String(e));
     }
   };
 
+  const endpointHref =
+    typeof location !== "undefined" ? new URL("/v1", location.origin).href : "/v1";
+
+  const copyEndpoint = async () => {
+    try {
+      await navigator.clipboard.writeText(endpointHref);
+      pushToast({ tone: "success", title: "Copied OpenAI endpoint", detail: endpointHref });
+    } catch {
+      pushToast({ tone: "warning", title: "Clipboard unavailable", detail: endpointHref });
+    }
+  };
+
+  const healthy = status.startsWith("ok");
+
   return (
-    <header className="border-b border-border">
-      <div className="flex flex-wrap items-center gap-2 px-3 py-2">
-        <h1 className="shrink-0 font-semibold tracking-wide">Temu Borg</h1>
-        <span
-          className={`pill shrink-0 text-xs px-2 py-0.5 whitespace-nowrap ${status.startsWith("ok") ? "" : "pill-alert"}`}
-        >
-          {status.split(" · ")[0]}
-        </span>
+    <header className="border-b border-border bg-panel/95 shrink-0 z-20">
+      <div className="flex flex-wrap items-center gap-2 px-3 py-1.5">
+        <div className="flex items-center gap-2 shrink-0">
+          <span className={`led-dot ${healthy ? "led-dot-success" : "led-dot-danger"}`} />
+          <h1 className="font-semibold tracking-wide text-foreground">Temu Borg</h1>
+          <span
+            className={`pill text-[10px] px-2 py-0.5 whitespace-nowrap metric-num ${
+              healthy ? "text-success border-success/40" : "pill-alert"
+            }`}
+          >
+            {status.split(" · ")[0]}
+          </span>
+        </div>
+
         {thermal && (
-          <>
+          <div className="flex flex-wrap items-center gap-1.5">
             <SensorChip
               label="CPU"
               temp={formatTemp(thermal.cpu_temperature_c)}
@@ -180,18 +235,24 @@ export function TelemetryHeader({ onKeysChange }: TelemetryHeaderProps) {
                 detail={`${gpu.utilization_percent == null ? "-" : `${Math.round(gpu.utilization_percent)}%`} · ${formatGb(gpu.vram_used_bytes)}/${formatGb(gpu.vram_total_bytes)}`}
               />
             ))}
-          </>
+          </div>
         )}
+
         {swarm?.memory?.ram_total != null && (
           <span
-            className={`pill shrink-0 text-xs px-2 py-0.5 whitespace-nowrap ${swarm.memory.pressure ? "pill-alert" : ""}`}
+            className={`pill shrink-0 text-[11px] px-2 py-0.5 whitespace-nowrap metric-num ${
+              swarm.memory.pressure ? "border-warning/60 text-warning" : ""
+            }`}
           >
             RAM {formatGb(swarm.memory.ram_available)} free / {formatGb(swarm.memory.ram_total)}
           </span>
         )}
+
         {swarm && (
           <span
-            className={`pill shrink-0 text-xs px-2 py-0.5 whitespace-nowrap ${swarm.circuit_breakers.length ? "pill-alert" : ""}`}
+            className={`pill shrink-0 text-[11px] px-2 py-0.5 whitespace-nowrap metric-num ${
+              swarm.circuit_breakers.length ? "border-warning/60 text-warning" : ""
+            }`}
           >
             {swarm.active_workflows} active
             {swarm.agents.length ? ` · ${swarm.agents.join(", ")}` : ""}
@@ -200,24 +261,126 @@ export function TelemetryHeader({ onKeysChange }: TelemetryHeaderProps) {
               : ""}
           </span>
         )}
-        <button
-          type="button"
-          aria-pressed={settingsOpen}
-          onClick={() => setSettingsOpen((open) => !open)}
-          className={`ml-auto shrink-0 px-2 py-0.5 text-xs whitespace-nowrap ${settingsOpen ? "btn btn-primary" : "btn"}`}
-        >
-          Settings
-        </button>
+
+        <div className="ml-auto flex items-center gap-1.5 flex-wrap">
+          {/* Center View Switcher: Editor | Topology */}
+          <div className="inline-flex items-center rounded border border-border bg-recessed/70 p-0.5 gap-0.5">
+            <button
+              type="button"
+              onClick={() => setCenterView("editor")}
+              className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                centerView === "editor"
+                  ? "bg-elevated text-foreground border border-accent/50"
+                  : "text-muted hover:text-foreground"
+              }`}
+              title="Code Editor View"
+            >
+              Editor
+            </button>
+            <button
+              type="button"
+              onClick={() => setCenterView("topology")}
+              className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                centerView === "topology"
+                  ? "bg-accent text-accent-ink font-semibold"
+                  : "text-muted hover:text-foreground"
+              }`}
+              title="Live Swarm Topology Graph"
+            >
+              Topology
+            </button>
+          </div>
+
+          {/* Theme Switcher */}
+          <div className="inline-flex items-center rounded border border-border bg-recessed/70 p-0.5 gap-0.5">
+            <button
+              type="button"
+              onClick={() => setTheme("copper-slate")}
+              className={`px-1.5 py-0.5 rounded text-[10px] inline-flex items-center gap-1 ${
+                theme === "copper-slate"
+                  ? "bg-elevated text-foreground border border-accent/50"
+                  : "text-muted hover:text-foreground"
+              }`}
+              title="Copper-Slate dark theme"
+            >
+              <span className="w-2 h-2 rounded-full bg-[#d98252]" aria-hidden="true" />
+              Copper
+            </button>
+            <button
+              type="button"
+              onClick={() => setTheme("lavender-olive")}
+              className={`px-1.5 py-0.5 rounded text-[10px] inline-flex items-center gap-1 ${
+                theme === "lavender-olive"
+                  ? "bg-elevated text-foreground border border-accent/50"
+                  : "text-muted hover:text-foreground"
+              }`}
+              title="Lavender-Olive dark theme"
+            >
+              <span className="w-2 h-2 rounded-full bg-[#b8a8f5]" aria-hidden="true" />
+              Lavender
+            </button>
+          </div>
+
+          <TactileSwitch
+            pressed={!sidebarCollapsed}
+            onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
+            label="Sidebar"
+            shortcut="Ctrl+B"
+            title="Toggle left sidebar (Ctrl+B)"
+          />
+          <TactileSwitch
+            pressed={!terminalCollapsed}
+            onClick={() => setTerminalCollapsed(!terminalCollapsed)}
+            label="Terminal"
+            shortcut="Ctrl+`"
+            title="Toggle terminal drawer (Ctrl+`)"
+          />
+          <TactileSwitch
+            pressed={zenMode}
+            onClick={toggleZenMode}
+            variant="accent"
+            label="Zen"
+            shortcut="Ctrl+Shift+Z"
+            title="Toggle Zen Focus (Ctrl+Shift+Z)"
+          />
+
+          <button
+            type="button"
+            onClick={() => setCommandPaletteOpen(true)}
+            className="btn px-2 py-0.5 text-[11px] inline-flex items-center gap-1.5"
+            title="Open Swarm Command Palette (Ctrl+Shift+P or Alt+K)"
+          >
+            <span>Palette</span>
+            <kbd className="kbd-cap">Ctrl+Shift+P</kbd>
+          </button>
+
+          <TactileSwitch
+            pressed={settingsOpen}
+            onClick={() => setSettingsOpen((open) => !open)}
+            label="Settings"
+            size="sm"
+            title="API keys & VRAM scheduling profiles"
+          />
+        </div>
       </div>
+
       {settingsOpen && (
-        <div className="flex flex-nowrap items-center gap-2 px-3 py-2 border-t border-border overflow-x-auto">
-          <span className="shrink-0 text-xs text-muted whitespace-nowrap">
-            endpoint{" "}
-            <code className="text-foreground">
-              {typeof location !== "undefined" ? new URL("/v1", location.origin).href : "/v1"}
+        <div className="flex flex-wrap items-center gap-2 px-3 py-2 border-t border-border bg-recessed/50">
+          <div className="flex items-center gap-1.5 shrink-0 text-xs text-muted">
+            <span>endpoint</span>
+            <code className="text-foreground font-mono text-[11px] bg-panel px-1.5 py-0.5 rounded border border-border">
+              {endpointHref}
             </code>
-          </span>
-          <span className="shrink-0 text-xs text-muted whitespace-nowrap">{status}</span>
+            <button
+              type="button"
+              onClick={() => void copyEndpoint()}
+              className="btn px-1.5 py-0.5 text-[10px]"
+              title="Copy /v1 endpoint URL"
+            >
+              Copy
+            </button>
+          </div>
+          <span className="shrink-0 text-[11px] text-muted metric-num">{status}</span>
           <input
             type="password"
             placeholder="gateway key"
@@ -229,7 +392,7 @@ export function TelemetryHeader({ onKeysChange }: TelemetryHeaderProps) {
               setApiKey(v);
               onKeysChange?.(Boolean(v), Boolean(adminKey));
             }}
-            className="field w-44 shrink-0 px-2 py-1 text-xs"
+            className="field w-40 shrink-0 px-2 py-1 text-xs"
           />
           <input
             type="password"
@@ -243,19 +406,19 @@ export function TelemetryHeader({ onKeysChange }: TelemetryHeaderProps) {
               onKeysChange?.(Boolean(apiKey), Boolean(v));
               void refreshScheduling();
             }}
-            className="field w-44 shrink-0 px-2 py-1 text-xs"
+            className="field w-40 shrink-0 px-2 py-1 text-xs"
           />
           {schedulingError && <span className="text-xs text-accent">{schedulingError}</span>}
           {scheduling && (
-            <div className="flex flex-wrap gap-1 ml-2">
+            <div className="flex flex-wrap gap-1 ml-1">
               {scheduling.profiles.map((profile) => (
-                <button
+                <TactileSwitch
                   key={profile.id}
-                  onClick={() => chooseProfile(profile.id)}
-                  className={`px-2 py-0.5 text-xs ${profile.id === scheduling.active ? "btn btn-primary" : "btn"}`}
-                >
-                  {profile.label}
-                </button>
+                  pressed={profile.id === scheduling.active}
+                  onClick={() => void chooseProfile(profile.id)}
+                  label={profile.label}
+                  title={profile.summary}
+                />
               ))}
             </div>
           )}
@@ -263,4 +426,4 @@ export function TelemetryHeader({ onKeysChange }: TelemetryHeaderProps) {
       )}
     </header>
   );
-}
+});

@@ -424,6 +424,7 @@ pub struct SwarmToolRouter {
     node_client: Arc<NodeClient>,
     remote_catalog: RwLock<HashMap<NodeId, Vec<AdvertisedMcpTool>>>,
     pub approvals: Arc<ApprovalBroker>,
+    tail_hub: Arc<crate::ide::tail::SwarmTailHub>,
 }
 
 impl SwarmToolRouter {
@@ -438,7 +439,12 @@ impl SwarmToolRouter {
             node_client,
             remote_catalog: RwLock::new(HashMap::new()),
             approvals: Arc::new(ApprovalBroker::new()),
+            tail_hub: Arc::new(crate::ide::tail::SwarmTailHub::new()),
         }
+    }
+
+    pub fn tail_hub(&self) -> Arc<crate::ide::tail::SwarmTailHub> {
+        Arc::clone(&self.tail_hub)
     }
 
     fn configured_tier(&self, server: &str, tool_name: &str) -> Option<String> {
@@ -793,19 +799,84 @@ impl SwarmToolRouter {
             .unwrap_or_else(|| self.default_timeout_ms_for_tool(&server))
             .clamp(100, MAX_MCP_TIMEOUT_MS);
         let max_bytes = self.max_output_for_tool(&server);
+        let self_name = self_info
+            .as_ref()
+            .map(|n| n.name.clone())
+            .unwrap_or_else(|| self_hex[..8.min(self_hex.len())].to_string());
+        let caller_id_hex = req
+            .caller_node_id
+            .as_deref()
+            .filter(|cid| NodeId::try_from(*cid).is_ok())
+            .map(str::to_string)
+            .unwrap_or_else(|| self_hex.clone());
+        let caller_label = req
+            .caller_node_id
+            .as_deref()
+            .and_then(|cid| {
+                NodeId::try_from(cid)
+                    .ok()
+                    .and_then(|nid| self.swarm.node_info(&nid))
+                    .map(|n| n.name)
+            })
+            .unwrap_or_else(|| self_name.clone());
+        self.tail_hub.publish(crate::ide::tail::SwarmTailEvent {
+            seq: 0,
+            timestamp_ms: 0,
+            kind: "mcp_dispatch".into(),
+            source_node: caller_label.clone(),
+            target_node: self_name.clone(),
+            source_node_id: Some(caller_id_hex.clone()),
+            target_node_id: Some(self_hex.clone()),
+            traffic_type: Some("mcp_call".into()),
+            model: None,
+            tool_name: Some(tool_def.name.clone()),
+            tool: Some(tool_def.name.clone()),
+            stage_id: None,
+            run_id: None,
+            status: "running".into(),
+            exit_code: None,
+            latency_ms: None,
+            stdout: None,
+            stderr: None,
+            message: Some(format!("executing {}", tool_def.name)),
+        });
         let res = self
             .tools
             .execute_with_timeout(&tool_def.name, req.args, Duration::from_millis(timeout_ms))
             .await;
         let (output, truncated) = truncate_output(&res.output, max_bytes);
+        let latency_ms = started.elapsed().as_millis() as u64;
+        let exit_code = if res.ok { 0 } else { 1 };
+        let status = if res.ok { "ok".to_string() } else { "error".to_string() };
+        self.tail_hub.publish(crate::ide::tail::SwarmTailEvent {
+            seq: 0,
+            timestamp_ms: 0,
+            kind: "mcp_result".into(),
+            source_node: self_name.clone(),
+            target_node: caller_label,
+            source_node_id: Some(self_hex.clone()),
+            target_node_id: Some(caller_id_hex),
+            traffic_type: Some("mcp_result".into()),
+            model: None,
+            tool_name: Some(tool_def.name.clone()),
+            tool: Some(tool_def.name.clone()),
+            stage_id: None,
+            run_id: None,
+            status: status.clone(),
+            exit_code: Some(exit_code),
+            latency_ms: Some(latency_ms),
+            stdout: res.ok.then(|| output.clone()),
+            stderr: (!res.ok).then(|| output.clone()),
+            message: None,
+        });
 
         McpExecuteResult {
             ok: res.ok,
-            status: if res.ok { "ok".into() } else { "error".into() },
-            exit_code: if res.ok { 0 } else { 1 },
+            status,
+            exit_code,
             output,
             truncated,
-            latency_ms: started.elapsed().as_millis() as u64,
+            latency_ms,
             node_id: self_hex,
             tool: tool_def.name,
             permission_tier: tier,
@@ -912,9 +983,35 @@ impl SwarmToolRouter {
         let addr: SocketAddr = target_info
             .active_endpoint
             .unwrap_or_else(|| SocketAddr::new(target_info.address, target_info.api_port));
+        let self_name = self
+            .swarm
+            .node_info(&self_id)
+            .map(|n| n.name)
+            .unwrap_or_else(|| self_id.to_hex()[..8].to_string());
+        self.tail_hub.publish(crate::ide::tail::SwarmTailEvent {
+            seq: 0,
+            timestamp_ms: 0,
+            kind: "mcp_dispatch".into(),
+            source_node: self_name.clone(),
+            target_node: target_info.name.clone(),
+            source_node_id: Some(self_id.to_hex()),
+            target_node_id: Some(target_id.to_hex()),
+            traffic_type: Some("mcp_call".into()),
+            model: None,
+            tool_name: Some(tool_name.clone()),
+            tool: Some(tool_name.clone()),
+            stage_id: None,
+            run_id: None,
+            status: "running".into(),
+            exit_code: None,
+            latency_ms: None,
+            stdout: None,
+            stderr: None,
+            message: Some(format!("remote dispatch {}", tool_name)),
+        });
         let body = serde_json::to_value(&req).unwrap_or(Value::Null);
         let call_timeout = Duration::from_millis(timeout_ms.unwrap_or(DEFAULT_MCP_TIMEOUT_MS) + 5_000);
-        match self
+        let result = match self
             .node_client
             .post_signed_json(addr, "/api/mcp/execute", &body, call_timeout)
             .await
@@ -949,7 +1046,29 @@ impl SwarmToolRouter {
                 permission_tier: tier,
                 approval_id: None,
             },
-        }
+        };
+        self.tail_hub.publish(crate::ide::tail::SwarmTailEvent {
+            seq: 0,
+            timestamp_ms: 0,
+            kind: "mcp_result".into(),
+            source_node: target_info.name,
+            target_node: self_name,
+            source_node_id: Some(target_id.to_hex()),
+            target_node_id: Some(self_id.to_hex()),
+            traffic_type: Some("mcp_result".into()),
+            model: None,
+            tool_name: Some(result.tool.clone()),
+            tool: Some(result.tool.clone()),
+            stage_id: None,
+            run_id: None,
+            status: result.status.clone(),
+            exit_code: Some(result.exit_code),
+            latency_ms: Some(result.latency_ms),
+            stdout: result.ok.then(|| result.output.clone()),
+            stderr: (!result.ok).then(|| result.output.clone()),
+            message: None,
+        });
+        result
     }
 }
 

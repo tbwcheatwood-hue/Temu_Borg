@@ -172,6 +172,8 @@ impl SwarmControl {
                 },
                 accepting_workloads: !draining,
                 tailscale_ip,
+                tailscale_path: None,
+                tailscale_rtt_ms: None,
                 pinned_models: persisted_settings.pinned_models,
                 lock_loaded_model: persisted_settings.lock_loaded_model,
                 draining,

@@ -116,6 +116,8 @@ export function AssistantPanel() {
     workspaceFiles,
     refreshWorkspaceFiles,
     openFile,
+    pendingAssistantDraft,
+    clearAssistantDraft,
   } = useWorkspace();
   const [apiKey] = useState(getApiKey);
   const [models, setModels] = useState<ModelInfo[]>([]);
@@ -652,8 +654,9 @@ export function AssistantPanel() {
     });
   };
 
-  const send = async () => {
-    if (!prompt.trim() || busy) return;
+  const sendWithPrompt = async (overridePrompt?: string) => {
+    const visiblePrompt = (overridePrompt ?? prompt).trim();
+    if (!visiblePrompt || busy) return;
     const direct = runMode === "direct";
     const pool = backend === "ollama" ? ollamaModels.map((id) => ({ id, loaded: true, local: true })) : models;
     const chosen =
@@ -685,7 +688,6 @@ export function AssistantPanel() {
     );
     setContextWarnings(builtContext.warnings);
 
-    const visiblePrompt = prompt.trim();
     const user = {
       role: "user",
       content: visiblePrompt,
@@ -863,6 +865,22 @@ export function AssistantPanel() {
       if (generation.current === turn) setBusy(false);
     }
   };
+
+  const send = () => sendWithPrompt();
+
+  useEffect(() => {
+    if (!pendingAssistantDraft) return;
+    const draft = pendingAssistantDraft;
+    clearAssistantDraft();
+    setAssistantVisible(true);
+    if (draft.autoSend && !busy) {
+      void sendWithPrompt(draft.text);
+    } else {
+      setPrompt(draft.text);
+      requestAnimationFrame(() => promptRef.current?.focus());
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingAssistantDraft]);
 
   const stop = () => {
     const id = orchId.current;

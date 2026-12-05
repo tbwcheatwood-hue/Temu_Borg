@@ -277,6 +277,8 @@ fn node_json(
         obj.insert("inference_url".into(), inference_url);
         obj.insert("link_class".into(), serde_json::json!(n.link.as_ref().filter(|l| l.error.is_none()).map(|l| link_class_name(l.class))));
         obj.insert("link_quality".into(), serde_json::json!(link_quality));
+        obj.insert("tailscale_path".into(), serde_json::json!(n.tailscale_path.as_deref().unwrap_or("unknown")));
+        obj.insert("rtt_ms".into(), serde_json::json!(n.effective_rtt_ms()));
         obj.insert("endpoints".into(), serde_json::json!(endpoints));
         obj.insert("rpc_port".into(), serde_json::json!(n.rpc_port));
         obj.insert("last_seen".into(), serde_json::json!(n.last_seen_unix));

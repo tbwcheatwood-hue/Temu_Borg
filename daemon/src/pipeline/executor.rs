@@ -213,6 +213,8 @@ pub struct PipelineRunSnapshot {
 struct PipelineRunRecord {
     snapshot: RwLock<PipelineRunSnapshot>,
     tx: broadcast::Sender<PipelineEvent>,
+    stage_nodes: std::sync::Mutex<HashMap<String, String>>,
+    last_stage_node: std::sync::Mutex<Option<String>>,
 }
 
 pub struct PipelineExecutor {
@@ -271,6 +273,8 @@ impl PipelineExecutor {
                 events: Vec::new(),
             }),
             tx: tx.clone(),
+            stage_nodes: std::sync::Mutex::new(HashMap::new()),
+            last_stage_node: std::sync::Mutex::new(None),
         });
         {
             let mut runs = self.runs.write().unwrap();
@@ -315,6 +319,15 @@ impl PipelineExecutor {
         Some((history, rx))
     }
 
+    fn node_label(&self, node_id_hex: &str) -> String {
+        if let Ok(nid) = NodeId::try_from(node_id_hex)
+            && let Some(info) = self.swarm.node_info(&nid)
+        {
+            return info.name;
+        }
+        node_id_hex.chars().take(8).collect()
+    }
+
     fn emit(&self, record: &PipelineRunRecord, event: PipelineEvent) {
         {
             let mut snap = record.snapshot.write().unwrap();
@@ -332,6 +345,236 @@ impl PipelineExecutor {
                     snap.events.push(event.clone());
                 }
             }
+        }
+        let self_id = self.swarm.identity();
+        let self_hex = self_id.to_hex();
+        let self_name = self
+            .swarm
+            .node_info(&self_id)
+            .map(|n| n.name)
+            .unwrap_or_else(|| self_hex[..8.min(self_hex.len())].to_string());
+        let tail_ev = match &event {
+            PipelineEvent::PipelineStarted { run_id, name, max_iterations } => Some(crate::ide::tail::SwarmTailEvent {
+                seq: 0,
+                timestamp_ms: 0,
+                kind: "pipeline_status".into(),
+                source_node: self_name.clone(),
+                target_node: self_name.clone(),
+                source_node_id: Some(self_hex.clone()),
+                target_node_id: Some(self_hex),
+                traffic_type: None,
+                model: None,
+                tool_name: None,
+                tool: None,
+                stage_id: None,
+                run_id: Some(run_id.clone()),
+                status: "running".into(),
+                exit_code: None,
+                latency_ms: None,
+                stdout: None,
+                stderr: None,
+                message: Some(format!("pipeline '{name}' started (max_iterations={max_iterations})")),
+            }),
+            PipelineEvent::StageAssigned { run_id, stage_id, role, node_id, node_name, model, iteration, .. } => {
+                let prev_node_id = {
+                    let mut last = record.last_stage_node.lock().unwrap();
+                    let prev = last.clone().unwrap_or_else(|| self_hex.clone());
+                    *last = Some(node_id.clone());
+                    prev
+                };
+                record.stage_nodes.lock().unwrap().insert(stage_id.clone(), node_id.clone());
+                let source_label = self.node_label(&prev_node_id);
+                Some(crate::ide::tail::SwarmTailEvent {
+                    seq: 0,
+                    timestamp_ms: 0,
+                    kind: "pipeline_stage".into(),
+                    source_node: source_label,
+                    target_node: node_name.clone(),
+                    source_node_id: Some(prev_node_id),
+                    target_node_id: Some(node_id.clone()),
+                    traffic_type: Some("pipeline_handoff".into()),
+                    model: Some(model.clone()),
+                    tool_name: None,
+                    tool: None,
+                    stage_id: Some(stage_id.clone()),
+                    run_id: Some(run_id.clone()),
+                    status: "running".into(),
+                    exit_code: None,
+                    latency_ms: None,
+                    stdout: None,
+                    stderr: None,
+                    message: Some(format!("stage '{stage_id}' ({role}) #{iteration} -> {model}")),
+                })
+            }
+            PipelineEvent::ToolCallDispatched { run_id, stage_id, tool, target_node_id, .. } => {
+                let caller_node_id = record
+                    .stage_nodes
+                    .lock()
+                    .unwrap()
+                    .get(stage_id)
+                    .cloned()
+                    .unwrap_or_else(|| self_hex.clone());
+                Some(crate::ide::tail::SwarmTailEvent {
+                    seq: 0,
+                    timestamp_ms: 0,
+                    kind: "pipeline_tool".into(),
+                    source_node: self.node_label(&caller_node_id),
+                    target_node: self.node_label(target_node_id),
+                    source_node_id: Some(caller_node_id),
+                    target_node_id: Some(target_node_id.clone()),
+                    traffic_type: Some("mcp_call".into()),
+                    model: None,
+                    tool_name: Some(tool.clone()),
+                    tool: Some(tool.clone()),
+                    stage_id: Some(stage_id.clone()),
+                    run_id: Some(run_id.clone()),
+                    status: "running".into(),
+                    exit_code: None,
+                    latency_ms: None,
+                    stdout: None,
+                    stderr: None,
+                    message: Some(format!("stage '{stage_id}' dispatched {tool}")),
+                })
+            }
+            PipelineEvent::ToolCallApprovalNeeded { run_id, stage_id, approval_id, tool, target_node_id, permission_tier, .. } => {
+                let caller_node_id = record
+                    .stage_nodes
+                    .lock()
+                    .unwrap()
+                    .get(stage_id)
+                    .cloned()
+                    .unwrap_or_else(|| self_hex.clone());
+                Some(crate::ide::tail::SwarmTailEvent {
+                    seq: 0,
+                    timestamp_ms: 0,
+                    kind: "pipeline_tool".into(),
+                    source_node: self.node_label(&caller_node_id),
+                    target_node: self.node_label(target_node_id),
+                    source_node_id: Some(caller_node_id),
+                    target_node_id: Some(target_node_id.clone()),
+                    traffic_type: Some("mcp_call".into()),
+                    model: None,
+                    tool_name: Some(tool.clone()),
+                    tool: Some(tool.clone()),
+                    stage_id: Some(stage_id.clone()),
+                    run_id: Some(run_id.clone()),
+                    status: "approval_required".into(),
+                    exit_code: None,
+                    latency_ms: None,
+                    stdout: None,
+                    stderr: None,
+                    message: Some(format!("approval {approval_id} needed ({permission_tier})")),
+                })
+            }
+            PipelineEvent::ToolCallResult { run_id, stage_id, tool, target_node_id, ok, latency_ms, output, .. } => {
+                let caller_node_id = record
+                    .stage_nodes
+                    .lock()
+                    .unwrap()
+                    .get(stage_id)
+                    .cloned()
+                    .unwrap_or_else(|| self_hex.clone());
+                Some(crate::ide::tail::SwarmTailEvent {
+                    seq: 0,
+                    timestamp_ms: 0,
+                    kind: "pipeline_tool".into(),
+                    source_node: self.node_label(target_node_id),
+                    target_node: self.node_label(&caller_node_id),
+                    source_node_id: Some(target_node_id.clone()),
+                    target_node_id: Some(caller_node_id),
+                    traffic_type: Some("mcp_result".into()),
+                    model: None,
+                    tool_name: Some(tool.clone()),
+                    tool: Some(tool.clone()),
+                    stage_id: Some(stage_id.clone()),
+                    run_id: Some(run_id.clone()),
+                    status: if *ok { "ok".into() } else { "error".into() },
+                    exit_code: Some(if *ok { 0 } else { 1 }),
+                    latency_ms: Some(*latency_ms),
+                    stdout: ok.then(|| clip_str(output, 2000)),
+                    stderr: (!ok).then(|| clip_str(output, 2000)),
+                    message: None,
+                })
+            }
+            PipelineEvent::LoopRetry { run_id, from_stage_id, to_stage_id, iteration, max_iterations, reason } => {
+                let (from_node_id, to_node_id) = {
+                    let map = record.stage_nodes.lock().unwrap();
+                    (
+                        map.get(from_stage_id).cloned().unwrap_or_else(|| self_hex.clone()),
+                        map.get(to_stage_id).cloned().unwrap_or_else(|| self_hex.clone()),
+                    )
+                };
+                Some(crate::ide::tail::SwarmTailEvent {
+                    seq: 0,
+                    timestamp_ms: 0,
+                    kind: "pipeline_status".into(),
+                    source_node: self.node_label(&from_node_id),
+                    target_node: self.node_label(&to_node_id),
+                    source_node_id: Some(from_node_id),
+                    target_node_id: Some(to_node_id),
+                    traffic_type: Some("critique_loop".into()),
+                    model: None,
+                    tool_name: None,
+                    tool: None,
+                    stage_id: Some(to_stage_id.clone()),
+                    run_id: Some(run_id.clone()),
+                    status: "info".into(),
+                    exit_code: None,
+                    latency_ms: None,
+                    stdout: None,
+                    stderr: None,
+                    message: Some(format!("{from_stage_id} -> {to_stage_id} Iter {iteration}/{max_iterations}: {reason}")),
+                })
+            }
+            PipelineEvent::NodeFailover { run_id, stage_id, failed_node_id, new_node_id, reason } => {
+                let target_hex = new_node_id.clone().unwrap_or_else(|| self_hex.clone());
+                Some(crate::ide::tail::SwarmTailEvent {
+                    seq: 0,
+                    timestamp_ms: 0,
+                    kind: "pipeline_status".into(),
+                    source_node: self.node_label(failed_node_id),
+                    target_node: self.node_label(&target_hex),
+                    source_node_id: Some(failed_node_id.clone()),
+                    target_node_id: Some(target_hex),
+                    traffic_type: Some("failover".into()),
+                    model: None,
+                    tool_name: None,
+                    tool: None,
+                    stage_id: Some(stage_id.clone()),
+                    run_id: Some(run_id.clone()),
+                    status: "error".into(),
+                    exit_code: None,
+                    latency_ms: None,
+                    stdout: None,
+                    stderr: Some(reason.clone()),
+                    message: Some("node failover".into()),
+                })
+            }
+            PipelineEvent::PipelineFinished { run_id, ok, error, .. } => Some(crate::ide::tail::SwarmTailEvent {
+                seq: 0,
+                timestamp_ms: 0,
+                kind: "pipeline_status".into(),
+                source_node: self_name.clone(),
+                target_node: self_name,
+                source_node_id: Some(self_hex.clone()),
+                target_node_id: Some(self_hex),
+                traffic_type: None,
+                model: None,
+                tool_name: None,
+                tool: None,
+                stage_id: None,
+                run_id: Some(run_id.clone()),
+                status: if *ok { "ok".into() } else { "error".into() },
+                exit_code: Some(if *ok { 0 } else { 1 }),
+                latency_ms: None,
+                stdout: None,
+                stderr: error.clone(),
+                message: Some(if *ok { "pipeline finished".into() } else { "pipeline failed".into() }),
+            }),
+            _ => None,
+        };
+        if let Some(ev) = tail_ev {
+            self.mcp_router.tail_hub().publish(ev);
         }
         let _ = record.tx.send(event);
     }

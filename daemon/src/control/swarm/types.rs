@@ -88,6 +88,10 @@ pub struct NodeInfo {
     pub accepting_workloads: bool,
     /// Detected Tailscale IPv4 address (`100.64.0.0/10`), if present.
     pub tailscale_ip: Option<String>,
+    /// Last known Tailscale link path (`direct`, `relay`, or `unknown`).
+    pub tailscale_path: Option<String>,
+    /// Last measured Tailscale or HTTP probe round-trip latency in ms.
+    pub tailscale_rtt_ms: Option<f64>,
     /// Models pinned on this node (protected from eviction).
     pub pinned_models: Vec<String>,
     /// When true, never trigger a model swap on this node.
@@ -139,6 +143,15 @@ impl NodeInfo {
             .iter()
             .find(|ep| ep.socket_addr() == active)
             .map(|ep| &ep.metrics)
+    }
+
+    /// Best known RTT in ms: prefers active link metrics, falling back to Tailscale/probe RTT.
+    pub fn effective_rtt_ms(&self) -> Option<f64> {
+        self.active_link_metrics()
+            .filter(|m| m.sample_count > 0)
+            .and_then(|m| m.rtt_ms)
+            .map(f64::from)
+            .or(self.tailscale_rtt_ms)
     }
 
     /// Operational state label exposed in identity, health, and node APIs.

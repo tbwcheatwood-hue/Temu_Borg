@@ -4,26 +4,48 @@
 // routes them to the daemon. Set VITE_API_BASE to point somewhere else.
 // The API key is kept in localStorage and sent as a bearer token.
 
+import {
+  buildNodeTerminalWsUrl,
+  extractShellCommand,
+  type TerminalNodeTarget,
+} from "./terminalHelpers";
+
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) ?? "";
 const KEY_STORAGE = "lm-swarm.api-key";
 const ADMIN_STORAGE = "lm-swarm.admin-key";
 
 export function getApiKey(): string {
-  return localStorage.getItem(KEY_STORAGE) ?? "";
+  try {
+    return localStorage.getItem(KEY_STORAGE) ?? "";
+  } catch {
+    return "";
+  }
 }
 
 export function setApiKey(key: string) {
-  if (key) localStorage.setItem(KEY_STORAGE, key);
-  else localStorage.removeItem(KEY_STORAGE);
+  try {
+    if (key) localStorage.setItem(KEY_STORAGE, key);
+    else localStorage.removeItem(KEY_STORAGE);
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export function getAdminKey(): string {
-  return localStorage.getItem(ADMIN_STORAGE) ?? "";
+  try {
+    return localStorage.getItem(ADMIN_STORAGE) ?? "";
+  } catch {
+    return "";
+  }
 }
 
 export function setAdminKey(key: string) {
-  if (key) localStorage.setItem(ADMIN_STORAGE, key);
-  else localStorage.removeItem(ADMIN_STORAGE);
+  try {
+    if (key) localStorage.setItem(ADMIN_STORAGE, key);
+    else localStorage.removeItem(ADMIN_STORAGE);
+  } catch {
+    // ignore storage errors
+  }
 }
 
 /** URL clients should use as their OpenAI `base_url`. */
@@ -48,8 +70,14 @@ function withAuth(kind: AuthKind, headers: Record<string, string>): Record<strin
   return key ? { ...headers, Authorization: `Bearer ${key}` } : headers;
 }
 
-async function request(path: string, init: RequestInit = {}, auth: AuthKind = "gateway"): Promise<Response> {
-  const res = await fetch(`${API_BASE}${path}`, {
+async function requestAt(
+  baseUrl: string,
+  path: string,
+  init: RequestInit = {},
+  auth: AuthKind = "gateway",
+): Promise<Response> {
+  const base = baseUrl.replace(/\/+$/, "");
+  const res = await fetch(`${base}${path}`, {
     ...init,
     headers: withAuth(auth, { ...(init.headers as Record<string, string> | undefined) }),
   });
@@ -67,6 +95,10 @@ async function request(path: string, init: RequestInit = {}, auth: AuthKind = "g
     throw new ApiError(res.status, message || `HTTP ${res.status}`, category);
   }
   return res;
+}
+
+async function request(path: string, init: RequestInit = {}, auth: AuthKind = "gateway"): Promise<Response> {
+  return requestAt(API_BASE, path, init, auth);
 }
 
 export interface ThermalGpu {
@@ -205,6 +237,8 @@ export interface NodeInfo {
   capabilities?: string[];
   inference_url?: string | null;
   link_class: string | null;
+  tailscale_path?: "direct" | "relay" | "unknown" | string | null;
+  rtt_ms?: number | null;
   link_quality?: {
     rtt_ms?: number | null;
     jitter_ms?: number | null;
@@ -795,11 +829,169 @@ export async function fsDelete(path: string, recursive = false): Promise<{ ok: b
   return body;
 }
 
+export interface RemoteTerminalSessionInfo {
+  session_id: string;
+  node_id: string;
+  shell: string;
+  cwd: string;
+  cols: number;
+  rows: number;
+  created_at: number;
+  attached_clients: number;
+  last_seq: number;
+  alive: boolean;
+  exit_code: number | null;
+}
+
+export async function listTerminalSessions(baseUrl = API_BASE): Promise<RemoteTerminalSessionInfo[]> {
+  const body = await (await requestAt(baseUrl, "/api/terminal/sessions", {}, "admin")).json();
+  return (body.sessions ?? []) as RemoteTerminalSessionInfo[];
+}
+
+export async function createTerminalSession(
+  opts: { cols?: number; rows?: number; shell?: string; cwd?: string } = {},
+  baseUrl = API_BASE,
+): Promise<RemoteTerminalSessionInfo> {
+  return (
+    await requestAt(
+      baseUrl,
+      "/api/terminal/sessions",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(opts),
+      },
+      "admin",
+    )
+  ).json();
+}
+
+export async function deleteTerminalSession(sessionId: string, baseUrl = API_BASE): Promise<void> {
+  await requestAt(
+    baseUrl,
+    `/api/terminal/sessions/${encodeURIComponent(sessionId)}`,
+    { method: "DELETE" },
+    "admin",
+  );
+}
+
+export function terminalWsUrl(
+  opts: {
+    target?: TerminalNodeTarget | null;
+    baseUrl?: string;
+    sessionId?: string | null;
+    lastSeq?: number;
+    cols?: number;
+    rows?: number;
+  } = {},
+): string {
+  return buildNodeTerminalWsUrl(opts.target, {
+    sessionId: opts.sessionId,
+    lastSeq: opts.lastSeq,
+    cols: opts.cols,
+    rows: opts.rows,
+    apiBase: opts.baseUrl || API_BASE,
+  });
+}
+
 /** URL for the integrated terminal WebSocket. The client sends the admin key as the first frame. */
 export function terminalUrl(): string {
-  const proto = location.protocol === "https:" ? "wss" : "ws";
-  const host = API_BASE ? new URL(API_BASE, location.origin).host : location.host;
-  return `${proto}://${host}/api/terminal`;
+  return terminalWsUrl();
+}
+
+export interface SwarmTailEvent {
+  seq: number;
+  timestamp_ms: number;
+  kind: string;
+  source_node: string;
+  target_node: string;
+  source_node_id?: string | null;
+  target_node_id?: string | null;
+  traffic_type?:
+    | "inference"
+    | "mcp_call"
+    | "mcp_result"
+    | "pipeline_handoff"
+    | "critique_loop"
+    | "failover"
+    | string
+    | null;
+  model?: string | null;
+  tool_name?: string | null;
+  tool?: string | null;
+  stage_id?: string | null;
+  run_id?: string | null;
+  status: string;
+  exit_code?: number | null;
+  latency_ms?: number | null;
+  stdout?: string | null;
+  stderr?: string | null;
+  message?: string | null;
+}
+
+export async function streamSwarmTail(
+  onEvent: (event: SwarmTailEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const res = await request("/api/swarm/tail", { signal }, pipelineAuthKind());
+  if (!res.body) throw new ApiError(res.status, "no response body");
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const handle = (line: string) => {
+    const match = line.match(/^data:\s*(.*)$/);
+    if (!match || match[1] === "[DONE]") return;
+    try {
+      onEvent(JSON.parse(match[1]) as SwarmTailEvent);
+    } catch {
+      // ignore partial SSE line
+    }
+  };
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      lines.forEach(handle);
+    }
+    buffer += decoder.decode();
+    if (buffer) handle(buffer);
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+}
+
+export async function generateTerminalCommand(
+  req: { prompt: string; os: string; shell: string; model: string },
+  signal?: AbortSignal,
+): Promise<string> {
+  const system =
+    `You generate a single safe, idiomatic shell command for ${req.os} (${req.shell}). ` +
+    `Return ONLY the raw single-line command without markdown fences, backticks, comments, or explanation.`;
+  const res = await request(
+    "/v1/chat/completions",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: req.model,
+        stream: false,
+        temperature: 0.1,
+        max_tokens: 256,
+        messages: [
+          { role: "system", content: system },
+          { role: "user", content: req.prompt },
+        ],
+      }),
+      signal,
+    },
+    "gateway",
+  );
+  const json = await res.json();
+  const content: string = json?.choices?.[0]?.message?.content ?? "";
+  return extractShellCommand(content);
 }
 /**
  * Stream a chat completion, calling `onChunk` with each piece of assistant

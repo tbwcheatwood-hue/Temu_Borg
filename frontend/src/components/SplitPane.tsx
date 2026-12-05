@@ -23,8 +23,13 @@ export function SplitPane({
   const [size, setSizeState] = useState(() => {
     try {
       const v = localStorage.getItem(storageKey);
-      if (v) return Math.max(min, Math.min(max, Number(v)));
-    } catch {}
+      if (v) {
+        const parsed = Number(v);
+        if (Number.isFinite(parsed)) return Math.max(min, Math.min(max, parsed));
+      }
+    } catch {
+      // ignore storage errors
+    }
     return defaultSize;
   });
   const ref = useRef<HTMLDivElement>(null);
@@ -56,29 +61,26 @@ export function SplitPane({
       window.removeEventListener("mouseup", onUp);
       document.body.style.cursor = "";
     };
-    el.addEventListener("mousedown", () => {
+    const onDown = () => {
       dragging.current = true;
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
       document.body.style.cursor = direction === "vertical" ? "ns-resize" : "ew-resize";
-    });
-    el.addEventListener("mouseup", () => {
-      dragging.current = false;
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-      document.body.style.cursor = "";
-    });
-    el.addEventListener("mouseleave", () => {
-      if (dragging.current) {
-        dragging.current = false;
-        window.removeEventListener("mousemove", onMove);
-        window.removeEventListener("mouseup", onUp);
-        document.body.style.cursor = "";
-      }
-    });
+    };
+    const onLeave = () => {
+      if (dragging.current) onUp();
+    };
+    el.addEventListener("mousedown", onDown);
+    el.addEventListener("mouseup", onUp);
+    el.addEventListener("mouseleave", onLeave);
+    window.addEventListener("blur", onUp);
     return () => {
+      el.removeEventListener("mousedown", onDown);
+      el.removeEventListener("mouseup", onUp);
+      el.removeEventListener("mouseleave", onLeave);
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("blur", onUp);
       document.body.style.cursor = "";
     };
   }, [direction, setSize]);

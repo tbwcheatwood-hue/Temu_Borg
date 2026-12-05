@@ -6,4 +6,5 @@
 
 pub mod fs;
 pub mod patch;
+pub mod tail;
 pub mod terminal;

@@ -542,32 +542,276 @@ pub struct InteractiveShell {
     pub args: Vec<String>,
     /// Applied after `env_clear`. Empty when bubblewrap carries `--setenv` itself.
     pub env: Vec<(String, String)>,
+    pub cwd: PathBuf,
+    pub display_shell: String,
+}
+
+const OSC133_BASH_RC: &str = r#"[ -f ~/.bashrc ] && . ~/.bashrc
+__lm_swarm_ran=0
+__lm_swarm_precmd() {
+  local __lm_ec=$?
+  if [ "${__lm_swarm_ran}" = "1" ]; then
+    printf '\033]133;D;%d\007' "$__lm_ec"
+    __lm_swarm_ran=0
+  fi
+  printf '\033]133;A\007'
+  return "$__lm_ec"
+}
+PS0=$'${__lm_swarm_ran:$((__lm_swarm_ran=1,0)):0}\x1b]133;C\x07'
+if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+  PROMPT_COMMAND=(__lm_swarm_precmd "${PROMPT_COMMAND[@]}")
+elif [ -n "${PROMPT_COMMAND:-}" ]; then
+  PROMPT_COMMAND="__lm_swarm_precmd; ${PROMPT_COMMAND}"
+else
+  PROMPT_COMMAND="__lm_swarm_precmd"
+fi
+if [[ "${PS1:-}" != *"133;B"* ]]; then
+  PS1="${PS1:-\$ }\[\033]133;B\007\]"
+fi
+"#;
+
+const OSC133_ZSH_RC: &str = r#"if [ -f "${ZDOTDIR_ORIG:-$HOME}/.zshrc" ]; then
+  . "${ZDOTDIR_ORIG:-$HOME}/.zshrc"
+fi
+__lm_swarm_ran=0
+__lm_swarm_precmd() {
+  local __lm_ec=$?
+  if [ "${__lm_swarm_ran}" = "1" ]; then
+    printf '\033]133;D;%d\007' "$__lm_ec"
+    __lm_swarm_ran=0
+  fi
+  printf '\033]133;A\007'
+}
+__lm_swarm_preexec() {
+  __lm_swarm_ran=1
+  printf '\033]133;C\007'
+}
+autoload -Uz add-zsh-hook 2>/dev/null || true
+if command -v add-zsh-hook >/dev/null 2>&1; then
+  add-zsh-hook precmd __lm_swarm_precmd
+  add-zsh-hook preexec __lm_swarm_preexec
+else
+  precmd_functions+=(__lm_swarm_precmd)
+  preexec_functions+=(__lm_swarm_preexec)
+fi
+PROMPT="${PROMPT:-%n@%m:%~%# }%{\033]133;B\007%}"
+"#;
+
+pub fn write_osc133_bash_rcfile(tmp: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(tmp).map_err(|e| format!("workspace temp dir: {e}"))?;
+    let path = tmp.join("lm-swarm-osc133.bashrc");
+    std::fs::write(&path, OSC133_BASH_RC)
+        .map_err(|e| format!("writing bash OSC 133 hook: {e}"))?;
+    Ok(path)
+}
+
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn write_osc133_zsh_dir(tmp: &Path) -> Result<PathBuf, String> {
+    let zdot = tmp.join("zdot");
+    std::fs::create_dir_all(&zdot).map_err(|e| format!("workspace zsh hook dir: {e}"))?;
+    std::fs::write(zdot.join(".zshrc"), OSC133_ZSH_RC)
+        .map_err(|e| format!("writing zsh OSC 133 hook: {e}"))?;
+    Ok(zdot)
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_shell(preferred_shell: Option<&str>) -> String {
+    if let Some(pref) = preferred_shell.map(str::trim).filter(|s| !s.is_empty()) {
+        if Path::new(pref).is_file() {
+            return pref.to_string();
+        }
+        if let Some(found) = program_on_path(pref) {
+            return found;
+        }
+    }
+    if let Some(pwsh) = program_on_path("pwsh") {
+        return pwsh;
+    }
+    if let Some(ps) = program_on_path("powershell") {
+        return ps;
+    }
+    "powershell.exe".to_string()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn resolve_unix_shell(preferred_shell: Option<&str>) -> String {
+    let candidate = preferred_shell
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("SHELL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(shell) = candidate {
+        if Path::new(&shell).is_file() {
+            return shell;
+        }
+        if let Some(found) = program_on_path(&shell) {
+            return found;
+        }
+    }
+    bash()
 }
 
 pub fn prepare_interactive_shell(policy: &SandboxPolicy) -> Result<InteractiveShell, String> {
+    prepare_interactive_shell_with_options(policy, None, None)
+}
+
+pub fn prepare_interactive_shell_with_options(
+    policy: &SandboxPolicy,
+    preferred_shell: Option<&str>,
+    cwd_override: Option<&Path>,
+) -> Result<InteractiveShell, String> {
     let root = std::fs::canonicalize(&policy.root).map_err(|e| format!("workspace unavailable: {e}"))?;
     let tmp = root.join(".tmp");
     std::fs::create_dir_all(&tmp).map_err(|e| format!("workspace temp dir: {e}"))?;
+    let cwd = if let Some(override_path) = cwd_override {
+        let raw = override_path.to_string_lossy();
+        let resolved = resolve(&root, &raw)?;
+        if !resolved.is_dir() {
+            return Err(format!("working directory is not a directory: {}", resolved.display()));
+        }
+        resolved
+    } else {
+        root.clone()
+    };
+
     let sandboxed = policy.bwrap && which_bwrap();
     if !sandboxed && !policy.allow_host_shell {
         return Err("host shell is disabled; install bubblewrap or set tools.allow_host_shell".into());
     }
-    if sandboxed {
-        let mut args = bwrap_arguments(&root, true);
-        args.push("--".into());
-        args.push(bash());
-        return Ok(InteractiveShell { program: bwrap_program(), args, env: Vec::new() });
+
+    #[cfg(target_os = "windows")]
+    {
+        let program = resolve_windows_shell(preferred_shell);
+        let display_shell = Path::new(&program)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("powershell")
+            .to_string();
+        let lower = display_shell.to_ascii_lowercase();
+        let args = if lower.contains("pwsh") || lower.contains("powershell") {
+            let ps_hook = concat!(
+                "$global:__lmSwarmRan = $false; ",
+                "$__lmOrigPrompt = if (Test-Path function:prompt) { ${function:prompt}.ToString() } else { '\"PS \" + (Get-Location) + \"> \"' }; ",
+                "function global:prompt { ",
+                "$__lmOk = $?; ",
+                "$ec = if (-not $__lmOk) { if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { $LASTEXITCODE } else { 1 } } elseif ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { $LASTEXITCODE } else { 0 }; ",
+                "$e = [char]27; $b = [char]7; ",
+                "if ($global:__lmSwarmRan) { [Console]::Write(\"$e]133;D;$ec$b\"); $global:__lmSwarmRan = $false }; ",
+                "[Console]::Write(\"$e]133;A$b\"); ",
+                "$p = & ([scriptblock]::Create($__lmOrigPrompt)); ",
+                "return \"$p$e]133;B$b\" ",
+                "}; ",
+                "if (Get-Command PSConsoleHostReadLine -ErrorAction SilentlyContinue) { ",
+                "$__lmOrigRL = ${function:PSConsoleHostReadLine}.ToString(); ",
+                "function global:PSConsoleHostReadLine { ",
+                "$line = & ([scriptblock]::Create($__lmOrigRL)); ",
+                "$global:__lmSwarmRan = $true; ",
+                "$global:LASTEXITCODE = 0; ",
+                "$e = [char]27; $b = [char]7; [Console]::Write(\"$e]133;C$b\"); ",
+                "return $line ",
+                "} ",
+                "}"
+            );
+            vec![
+                "-NoLogo".to_string(),
+                "-NoExit".to_string(),
+                "-Command".to_string(),
+                ps_hook.to_string(),
+            ]
+        } else {
+            Vec::new()
+        };
+        return Ok(InteractiveShell {
+            program,
+            args,
+            env: vec![
+                ("TERM".into(), "xterm-256color".into()),
+                ("COLORTERM".into(), "truecolor".into()),
+                ("HOME".into(), root.display().to_string()),
+                ("USERPROFILE".into(), root.display().to_string()),
+                ("TMP".into(), tmp.display().to_string()),
+                ("TEMP".into(), tmp.display().to_string()),
+            ],
+            cwd,
+            display_shell,
+        });
     }
-    Ok(InteractiveShell {
-        program: bash(),
-        args: Vec::new(),
-        env: vec![
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let bash_rc = write_osc133_bash_rcfile(&tmp)?;
+        if sandboxed {
+            let mut args = bwrap_arguments(&root, true);
+            if cwd != root
+                && let Ok(rel) = cwd.strip_prefix(&root)
+            {
+                let inner_cwd = Path::new("/work").join(rel);
+                args.push("--chdir".into());
+                args.push(inner_cwd.display().to_string());
+            }
+            args.push("--".into());
+            let b = bash();
+            let display_shell = Path::new(&b)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("bash")
+                .to_string();
+            args.push(b);
+            args.push("--rcfile".into());
+            args.push("/work/.tmp/lm-swarm-osc133.bashrc".into());
+            args.push("-i".into());
+            return Ok(InteractiveShell {
+                program: bwrap_program(),
+                args,
+                env: Vec::new(),
+                cwd,
+                display_shell,
+            });
+        }
+
+        let program = resolve_unix_shell(preferred_shell);
+        let display_shell = Path::new(&program)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("bash")
+            .to_string();
+        let mut env = vec![
             ("TERM".into(), "xterm-256color".into()),
+            ("COLORTERM".into(), "truecolor".into()),
             ("HOME".into(), root.display().to_string()),
             ("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into()),
             ("TMPDIR".into(), tmp.display().to_string()),
-        ],
-    })
+        ];
+        let args = if display_shell.contains("zsh") {
+            let zdot = write_osc133_zsh_dir(&tmp)?;
+            env.push(("ZDOTDIR".into(), zdot.display().to_string()));
+            vec!["-i".to_string()]
+        } else if display_shell.contains("bash") || display_shell == "sh" {
+            if display_shell.contains("bash") {
+                vec![
+                    "--rcfile".to_string(),
+                    bash_rc.display().to_string(),
+                    "-i".to_string(),
+                ]
+            } else {
+                vec!["-i".to_string()]
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(InteractiveShell {
+            program,
+            args,
+            env,
+            cwd,
+            display_shell,
+        })
+    }
 }
 
 /// Make `/etc/resolv.conf` resolvable inside the sandbox. On systemd hosts it is

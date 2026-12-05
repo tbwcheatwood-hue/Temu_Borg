@@ -22,6 +22,8 @@
 
 - [Core Capabilities](#core-capabilities)
 - [Visual Tour & Live Operator Console](#visual-tour--live-operator-console)
+- [Live Swarm Topology Graph](#live-swarm-topology-graph)
+- [Multi-Node Persistent Swarm Terminal](#multi-node-persistent-swarm-terminal)
 - [System Architecture & Tailscale Single-Port Mesh](#system-architecture--tailscale-single-port-mesh)
 - [VRAM Thrash Guard, Sticky KV-Cache Affinity & Node Drain](#vram-thrash-guard-sticky-kv-cache-affinity--node-drain)
 - [Distributed MCP Tool Execution Across Nodes](#distributed-mcp-tool-execution-across-nodes)
@@ -48,7 +50,9 @@
 | **Sticky KV-Cache Affinity & Failover** | Pins `session_id` / `pipeline_stage_key` / `affinity_key` turns, tool-call round trips, and critique retries to the same warm worker node — breaking affinity **only** on `draining` or `degraded` status (3-failure circuit breaker). |
 | **Distributed MCP Host & Tool Router** | Advertises local stdio/HTTP MCP servers + built-in sandboxed tools at `GET /api/mcp/tools`, routes `node::tool` or OS/role calls across nodes, validates JSON schemas, enforces allowlists/denylists, kills timed-out process groups (`30s`), and requires server-issued single-use `approval_id` grants for `mutating`/`restricted` tools. |
 | **Multi-Agent Pipeline Executor** | Executes JSON/YAML specs (`POST /api/pipelines/run`) with a Pre-Flight Capability Gate, compact `PipelineContext` scratchpad, bounded `Architect -> Coder <-> Critic` critique loops (`max_iterations = 3`), timeout-isolated parallel fan-out, and 10 live SSE events. |
-| **Vite + React Operator Console** | Live GPU VRAM/thermal bars, Tailscale discovery button, **Drain / Pause**, **Lock Model**, editable role tags, **Test Inference** / **Test Fan-Out** probes, interactive **Pipelines** runner with live MCP approval controls, plus jailed IDE & PTY terminal. |
+| **Vite + React Operator Console** | Dual dark palettes (**Copper-Slate** & **Lavender-Olive**), tactile switch controls, drag-resizable collapsible panes, **Zen Focus** (`Ctrl+Shift+Z`), fuzzy **Command Palette** (`Ctrl+Shift+P` / `Alt+K`), segmented **VRAM Thrash-Guard** meters (`15% / 1536 MB` floor), horizontal pipeline stepper, inline MCP approval banner, and toast stack. |
+| **Live Swarm Topology Graph** | Interactive pan/zoom SVG + HTML rig map (`Topology` view tab) with **Fit to View**, **Radial** & **Pipeline** auto-layouts, persisted node coordinates, Tailscale `rtt_ms` & `Direct`/`Relay` link pills, real-time color-coded traffic pulses from `/api/swarm/tail`, traffic filter + rolling hop ticker, and inline node quick-action inspector popover. |
+| **Multi-Node Persistent Swarm Terminal** | Decoupled PTY lifecycle (`@xterm/xterm@6` WebGL/DOM) with 128 KB UTF-8-safe scrollback ring buffer & `last_seq` delta replay, process-group cleanup (`killpg`/Job Objects), horizontal/vertical splits, **Broadcast Input ("Sync Panes")**, OSC 133 **"Send to Coder"**, clickable compiler `file:line` jumps, `Ctrl+K` AI command bar, `Ctrl+F` search, and live **Swarm / MCP Tail** tab. |
 
 ---
 
@@ -77,6 +81,27 @@ In `direct`, `swarm`, `consensus`, or `resource-saver` modes, sandboxed agent lo
 ![A QR request in the chat. The reply names the PNG, and the picture is shown under it.](docs/images/chat-qr.png)
 
 ![Explicit VRAM broker refusal when a model exceeds safe GPU/memory headroom](docs/images/broker-refusal.png)
+
+---
+
+## Live Swarm Topology Graph
+
+Switch the center workspace to **Topology** from the top header (or run **Open Swarm Topology** from the Command Palette via `Ctrl+Shift+P` / `Alt+K`) to inspect the entire Tailscale and LAN mesh in real time:
+
+- **Interactive Canvas & Auto-Layouts**: Pan, scroll-wheel zoom, **Fit to View**, **Radial Layout** (coordinator-centered hub-and-spoke), **Pipeline Layout** (role-layered columns), and free drag positioning persisted in `localStorage`.
+- **Rig Cards & Thrash-Guard Visibility**: Displays hostname, OS badge, Tailscale IP (`100.64.0.0/10`), **Coordinator** tag, live LED operational state (`online` / `draining` / `degraded`), **Model Locked** / **KV-Pinned** / `in_flight_requests` indicators, a 20-segment VRAM meter with a **15% / 1536 MB Thrash-Guard floor marker**, loaded models, role tags, and advertised MCP tool count.
+- **Tailscale Paths & Directed Traffic Pulses**: Curved Bézier links render live `rtt_ms` + `Direct` / `Relay` status and animate directional pulses driven by `/api/swarm/tail` (`inference`, `mcp_call`, `mcp_result`, `pipeline_handoff`, `critique_loop`, and red dashed `failover` flashes), filterable via **All | Inference | MCP | Pipeline** alongside a rolling 10-hop ticker.
+- **Inline Quick-Action Inspector**: Click any rig card to toggle **Drain / Pause**, toggle **Model Lock**, **Open Node Terminal**, run **Test Inference**, or inspect advertised MCP tools and permission tiers.
+
+---
+
+## Multi-Node Persistent Swarm Terminal
+
+Built on `@xterm/xterm@6` with WebGL acceleration (automatic DOM fallback) and a decoupled daemon PTY registry ([`terminal.rs`](daemon/src/ide/terminal.rs)):
+
+- **Browser-Resilient Sessions & 128 KB Ring Buffer**: PTY lifetimes are decoupled from WebSocket connections (`GET/POST/DELETE /api/terminal/sessions`, `WS /api/terminal/ws`). Refreshing the page or riding out a brief Tailscale drop reattaches with `last_seq` delta replay from a UTF-8-safe 128 KB scrollback buffer and reaps full process trees on explicit `DELETE` (Unix `killpg` + `/proc` tree cleanup; Windows Job Objects).
+- **Multi-Node Splits & Broadcast Input**: Split panes horizontally or vertically across any trusted Linux or Windows Tailscale node (`bash`/`zsh`/PowerShell) and toggle **Broadcast Input ("Sync Panes")** with an active warning ring.
+- **OSC 133 Command Capture, File Jumps & `Ctrl+K` AI Assist**: Shell integration emits OSC 133 prompt/output markers for one-click **"Send to Coder"**, clickable compiler `file:line` error jumps directly to CodeMirror, `Ctrl+K` OS-aware shell command generation, `Ctrl+F` terminal search, and a live **Swarm / MCP Tail** stream tab (`/api/swarm/tail`).
 
 ---
 
@@ -357,9 +382,11 @@ Full schema details live in [`docs/API.md`](docs/API.md).
 | **MCP Coordinator** | `/api/mcp/registry` | `GET` | admin key | Swarm-wide MCP tool registry & pending approvals |
 | **MCP Coordinator** | `/api/mcp/dispatch` | `POST` | admin key | Dispatch `node::tool` or OS/role tool call across Tailscale nodes |
 | **MCP Approvals** | `/api/mcp/approvals/{approval_id}` | `POST` | gateway or admin | Approve or deny a pending `mutating`/`restricted` MCP tool call |
-| **Node Admin** | `/api/nodes`, `/api/nodes/{add,discover-tailscale,test-fanout}` | `GET` / `POST` | admin key | List peers, register MagicDNS/IP peers, trigger Tailscale discovery, fan-out test |
+| **Node Admin** | `/api/nodes`, `/api/nodes/{add,discover-tailscale,test-fanout}` | `GET` / `POST` | admin key | List peers (`tailscale_path`, `rtt_ms`, VRAM, MCP tools), register MagicDNS/IP peers, trigger Tailscale discovery, fan-out test |
 | **Node Controls** | `/api/nodes/{id}/{trust,connect,disconnect,reconnect,endpoints,drain,settings,test-inference}` | `POST` | admin key | Trust, drain/pause, lock/pin models, edit roles/allowlists, probe inference |
 | **Diagnostics & Roles** | `/api/network/diagnostics`, `/api/roles`, `/api/scheduling` | `GET` / `POST` | admin key | Adapter/Tailscale diagnostics, role bindings, scheduling profile |
+| **Swarm Terminal** | `/api/terminal/sessions`, `/api/terminal/sessions/{id}`, `/api/terminal/ws` | `GET`/`POST`/`DELETE`/`WS` | admin key | Persistent PTY registry, spawn/kill process-group trees, reattach with 128 KB ring buffer `last_seq` replay |
+| **Swarm Traffic Tail** | `/api/swarm/tail`, `/api/swarm/tail/ws` | `GET` (SSE) / `WS` | gateway or admin | Live directed traffic stream (`source_node_id`, `target_node_id`, `traffic_type`, `model`, `tool_name`, `latency_ms`) |
 | **Telemetry** | `/telemetry` | `WS` | first-frame `{"api_key":...}` | Real-time GPU/CPU/VRAM, link-quality, and workflow stream |
 | **Peer Mesh** | `/api/node/{identity,probe,status,trust,models,models/load,models/unload,drain}` | `GET` / `POST` | beacon / Ed25519 sig | Identity advertising, throughput probe, signed peer lifecycle & local drain |
 
@@ -380,11 +407,11 @@ Full schema details live in [`docs/API.md`](docs/API.md).
 # Strict lint across daemon & integration tests
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run all 281 Rust tests (264 unit + 12 network_resilience + 4 qr + 1 shutdown)
+# Run all 327 Rust tests (310 unit + 12 network_resilience + 4 qr + 1 shutdown)
 cargo test --workspace
 
-# Frontend TypeScript check & production Vite build
-cd frontend && ./node_modules/.bin/tsc --noEmit && npm run build
+# Frontend TypeScript check, unit tests (13 tests), and production Vite build
+cd frontend && ./node_modules/.bin/tsc --noEmit && npm test && npm run build
 ```
 
 ---
@@ -413,9 +440,12 @@ Temu_Borg/
 │       ├── pipeline/               # schema.rs, yaml.rs, preflight.rs, executor.rs
 │       ├── tools/                  # sandbox.rs, agent.rs, harness.rs, builtin.rs, service.rs
 │       ├── orchestrator/           # DAG planner, GPU admission, judges, breakers
-│       └── ide/                    # Jailed FS + PTY WebSocket
+│       └── ide/                    # fs.rs, terminal.rs (persistent PTY + 128KB ring), tail.rs (live traffic SSE/WS)
 ├── frontend/
-│   └── src/components/             # NodeManagement.tsx, PipelineRunner.tsx, Chat, Telemetry, IDE
+│   ├── src/
+│   │   ├── components/             # SwarmTopologyView, TerminalPanel, NodeManagement, PipelineRunner, CommandPalette, TactileSwitch, ToastStack
+│   │   └── lib/                    # api.ts, store.tsx, terminalHelpers.ts, topologyHelpers.ts
+│   └── tests/                      # terminalHelpers.test.ts, topologyHelpers.test.ts
 ├── services/
 │   ├── install.sh                  # Linux (systemd user/system) & macOS installer
 │   ├── linux/

@@ -1,7 +1,7 @@
 // Real code editor backed by CodeMirror 6. Syntax highlighting, line numbers,
 // language modes, undo history, and keybindings all come from CodeMirror
 // running in the browser; nothing is simulated.
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import { EditorView, basicSetup } from "codemirror";
 import { keymap } from "@codemirror/view";
 import { Compartment, EditorState, type Extension } from "@codemirror/state";
@@ -38,21 +38,28 @@ interface CodeEditorProps {
   filePath?: string;
   value: string;
   language: string;
+  loaded?: boolean;
   onChange: (value: string) => void;
   onSave?: () => void;
   readOnly?: boolean;
 }
 
-export function CodeEditor({
+export const CodeEditor = memo(function CodeEditor({
   fileId = "",
   filePath = "",
   value,
   language,
+  loaded = true,
   onChange,
   onSave,
   readOnly = false,
 }: CodeEditorProps) {
-  const { registerEditorBridge, setEditorSelection } = useWorkspace();
+  const {
+    registerEditorBridge,
+    setEditorSelection,
+    pendingEditorJump,
+    clearPendingEditorJump,
+  } = useWorkspace();
   const ref = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const onChangeRef = useRef(onChange);
@@ -161,6 +168,22 @@ export function CodeEditor({
       registerEditorBridge(null);
       return;
     }
+    const jumpToLine = (line: number, column?: number): boolean => {
+      const view = viewRef.current;
+      if (!view) return false;
+      const doc = view.state.doc;
+      const clampedLine = Math.max(1, Math.min(doc.lines, Math.floor(line)));
+      const lineInfo = doc.line(clampedLine);
+      const colOffset = column && column > 1 ? Math.min(column - 1, lineInfo.length) : 0;
+      const pos = lineInfo.from + colOffset;
+      view.dispatch({
+        selection: { anchor: pos },
+        effects: EditorView.scrollIntoView(pos, { y: "center" }),
+      });
+      view.focus();
+      return true;
+    };
+
     registerEditorBridge({
       fileId,
       filePath,
@@ -177,6 +200,7 @@ export function CodeEditor({
         view.focus();
         return true;
       },
+      jumpToLine,
     });
     return () => {
       registerEditorBridge(null);
@@ -214,5 +238,28 @@ export function CodeEditor({
     }
   }, [value]);
 
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || !loaded || !pendingEditorJump || pendingEditorJump.path !== filePath) return;
+    if (view.state.doc.toString() !== value) return;
+    const { line, column } = pendingEditorJump;
+    const raf = requestAnimationFrame(() => {
+      const currentView = viewRef.current;
+      if (!currentView) return;
+      const doc = currentView.state.doc;
+      const clampedLine = Math.max(1, Math.min(doc.lines, Math.floor(line)));
+      const lineInfo = doc.line(clampedLine);
+      const colOffset = column && column > 1 ? Math.min(column - 1, lineInfo.length) : 0;
+      const pos = lineInfo.from + colOffset;
+      currentView.dispatch({
+        selection: { anchor: pos },
+        effects: EditorView.scrollIntoView(pos, { y: "center" }),
+      });
+      currentView.focus();
+      clearPendingEditorJump();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [pendingEditorJump, filePath, value, loaded, clearPendingEditorJump]);
+
   return <div className="ide-editor-host" ref={ref} />;
-}
+});

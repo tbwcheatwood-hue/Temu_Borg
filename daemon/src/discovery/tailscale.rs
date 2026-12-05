@@ -38,11 +38,13 @@ const MAX_CONCURRENT_PROBES: usize = 8;
 /// Maximum backoff when Tailscale is missing, stopped, or failing.
 const MAX_BACKOFF_SECS: u64 = 300;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TailscaleCandidate {
     pub ip: Ipv4Addr,
     pub dns_name: Option<String>,
     pub host_name: Option<String>,
+    pub connection_path: String,
+    pub rtt_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +77,12 @@ struct TailscalePeerRaw {
     tailscale_ips: Option<Vec<String>>,
     #[serde(rename = "Online", default)]
     online: bool,
+    #[serde(rename = "CurAddr", default)]
+    cur_addr: Option<String>,
+    #[serde(rename = "Relay", default)]
+    relay: Option<String>,
+    #[serde(rename = "Latency", default)]
+    latency_ms: Option<f64>,
 }
 
 #[derive(Debug)]
@@ -114,6 +122,24 @@ fn collect_ipv4_tailscale_ips(ips: Option<&[String]>) -> Vec<Ipv4Addr> {
         .filter_map(|s| s.trim().parse::<Ipv4Addr>().ok())
         .filter(|ip| is_tailscale_cgnat(*ip))
         .collect()
+}
+
+fn derive_connection_path(peer: &TailscalePeerRaw) -> String {
+    if peer
+        .cur_addr
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        "direct".to_string()
+    } else if peer
+        .relay
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        "relay".to_string()
+    } else {
+        "unknown".to_string()
+    }
 }
 
 /// Parse `tailscale status --json` output into deduplicated online IPv4 peer candidates.
@@ -162,6 +188,10 @@ pub fn parse_tailscale_status(raw_json: &str) -> anyhow::Result<Vec<TailscaleCan
 
         let dns_name = non_empty_trimmed(peer.dns_name.as_deref(), true);
         let host_name = non_empty_trimmed(peer.host_name.as_deref(), false);
+        let connection_path = derive_connection_path(&peer);
+        let rtt_ms = peer
+            .latency_ms
+            .filter(|v| v.is_finite() && *v >= 0.0);
 
         for ip in collect_ipv4_tailscale_ips(peer.tailscale_ips.as_deref()) {
             if self_ips.contains(&ip) || !seen_ips.insert(ip) {
@@ -171,6 +201,8 @@ pub fn parse_tailscale_status(raw_json: &str) -> anyhow::Result<Vec<TailscaleCan
                 ip,
                 dns_name: dns_name.clone(),
                 host_name: host_name.clone(),
+                connection_path: connection_path.clone(),
+                rtt_ms,
             });
         }
     }
@@ -319,6 +351,13 @@ pub async fn discover_tailscale_peers_once(
             };
         }
     };
+    for candidate in &candidates {
+        swarm.update_tailscale_link_meta_by_ip(
+            IpAddr::V4(candidate.ip),
+            candidate.connection_path.clone(),
+            candidate.rtt_ms,
+        );
+    }
     let total_candidates = candidates.len();
     let Ok(client) = reqwest::Client::builder()
         .connect_timeout(PROBE_CONNECT_TIMEOUT)
@@ -348,15 +387,21 @@ pub async fn discover_tailscale_peers_once(
         let ifaces = Arc::clone(&local_ifaces);
         join_set.spawn(async move {
             let _permit = permit;
-            let peer = probe_candidate(&client, &candidate, port, self_id, &ifaces).await;
-            (candidate, peer)
+            let probed = probe_candidate_with_rtt(&client, &candidate, port, self_id, &ifaces).await;
+            (candidate, probed)
         });
     }
     let mut discovered = Vec::new();
     while let Some(joined) = join_set.join_next().await {
-        if let Ok((candidate, Some(peer))) = joined {
+        if let Ok((candidate, Some((peer, probe_rtt_ms)))) = joined {
+            let peer_id = peer.node_id;
             let label = format!("{} ({})", peer.name, candidate.ip);
             let _ = swarm.handle_discovery_event(DiscoveryEvent::PeerDiscovered(peer));
+            swarm.update_tailscale_link_meta(
+                peer_id,
+                candidate.connection_path,
+                candidate.rtt_ms.or(Some(probe_rtt_ms)),
+            );
             discovered.push(label);
         }
     }
@@ -368,21 +413,24 @@ pub async fn discover_tailscale_peers_once(
     }
 }
 
-/// Probe a Tailscale peer's `/api/node/identity` endpoint and verify its signed beacon.
-pub async fn probe_candidate(
+/// Probe a Tailscale peer's `/api/node/identity` endpoint and return verified
+/// peer info together with the measured HTTP probe latency in milliseconds.
+pub async fn probe_candidate_with_rtt(
     client: &reqwest::Client,
     candidate: &TailscaleCandidate,
     port: u16,
     self_id: NodeId,
     local_ifaces: &[LocalInterface],
-) -> Option<PeerInfo> {
+) -> Option<(PeerInfo, f64)> {
     let ip = IpAddr::V4(candidate.ip);
     let url = format!("{}/api/node/identity", format_http_origin(ip, port));
+    let started = Instant::now();
     let resp = client.get(&url).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
     let bytes = resp.bytes().await.ok()?;
+    let probe_rtt_ms = started.elapsed().as_secs_f64() * 1000.0;
     let beacon = Beacon::from_bytes(&bytes).ok()?;
     let mut peer = peer_from_verified_beacon(&beacon, ip)?;
     if peer.node_id == self_id {
@@ -398,7 +446,20 @@ pub async fn probe_candidate(
         peer.interface = iface;
         peer.network_type = net_type;
     }
-    Some(peer)
+    Some((peer, probe_rtt_ms))
+}
+
+/// Probe a Tailscale peer's `/api/node/identity` endpoint and verify its signed beacon.
+pub async fn probe_candidate(
+    client: &reqwest::Client,
+    candidate: &TailscaleCandidate,
+    port: u16,
+    self_id: NodeId,
+    local_ifaces: &[LocalInterface],
+) -> Option<PeerInfo> {
+    probe_candidate_with_rtt(client, candidate, port, self_id, local_ifaces)
+        .await
+        .map(|(peer, _)| peer)
 }
 
 async fn sleep_or_shutdown(
@@ -468,6 +529,14 @@ pub async fn run_tailscale_supervisor(
                     d.tailscale_state = DiscoveryState::Active;
                 }
 
+                for c in &candidates {
+                    swarm.update_tailscale_link_meta_by_ip(
+                        IpAddr::V4(c.ip),
+                        c.connection_path.clone(),
+                        c.rtt_ms,
+                    );
+                }
+
                 let connected_endpoints: HashSet<(IpAddr, u16)> = swarm
                     .all_nodes()
                     .into_iter()
@@ -508,7 +577,11 @@ pub async fn run_tailscale_supervisor(
                         let port = cfg.peer_port;
                         join_set.spawn(async move {
                             let _permit = permit;
-                            probe_candidate(&client, &candidate, port, self_id, &ifaces).await
+                            let path = candidate.connection_path.clone();
+                            let ts_rtt = candidate.rtt_ms;
+                            probe_candidate_with_rtt(&client, &candidate, port, self_id, &ifaces)
+                                .await
+                                .map(|(peer, probe_rtt)| (peer, path, ts_rtt.or(Some(probe_rtt))))
                         });
                     }
 
@@ -525,7 +598,8 @@ pub async fn run_tailscale_supervisor(
                                 }
                             }
                             joined = join_set.join_next() => match joined {
-                                Some(Ok(Some(peer))) => {
+                                Some(Ok(Some((peer, path, rtt_ms)))) => {
+                                    swarm.update_tailscale_link_meta(peer.node_id, path, rtt_ms);
                                     let _ = tx.send(DiscoveryEvent::PeerDiscovered(peer));
                                 }
                                 Some(_) => {}
@@ -718,11 +792,14 @@ mod tests {
             ip: Ipv4Addr::LOCALHOST,
             dns_name: Some("ts-peer.tail1234.ts.net".into()),
             host_name: Some("ts-peer".into()),
+            connection_path: "direct".into(),
+            rtt_ms: None,
         };
 
-        let verified = probe_candidate(&client, &cand, port, self_ident.id(), &[])
+        let (verified, measured_rtt) = probe_candidate_with_rtt(&client, &cand, port, self_ident.id(), &[])
             .await
             .unwrap();
+        assert!(measured_rtt.is_finite() && measured_rtt >= 0.0);
         assert_eq!(verified.node_id, peer_ident.id());
         assert_eq!(verified.api_port, port);
         assert_eq!(verified.source, DiscoverySource::Tailscale);
@@ -745,5 +822,52 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[test]
+    fn parse_derives_direct_relay_unknown_and_rtt() {
+        let json = r#"{
+            "BackendState": "Running",
+            "Peer": {
+                "nodekey:direct": {
+                    "ID": "p1",
+                    "PublicKey": "nodekey:direct",
+                    "HostName": "direct-rig",
+                    "TailscaleIPs": ["100.64.0.11"],
+                    "CurAddr": "192.168.1.50:41641",
+                    "Relay": "dfw",
+                    "Latency": 3.5,
+                    "Online": true
+                },
+                "nodekey:relay": {
+                    "ID": "p2",
+                    "PublicKey": "nodekey:relay",
+                    "HostName": "relay-rig",
+                    "TailscaleIPs": ["100.64.0.12"],
+                    "CurAddr": "",
+                    "Relay": "ord",
+                    "Online": true
+                },
+                "nodekey:unknown": {
+                    "ID": "p3",
+                    "PublicKey": "nodekey:unknown",
+                    "HostName": "unknown-rig",
+                    "TailscaleIPs": ["100.64.0.13"],
+                    "Online": true
+                }
+            }
+        }"#;
+
+        let parsed = parse_tailscale_status(json).unwrap();
+        assert_eq!(parsed.len(), 3);
+        let direct = parsed.iter().find(|c| c.host_name.as_deref() == Some("direct-rig")).unwrap();
+        let relay = parsed.iter().find(|c| c.host_name.as_deref() == Some("relay-rig")).unwrap();
+        let unknown = parsed.iter().find(|c| c.host_name.as_deref() == Some("unknown-rig")).unwrap();
+        assert_eq!(direct.connection_path, "direct");
+        assert_eq!(direct.rtt_ms, Some(3.5));
+        assert_eq!(relay.connection_path, "relay");
+        assert_eq!(relay.rtt_ms, None);
+        assert_eq!(unknown.connection_path, "unknown");
+        assert_eq!(unknown.rtt_ms, None);
     }
 }

@@ -4,12 +4,78 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useRef,
   useState,
   type ReactNode,
 } from "react";
 import { fsList, type FsEntry } from "./api";
+import { parsePersistedLayout, parsePersistedTheme } from "./topologyHelpers";
+
+export type UiTheme = "copper-slate" | "lavender-olive";
+export type CenterView = "editor" | "topology";
+
+export interface ToastItem {
+  id: string;
+  title: string;
+  detail?: string;
+  tone: "info" | "success" | "warning" | "danger";
+  durationMs?: number;
+  action?: { label: string; onClick: () => void };
+}
+
+export interface TerminalTabSummary {
+  id: string;
+  name: string;
+  nodeName: string;
+  os: string;
+}
+
+export interface TerminalCommandAction {
+  id: string;
+  kind: "new-tab" | "focus-tab" | "open-tail";
+  nodeId?: string;
+  tabId?: string;
+}
+
+export interface PipelineLaunchRequest {
+  id: string;
+  prompt?: string;
+  autoRun?: boolean;
+}
+
+const THEME_STORAGE_KEY = "lm-swarm.theme";
+const LAYOUT_STORAGE_KEY = "lm-swarm.layout.v1";
+
+const DEFAULT_SIDEBAR_WIDTH = 24;
+const DEFAULT_TERMINAL_HEIGHT = 32;
+const DEFAULT_ASSISTANT_WIDTH = 26;
+
+interface PersistedLayout {
+  sidebarWidth: number;
+  terminalHeight: number;
+  assistantWidth: number;
+  sidebarCollapsed: boolean;
+  terminalCollapsed: boolean;
+  assistantVisible: boolean;
+}
+
+function loadTheme(): UiTheme {
+  try {
+    return parsePersistedTheme(localStorage.getItem(THEME_STORAGE_KEY));
+  } catch {
+    return "copper-slate";
+  }
+}
+
+function loadLayout(): PersistedLayout {
+  try {
+    return parsePersistedLayout(localStorage.getItem(LAYOUT_STORAGE_KEY));
+  } catch {
+    return parsePersistedLayout(null);
+  }
+}
 
 export interface OpenFile {
   id: string;
@@ -25,6 +91,21 @@ export interface EditorBridge {
   fileId: string;
   filePath: string;
   insertAtCursor: (text: string) => boolean;
+  jumpToLine: (line: number, column?: number) => boolean;
+}
+
+export interface PendingEditorJump {
+  path: string;
+  line: number;
+  column?: number;
+  token: number;
+}
+
+export interface AssistantDraftDispatch {
+  id: string;
+  text: string;
+  targetRole?: "coder" | "fast";
+  autoSend?: boolean;
 }
 
 export interface InsertAtCursorResult {
@@ -78,6 +159,12 @@ interface WorkspaceState {
   activeFile: OpenFile | null;
   setActiveFile: (id: string | null) => void;
   openFile: (path: string) => void;
+  openFileAtLine: (path: string, line: number, column?: number) => void;
+  pendingEditorJump: PendingEditorJump | null;
+  clearPendingEditorJump: () => void;
+  pendingAssistantDraft: AssistantDraftDispatch | null;
+  dispatchToAssistant: (draft: Omit<AssistantDraftDispatch, "id">) => void;
+  clearAssistantDraft: () => void;
   updateFileContent: (id: string, content: string, dirty?: boolean) => void;
   markFileLoaded: (id: string) => void;
   reloadOpenFile: (path: string, content: string, markClean?: boolean) => void;
@@ -110,18 +197,62 @@ interface WorkspaceState {
   setAssistantWidth: (v: number) => void;
   assistantVisible: boolean;
   setAssistantVisible: (v: boolean) => void;
+  sidebarCollapsed: boolean;
+  setSidebarCollapsed: (v: boolean) => void;
+  terminalCollapsed: boolean;
+  setTerminalCollapsed: (v: boolean) => void;
+  zenMode: boolean;
+  toggleZenMode: () => void;
+  resetPaneSize: (pane: "sidebar" | "terminal" | "assistant") => void;
+  theme: UiTheme;
+  setTheme: (t: UiTheme) => void;
+  pushToast: (toast: Omit<ToastItem, "id">) => string;
+  dismissToast: (id: string) => void;
+  setCommandPaletteOpen: (v: boolean) => void;
+  focusedNodeId: string | null;
+  focusNodeSettings: (nodeId?: string | null) => void;
+  clearFocusedNode: () => void;
+  nodesRefreshToken: number;
+  triggerNodesRefresh: () => void;
+  terminalTabsSnapshot: TerminalTabSummary[];
+  setTerminalTabsSnapshot: (tabs: TerminalTabSummary[]) => void;
+  terminalAction: TerminalCommandAction | null;
+  dispatchTerminalAction: (action: Omit<TerminalCommandAction, "id">) => void;
+  clearTerminalAction: () => void;
+  pipelineLaunchRequest: PipelineLaunchRequest | null;
+  requestPipelineLaunch: (req: Omit<PipelineLaunchRequest, "id">) => void;
+  clearPipelineLaunch: () => void;
   activeActivity: "explorer" | "nodes" | "pipelines";
   setActiveActivity: (a: "explorer" | "nodes" | "pipelines") => void;
+  centerView: CenterView;
+  setCenterView: (v: CenterView) => void;
   nodeGridVisible: boolean;
   setNodeGridVisible: (v: boolean) => void;
 }
 
 const Context = createContext<WorkspaceState | null>(null);
+const ToastContext = createContext<{ toasts: ToastItem[]; dismissToast: (id: string) => void } | null>(null);
+const PaletteContext = createContext<{
+  commandPaletteOpen: boolean;
+  setCommandPaletteOpen: (v: boolean) => void;
+} | null>(null);
 
 export function useWorkspace(): WorkspaceState {
   const store = useContext(Context);
   if (!store) throw new Error("useWorkspace must be used inside a WorkspaceProvider");
   return store;
+}
+
+export function useToasts() {
+  const ctx = useContext(ToastContext);
+  if (!ctx) throw new Error("useToasts must be used inside a WorkspaceProvider");
+  return ctx;
+}
+
+export function useCommandPalette() {
+  const ctx = useContext(PaletteContext);
+  if (!ctx) throw new Error("useCommandPalette must be used inside a WorkspaceProvider");
+  return ctx;
 }
 
 function languageFor(path: string): string {
@@ -171,12 +302,77 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [activeTerminalId, setActiveTerminalId] = useState<string | null>(null);
   const [terminalContexts, setTerminalContexts] = useState<Record<string, TerminalContextMeta>>({});
   const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFileEntry[]>([]);
-  const [sidebarWidth, setSidebarWidth] = useState(25);
-  const [terminalHeight, setTerminalHeight] = useState(30);
-  const [assistantWidth, setAssistantWidth] = useState(25);
-  const [assistantVisible, setAssistantVisible] = useState(true);
+  const initialLayoutRef = useRef<PersistedLayout | null>(null);
+  if (initialLayoutRef.current === null) {
+    initialLayoutRef.current = loadLayout();
+  }
+  const [sidebarWidth, setSidebarWidth] = useState(initialLayoutRef.current.sidebarWidth);
+  const [terminalHeight, setTerminalHeight] = useState(initialLayoutRef.current.terminalHeight);
+  const [assistantWidth, setAssistantWidth] = useState(initialLayoutRef.current.assistantWidth);
+  const [assistantVisible, setAssistantVisible] = useState(initialLayoutRef.current.assistantVisible);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(initialLayoutRef.current.sidebarCollapsed);
+  const [terminalCollapsed, setTerminalCollapsed] = useState(initialLayoutRef.current.terminalCollapsed);
+  const [zenMode, setZenMode] = useState(false);
+  const preZenLayoutRef = useRef<{
+    sidebarCollapsed: boolean;
+    terminalCollapsed: boolean;
+    assistantVisible: boolean;
+  } | null>(null);
+
+  const [theme, setThemeState] = useState<UiTheme>(loadTheme);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const toastTimersRef = useRef<Map<string, number>>(new Map());
+
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null);
+  const [nodesRefreshToken, setNodesRefreshToken] = useState(0);
+  const [terminalTabsSnapshot, setTerminalTabsSnapshot] = useState<TerminalTabSummary[]>([]);
+  const [terminalAction, setTerminalAction] = useState<TerminalCommandAction | null>(null);
+  const [pipelineLaunchRequest, setPipelineLaunchRequest] = useState<PipelineLaunchRequest | null>(null);
+
   const [activeActivity, setActiveActivity] = useState<"explorer" | "nodes" | "pipelines">("explorer");
+  const [centerView, setCenterView] = useState<CenterView>("editor");
   const [nodeGridVisible, setNodeGridVisible] = useState(true);
+  const [pendingEditorJump, setPendingEditorJump] = useState<PendingEditorJump | null>(null);
+  const [pendingAssistantDraft, setPendingAssistantDraft] = useState<AssistantDraftDispatch | null>(null);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    const payload: PersistedLayout = {
+      sidebarWidth,
+      terminalHeight,
+      assistantWidth,
+      sidebarCollapsed,
+      terminalCollapsed,
+      assistantVisible,
+    };
+    const timer = window.setTimeout(() => {
+      try {
+        localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(payload));
+      } catch {
+        // ignore storage errors
+      }
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [sidebarWidth, terminalHeight, assistantWidth, sidebarCollapsed, terminalCollapsed, assistantVisible]);
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) {
+        window.clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, []);
   const openFilesRef = useRef(openFiles);
   openFilesRef.current = openFiles;
   const activeFileIdRef = useRef(activeFileId);
@@ -194,6 +390,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const nextTerminalNumberRef = useRef(1);
 
   const openFile = useCallback((path: string) => {
+    setCenterView("editor");
     const existing = openFilesRef.current.find((f) => f.path === path);
     if (existing) {
       setActiveFileId(existing.id);
@@ -211,6 +408,36 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     };
     setOpenFiles((prev) => [...prev, file]);
     setActiveFileId(id);
+  }, []);
+
+  const openFileAtLine = useCallback(
+    (path: string, line: number, column?: number) => {
+      setCenterView("editor");
+      const existing = openFilesRef.current.find((f) => f.path === path);
+      if (existing && existing.id === activeFileIdRef.current && existing.loaded) {
+        const bridge = editorBridgeRef.current;
+        if (bridge && bridge.fileId === existing.id && bridge.jumpToLine(line, column)) {
+          setPendingEditorJump(null);
+          return;
+        }
+      }
+      openFile(path);
+      setPendingEditorJump({ path, line, column, token: Date.now() });
+    },
+    [openFile],
+  );
+
+  const clearPendingEditorJump = useCallback(() => {
+    setPendingEditorJump(null);
+  }, []);
+
+  const dispatchToAssistant = useCallback((draft: Omit<AssistantDraftDispatch, "id">) => {
+    setPendingAssistantDraft({ ...draft, id: crypto.randomUUID() });
+    setAssistantVisible(true);
+  }, []);
+
+  const clearAssistantDraft = useCallback(() => {
+    setPendingAssistantDraft(null);
   }, []);
 
   const updateFileContent = useCallback((id: string, content: string, dirty = true) => {
@@ -435,6 +662,106 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const setTerminalHeightV = useCallback((v: number) => setTerminalHeight(Math.max(15, Math.min(60, v))), []);
   const setAssistantWidthV = useCallback((v: number) => setAssistantWidth(Math.max(15, Math.min(50, v))), []);
 
+  const resetPaneSize = useCallback((pane: "sidebar" | "terminal" | "assistant") => {
+    if (pane === "sidebar") setSidebarWidth(DEFAULT_SIDEBAR_WIDTH);
+    else if (pane === "terminal") setTerminalHeight(DEFAULT_TERMINAL_HEIGHT);
+    else setAssistantWidth(DEFAULT_ASSISTANT_WIDTH);
+  }, []);
+
+  const toggleZenMode = useCallback(() => {
+    setZenMode((cur) => {
+      if (!cur) {
+        preZenLayoutRef.current = {
+          sidebarCollapsed,
+          terminalCollapsed,
+          assistantVisible,
+        };
+        setSidebarCollapsed(true);
+        setTerminalCollapsed(true);
+        setAssistantVisible(false);
+        return true;
+      }
+      const prev = preZenLayoutRef.current;
+      preZenLayoutRef.current = null;
+      if (prev) {
+        setSidebarCollapsed(prev.sidebarCollapsed);
+        setTerminalCollapsed(prev.terminalCollapsed);
+        setAssistantVisible(prev.assistantVisible);
+      } else {
+        setSidebarCollapsed(false);
+        setTerminalCollapsed(false);
+        setAssistantVisible(true);
+      }
+      return false;
+    });
+  }, [sidebarCollapsed, terminalCollapsed, assistantVisible]);
+
+  const setTheme = useCallback((next: UiTheme) => {
+    setThemeState(next);
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const pushToast = useCallback(
+    (toast: Omit<ToastItem, "id">): string => {
+      const id = crypto.randomUUID();
+      const duration = toast.durationMs ?? 4500;
+      setToasts((prev) => [...prev.slice(-4), { ...toast, id }]);
+      if (duration > 0) {
+        const timer = window.setTimeout(() => {
+          toastTimersRef.current.delete(id);
+          setToasts((prev) => prev.filter((t) => t.id !== id));
+        }, duration);
+        toastTimersRef.current.set(id, timer);
+      }
+      return id;
+    },
+    [],
+  );
+
+  const focusNodeSettings = useCallback((nodeId?: string | null) => {
+    setActiveActivity("nodes");
+    setSidebarCollapsed(false);
+    setZenMode(false);
+    setFocusedNodeId(nodeId ?? null);
+  }, []);
+
+  const clearFocusedNode = useCallback(() => {
+    setFocusedNodeId(null);
+  }, []);
+
+  const triggerNodesRefresh = useCallback(() => {
+    setNodesRefreshToken((n) => n + 1);
+  }, []);
+
+  const dispatchTerminalAction = useCallback((action: Omit<TerminalCommandAction, "id">) => {
+    setTerminalCollapsed(false);
+    setZenMode(false);
+    setTerminalAction({ ...action, id: crypto.randomUUID() });
+  }, []);
+
+  const clearTerminalAction = useCallback(() => {
+    setTerminalAction(null);
+  }, []);
+
+  const requestPipelineLaunch = useCallback((req: Omit<PipelineLaunchRequest, "id">) => {
+    setActiveActivity("pipelines");
+    setSidebarCollapsed(false);
+    setZenMode(false);
+    setPipelineLaunchRequest({ ...req, id: crypto.randomUUID() });
+  }, []);
+
+  const clearPipelineLaunch = useCallback(() => {
+    setPipelineLaunchRequest(null);
+  }, []);
+
   const activeFile = useMemo(
     () => openFiles.find((f) => f.id === activeFileId) ?? null,
     [openFiles, activeFileId],
@@ -447,6 +774,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       activeFile,
       setActiveFile,
       openFile,
+      openFileAtLine,
+      pendingEditorJump,
+      clearPendingEditorJump,
+      pendingAssistantDraft,
+      dispatchToAssistant,
+      clearAssistantDraft,
       updateFileContent,
       markFileLoaded,
       reloadOpenFile,
@@ -479,8 +812,35 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setAssistantWidth: setAssistantWidthV,
       assistantVisible,
       setAssistantVisible,
+      sidebarCollapsed,
+      setSidebarCollapsed,
+      terminalCollapsed,
+      setTerminalCollapsed,
+      zenMode,
+      toggleZenMode,
+      resetPaneSize,
+      theme,
+      setTheme,
+      pushToast,
+      dismissToast,
+      setCommandPaletteOpen,
+      focusedNodeId,
+      focusNodeSettings,
+      clearFocusedNode,
+      nodesRefreshToken,
+      triggerNodesRefresh,
+      terminalTabsSnapshot,
+      setTerminalTabsSnapshot,
+      terminalAction,
+      dispatchTerminalAction,
+      clearTerminalAction,
+      pipelineLaunchRequest,
+      requestPipelineLaunch,
+      clearPipelineLaunch,
       activeActivity,
       setActiveActivity,
+      centerView,
+      setCenterView,
       nodeGridVisible,
       setNodeGridVisible,
     }),
@@ -490,6 +850,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       activeFile,
       setActiveFile,
       openFile,
+      openFileAtLine,
+      pendingEditorJump,
+      clearPendingEditorJump,
+      pendingAssistantDraft,
+      dispatchToAssistant,
+      clearAssistantDraft,
       updateFileContent,
       markFileLoaded,
       reloadOpenFile,
@@ -521,12 +887,48 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       assistantWidth,
       setAssistantWidthV,
       assistantVisible,
+      sidebarCollapsed,
+      terminalCollapsed,
+      zenMode,
+      toggleZenMode,
+      resetPaneSize,
+      theme,
+      setTheme,
+      pushToast,
+      dismissToast,
+      setCommandPaletteOpen,
+      focusedNodeId,
+      focusNodeSettings,
+      clearFocusedNode,
+      nodesRefreshToken,
+      triggerNodesRefresh,
+      terminalTabsSnapshot,
+      terminalAction,
+      dispatchTerminalAction,
+      clearTerminalAction,
+      pipelineLaunchRequest,
+      requestPipelineLaunch,
+      clearPipelineLaunch,
       activeActivity,
+      centerView,
       nodeGridVisible,
     ],
   );
 
+  const toastValue = useMemo(
+    () => ({ toasts, dismissToast }),
+    [toasts, dismissToast],
+  );
+  const paletteValue = useMemo(
+    () => ({ commandPaletteOpen, setCommandPaletteOpen }),
+    [commandPaletteOpen],
+  );
+
   return (
-    <Context.Provider value={value}>{children}</Context.Provider>
+    <Context.Provider value={value}>
+      <PaletteContext.Provider value={paletteValue}>
+        <ToastContext.Provider value={toastValue}>{children}</ToastContext.Provider>
+      </PaletteContext.Provider>
+    </Context.Provider>
   );
 }

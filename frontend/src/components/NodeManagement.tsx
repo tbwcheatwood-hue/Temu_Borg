@@ -1,9 +1,9 @@
 // Node Management panel: real nodes from /api/nodes (admin key), trust toggles,
-// connection-state monitoring from the heartbeat monitor, manual node add/remove,
-// and observed address adoption.
-import { useCallback, useEffect, useRef, useState } from "react";
+// segmented VRAM Thrash-Guard meters, tactile mechanical switches, and live fan-out.
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { useWorkspace } from "../lib/store";
 import { useTelemetrySocket } from "../lib/telemetrySocket";
+import { TactileSwitch } from "./TactileSwitch";
 import {
   addNode,
   ApiError,
@@ -30,24 +30,95 @@ import {
 
 const STATE_BADGE_CLASSES: Record<string, string> = {
   online: "text-success border-success/40 bg-success/10",
-  draining: "text-warning border-warning/40 bg-warning/10",
-  degraded: "text-destructive border-destructive/40 bg-destructive/10",
+  draining: "text-warning border-warning/45 bg-warning/10",
+  degraded: "text-destructive border-destructive/45 bg-destructive/10",
 };
 
 const TIER_CLASSES: Record<string, string> = {
-  read_only: "text-success border-success/30",
-  mutating: "text-warning border-warning/30",
-  restricted: "text-destructive border-destructive/30",
+  read_only: "text-success border-success/35",
+  mutating: "text-warning border-warning/35",
+  restricted: "text-destructive border-destructive/35",
 };
+
+const VRAM_SEGMENTS = 20;
+const THRASH_GUARD_MB = 1536;
 
 function formatWhen(unix: number | null | undefined): string {
   if (!unix) return "—";
   return new Date(unix * 1000).toLocaleString();
 }
 
-function NodeRow({
+const SegmentedVramMeter = memo(function SegmentedVramMeter({
+  totalMb,
+  usedMb,
+  freeMb,
+}: {
+  totalMb: number;
+  usedMb: number;
+  freeMb: number;
+}) {
+  const pct = totalMb > 0 ? Math.min(100, Math.round((usedMb / totalMb) * 100)) : 0;
+  const filledSegments = totalMb > 0 ? Math.round((pct / 100) * VRAM_SEGMENTS) : 0;
+  // VRAM Thrash-Guard floor: max(15%, 1536 MB) reserved at the top end of capacity
+  const floorPct =
+    totalMb > 0
+      ? Math.max(0, Math.min(85, ((totalMb - THRASH_GUARD_MB) / totalMb) * 100))
+      : 85;
+  const guarded = totalMb > 0 && (pct > 85 || freeMb <= THRASH_GUARD_MB);
+  const tight = totalMb > 0 && !guarded && pct > 68;
+  const activeColor = guarded
+    ? "bg-destructive"
+    : tight
+      ? "bg-warning"
+      : "bg-success";
+
+  return (
+    <div className="mt-1.5">
+      <div className="flex justify-between items-center text-[10px] text-muted mb-1 metric-num">
+        <span>
+          VRAM{" "}
+          {totalMb > 0 ? (
+            <strong className="text-foreground font-medium">
+              {usedMb}/{totalMb} MB ({pct}%)
+            </strong>
+          ) : (
+            "—"
+          )}
+        </span>
+        {totalMb > 0 && (
+          <span className={guarded ? "text-destructive font-medium" : ""}>
+            {freeMb} MB free {guarded ? "· GUARDED" : ""}
+          </span>
+        )}
+      </div>
+      {totalMb > 0 && (
+        <div
+          className="relative w-full h-2.5 bg-recessed rounded border border-border/80 p-0.5 flex gap-[2px]"
+          title={`VRAM Thrash-Guard floor: 15% / ${THRASH_GUARD_MB} MB reserved`}
+        >
+          {Array.from({ length: VRAM_SEGMENTS }).map((_, idx) => (
+            <span
+              key={idx}
+              className={`flex-1 h-full rounded-[1px] transition-colors ${
+                idx < filledSegments ? activeColor : "bg-elevated/70"
+              }`}
+            />
+          ))}
+          <span
+            aria-hidden="true"
+            className="absolute top-0 bottom-0 w-[2px] bg-foreground/85 shadow-[0_0_4px_rgba(255,255,255,0.65)] pointer-events-none"
+            style={{ left: `${floorPct}%` }}
+          />
+        </div>
+      )}
+    </div>
+  );
+});
+
+const NodeRow = memo(function NodeRow({
   node,
   open,
+  highlighted,
   onToggle,
   onTrust,
   onRevoke,
@@ -67,6 +138,7 @@ function NodeRow({
 }: {
   node: NodeInfo;
   open: boolean;
+  highlighted?: boolean;
   onToggle: () => void;
   onTrust: (id: string) => void;
   onRevoke: (id: string) => void;
@@ -85,18 +157,31 @@ function NodeRow({
   lockBusy?: boolean;
 }) {
   const [roleDraft, setRoleDraft] = useState("");
+  const rowRef = useRef<HTMLLIElement>(null);
   const connState = (node.connection_state ?? "unknown").toLowerCase();
-  const opState = (node.state ?? (node.draining ? "draining" : node.healthy ? "online" : "degraded")).toLowerCase();
+  const opState = (
+    node.state ?? (node.draining ? "draining" : node.healthy ? "online" : "degraded")
+  ).toLowerCase();
   const stateCls = STATE_BADGE_CLASSES[opState] ?? "text-muted border-border";
   const models = node.models ?? [];
   const loadedModels = models.filter((m) => m.loaded);
   const mcpTools = node.mcp_tools ?? [];
   const roles = node.roles ?? [];
-  const vramTotalMb = node.vram_total_mb ?? (node.vram_total_bytes ? Math.round(node.vram_total_bytes / (1024 * 1024)) : 0);
-  const vramUsedMb = node.vram_used_mb ?? (node.vram_used_bytes ? Math.round(node.vram_used_bytes / (1024 * 1024)) : 0);
+  const vramTotalMb =
+    node.vram_total_mb ??
+    (node.vram_total_bytes ? Math.round(node.vram_total_bytes / (1024 * 1024)) : 0);
+  const vramUsedMb =
+    node.vram_used_mb ??
+    (node.vram_used_bytes ? Math.round(node.vram_used_bytes / (1024 * 1024)) : 0);
   const vramFreeMb = node.vram_free_mb ?? Math.max(0, vramTotalMb - vramUsedMb);
-  const vramPct = vramTotalMb > 0 ? Math.min(100, Math.round((vramUsedMb / vramTotalMb) * 100)) : 0;
   const tsIp = node.tailscale_ip ?? node.tailscale_ips?.[0] ?? null;
+  const kvPinned = (node.pinned_models?.length ?? 0) > 0 || loadedModels.length > 0;
+
+  useEffect(() => {
+    if (highlighted && rowRef.current) {
+      rowRef.current.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }, [highlighted]);
 
   const addRoleTag = (e: React.FormEvent) => {
     e.preventDefault();
@@ -109,9 +194,14 @@ function NodeRow({
   };
 
   return (
-    <li className="card">
+    <li
+      ref={rowRef}
+      className={`card ${highlighted ? "border-accent ring-1 ring-accent/40" : ""}`}
+    >
       <div className="flex items-center gap-1.5 mb-1 flex-wrap">
-        <span className={`dot ${opState === "online" && connState === "connected" ? "dot-on" : ""}`} />
+        <span
+          className={`dot ${opState === "online" && connState === "connected" ? "dot-on" : ""}`}
+        />
         <span className="truncate font-medium text-foreground">
           {node.hostname || node.name || node.node_id.slice(0, 12)}
         </span>
@@ -121,15 +211,20 @@ function NodeRow({
           </span>
         )}
         <span className={`px-1.5 py-0.2 text-[10px] border rounded ${stateCls}`}>{opState}</span>
+        {kvPinned && (
+          <span className="px-1.5 py-0.2 text-[9px] border border-success/40 bg-success/10 text-success rounded">
+            KV-Pinned
+          </span>
+        )}
         {node.lock_loaded_model && (
-          <span className="px-1.5 py-0.2 text-[10px] border border-accent/40 text-accent rounded">
-            locked
+          <span className="px-1.5 py-0.2 text-[9px] border border-accent/45 bg-accent/10 text-accent rounded">
+            Model Locked
           </span>
         )}
         <span className="ml-auto text-[10px] text-muted">{node.trust}</span>
       </div>
 
-      <div className="text-[10px] text-muted flex flex-wrap gap-x-2">
+      <div className="text-[10px] text-muted flex flex-wrap gap-x-2 metric-num">
         <span>{tsIp ? `Tailscale ${tsIp}` : `${node.address}:${node.api_port}`}</span>
         {node.in_flight_requests != null && (
           <span>
@@ -139,21 +234,7 @@ function NodeRow({
         {node.link_quality?.rtt_ms != null && <span>{node.link_quality.rtt_ms.toFixed(1)} ms</span>}
       </div>
 
-      {/* Live GPU / VRAM bar */}
-      <div className="mt-1.5">
-        <div className="flex justify-between text-[10px] text-muted mb-0.5">
-          <span>VRAM {vramTotalMb > 0 ? `${vramUsedMb}/${vramTotalMb} MB (${vramPct}%)` : "—"}</span>
-          {vramTotalMb > 0 && <span>{vramFreeMb} MB free</span>}
-        </div>
-        {vramTotalMb > 0 && (
-          <div className="w-full h-1.5 bg-raised rounded overflow-hidden border border-border/50">
-            <div
-              className={`h-full ${vramPct > 85 ? "bg-destructive" : vramPct > 65 ? "bg-warning" : "bg-accent"}`}
-              style={{ width: `${vramPct}%` }}
-            />
-          </div>
-        )}
-      </div>
+      <SegmentedVramMeter totalMb={vramTotalMb} usedMb={vramUsedMb} freeMb={vramFreeMb} />
 
       {/* Loaded models */}
       {loadedModels.length > 0 && (
@@ -161,7 +242,7 @@ function NodeRow({
           {loadedModels.map((m) => (
             <span
               key={m.id}
-              className="px-1.5 py-0.5 text-[10px] rounded bg-raised border border-border text-foreground truncate max-w-full"
+              className="px-1.5 py-0.5 text-[10px] rounded bg-recessed border border-border text-foreground truncate max-w-full font-mono"
               title={m.id}
             >
               warm: {m.id}
@@ -170,7 +251,10 @@ function NodeRow({
         </div>
       )}
       {models.length > loadedModels.length && (
-        <div className="mt-1 text-[10px] text-muted truncate" title={models.map((m) => m.id).join(", ")}>
+        <div
+          className="mt-1 text-[10px] text-muted truncate metric-num"
+          title={models.map((m) => m.id).join(", ")}
+        >
           {models.length} model{models.length === 1 ? "" : "s"} total
         </div>
       )}
@@ -180,7 +264,7 @@ function NodeRow({
         {roles.map((r) => (
           <span
             key={r}
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] rounded border border-border bg-raised/60 text-foreground"
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] rounded border border-border bg-elevated/60 text-foreground"
           >
             {r}
             <button
@@ -216,48 +300,55 @@ function NodeRow({
               {t.name}
             </span>
           ))}
-          {mcpTools.length > 6 && <span className="text-[9px] text-muted">+{mcpTools.length - 6} tools</span>}
+          {mcpTools.length > 6 && (
+            <span className="text-[9px] text-muted metric-num">+{mcpTools.length - 6} tools</span>
+          )}
         </div>
       )}
 
-      {node.last_error && <div className="mt-1 text-[10px] text-accent">{node.last_error}</div>}
+      {node.last_error && <div className="mt-1 text-[10px] text-destructive">{node.last_error}</div>}
       {node.pending_address && (
-        <div className="mt-1 flex items-center gap-1 text-[11px]">
-          <span className="text-muted">observed {node.pending_address}:{node.pending_api_port}</span>
+        <div className="mt-1 flex items-center gap-1 text-[11px] metric-num">
+          <span className="text-muted">
+            observed {node.pending_address}:{node.pending_api_port}
+          </span>
           <button onClick={() => onAcceptMove(node.node_id)} className="btn px-2 py-0.5 text-[10px]">
             use this address
           </button>
         </div>
       )}
 
-      {/* Primary Node Controls */}
-      <div className="mt-2 flex flex-wrap gap-1">
-        <button
-          disabled={drainBusy}
+      {/* Tactile Mechanical Node Controls */}
+      <div className="mt-2 flex flex-wrap gap-1.5">
+        <TactileSwitch
+          pressed={Boolean(node.draining)}
+          disabled={Boolean(drainBusy)}
+          variant="warning"
           onClick={() => onDrainToggle(node.node_id, !node.draining)}
-          className={`btn px-2 py-0.5 text-[10px] disabled:opacity-50 ${node.draining ? "bg-warning/20 border-warning text-warning" : ""}`}
-        >
-          {drainBusy ? "updating…" : node.draining ? "resume node" : "drain / pause"}
-        </button>
-        <button
-          disabled={lockBusy}
+          label={drainBusy ? "updating…" : node.draining ? "Draining (Resume)" : "Drain / Pause"}
+          title="Stop routing new workloads to this node"
+        />
+        <TactileSwitch
+          pressed={Boolean(node.lock_loaded_model)}
+          disabled={Boolean(lockBusy)}
+          variant="accent"
           onClick={() => onLockToggle(node.node_id, !node.lock_loaded_model)}
-          className={`btn px-2 py-0.5 text-[10px] disabled:opacity-50 ${node.lock_loaded_model ? "bg-accent/20 border-accent text-accent" : ""}`}
-        >
-          {lockBusy ? "saving…" : node.lock_loaded_model ? "unlock model" : "lock model"}
-        </button>
+          label={lockBusy ? "saving…" : node.lock_loaded_model ? "Model Locked" : "Lock Model"}
+          title="Pin currently loaded model in VRAM"
+        />
         <button
+          type="button"
           onClick={() => onTestInference(node.node_id)}
           disabled={probing}
           className="btn px-2 py-0.5 text-[10px]"
         >
-          {probing ? "testing…" : "test inference"}
+          {probing ? "testing…" : "Test Inference"}
         </button>
       </div>
 
       {probeResult && (
         <div
-          className={`mt-1.5 p-1.5 text-[10px] rounded border ${
+          className={`mt-1.5 p-1.5 text-[10px] rounded border metric-num ${
             probeResult.ok ? "border-success/40 bg-success/10" : "border-destructive/40 bg-destructive/10"
           }`}
         >
@@ -308,14 +399,18 @@ function NodeRow({
       )}
       <div className="mt-1.5">
         <button onClick={onToggle} className="btn px-2 py-0.5 text-[10px]">
-          {open ? "hide" : "inspect"}
+          {open ? "hide details" : "inspect"}
         </button>
       </div>
       {open && (
-        <dl className="mt-2 space-y-1 text-[10px] text-muted">
+        <dl className="mt-2 space-y-1 text-[10px] text-muted metric-num border-t border-border pt-1.5">
           <div className="break-all">id {node.node_id}</div>
-          <div>os {node.os || "—"} · {node.arch || "—"}</div>
-          <div>heartbeat {formatWhen(node.last_heartbeat)} · seen {formatWhen(node.last_seen)}</div>
+          <div>
+            os {node.os || "—"} · {node.arch || "—"}
+          </div>
+          <div>
+            heartbeat {formatWhen(node.last_heartbeat)} · seen {formatWhen(node.last_seen)}
+          </div>
           {node.inference_url && <div className="break-all">inference {node.inference_url}</div>}
           {(node.endpoints ?? []).map((ep) => (
             <div key={`${ep.address}:${ep.api_port}`} className="truncate">
@@ -327,7 +422,8 @@ function NodeRow({
           ))}
           {(node.gpus ?? []).map((gpu) => (
             <div key={gpu.index}>
-              gpu {gpu.index} {gpu.name || gpu.vendor || ""} {formatGb(gpu.vram_used_bytes ?? null)}/{formatGb(gpu.vram_total_bytes ?? null)}
+              gpu {gpu.index} {gpu.name || gpu.vendor || ""}{" "}
+              {formatGb(gpu.vram_used_bytes ?? null)}/{formatGb(gpu.vram_total_bytes ?? null)}
             </div>
           ))}
           {mcpTools.map((t) => (
@@ -339,7 +435,7 @@ function NodeRow({
       )}
     </li>
   );
-}
+});
 
 const ADD_ERROR_LABELS: Record<string, string> = {
   connection_refused: "Connection refused",
@@ -352,13 +448,24 @@ const ADD_ERROR_LABELS: Record<string, string> = {
 };
 
 export function NodeManagement() {
-  const { activeActivity, nodeGridVisible, setNodeGridVisible } = useWorkspace();
+  const {
+    activeActivity,
+    nodeGridVisible,
+    setNodeGridVisible,
+    focusedNodeId,
+    clearFocusedNode,
+    nodesRefreshToken,
+    pushToast,
+  } = useWorkspace();
+
   const [nodes, setNodes] = useState<NodeInfo[] | null>(null);
   const [error, setError] = useState("");
   const [adding, setAdding] = useState(false);
   const [addAddress, setAddAddress] = useState("");
   const [addError, setAddError] = useState<{ category?: string; message: string } | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
+  const [autoDiscover, setAutoDiscover] = useState(false);
   const [discovering, setDiscovering] = useState(false);
   const [discoveryResult, setDiscoveryResult] = useState<TailscaleDiscoveryResult | null>(null);
   const [probingNode, setProbingNode] = useState<Record<string, boolean>>({});
@@ -370,6 +477,7 @@ export function NodeManagement() {
   const refreshInterval = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const refreshSeqRef = useRef(0);
+  const addInputRef = useRef<HTMLInputElement>(null);
 
   const refresh = useCallback(async () => {
     const seq = ++refreshSeqRef.current;
@@ -414,7 +522,16 @@ export function NodeManagement() {
         refreshInterval.current = null;
       }
     };
-  }, [activeActivity, refresh]);
+  }, [activeActivity, refresh, nodesRefreshToken]);
+
+  useEffect(() => {
+    if (!focusedNodeId) return;
+    setOpenId(focusedNodeId);
+    setHighlightedId(focusedNodeId);
+    clearFocusedNode();
+    const t = window.setTimeout(() => setHighlightedId(null), 3500);
+    return () => window.clearTimeout(t);
+  }, [focusedNodeId, clearFocusedNode]);
 
   const refreshSoon = useRef(0);
   useTelemetrySocket(
@@ -426,6 +543,34 @@ export function NodeManagement() {
     activeActivity === "nodes",
   );
   useEffect(() => () => window.clearTimeout(refreshSoon.current), []);
+
+  const handleDiscoverTailscale = useCallback(async () => {
+    setDiscovering(true);
+    setError("");
+    try {
+      const res = await discoverTailscalePeers();
+      setDiscoveryResult(res);
+      await refresh();
+      pushToast({
+        tone: res.available ? "success" : "warning",
+        title: res.available ? "Tailscale probe complete" : "Tailscale unavailable",
+        detail: res.available
+          ? `${res.discovered.length} newly discovered (${res.total_candidates} candidates)`
+          : res.error ?? undefined,
+      });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDiscovering(false);
+    }
+  }, [pushToast, refresh]);
+
+  useEffect(() => {
+    if (!autoDiscover) return;
+    void handleDiscoverTailscale();
+    const timer = window.setInterval(() => void handleDiscoverTailscale(), 15_000);
+    return () => window.clearInterval(timer);
+  }, [autoDiscover, handleDiscoverTailscale]);
 
   const change = async (nodeId: string, trust: "trusted" | "revoked", acceptMove = false) => {
     try {
@@ -458,6 +603,7 @@ export function NodeManagement() {
       await addNode(normalizePeerAddress(addAddress));
       setAddAddress("");
       await refresh();
+      pushToast({ tone: "success", title: "Peer added to swarm" });
     } catch (e) {
       if (e instanceof ApiError) {
         setAddError({ category: e.category, message: e.message });
@@ -466,20 +612,6 @@ export function NodeManagement() {
       }
     } finally {
       setAdding(false);
-    }
-  };
-
-  const handleDiscoverTailscale = async () => {
-    setDiscovering(true);
-    setError("");
-    try {
-      const res = await discoverTailscalePeers();
-      setDiscoveryResult(res);
-      await refresh();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setDiscovering(false);
     }
   };
 
@@ -498,6 +630,10 @@ export function NodeManagement() {
       if (!mountedRef.current) return;
       applyUpdatedNode(updated);
       void refresh();
+      pushToast({
+        tone: draining ? "warning" : "success",
+        title: `${updated.hostname || updated.name}: ${draining ? "Draining" : "Resumed"}`,
+      });
     } catch (e) {
       if (mountedRef.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -520,6 +656,10 @@ export function NodeManagement() {
       if (!mountedRef.current) return;
       applyUpdatedNode(updated);
       void refresh();
+      pushToast({
+        tone: "info",
+        title: `${updated.hostname || updated.name}: Model ${locked ? "locked" : "unlocked"}`,
+      });
     } catch (e) {
       if (mountedRef.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -572,7 +712,13 @@ export function NodeManagement() {
     if (!fanoutPrompt.trim()) return;
     setFanoutBusy(true);
     try {
-      setFanoutResult(await testMultiNodeFanout(fanoutPrompt.trim()));
+      const res = await testMultiNodeFanout(fanoutPrompt.trim());
+      setFanoutResult(res);
+      const okCount = res.results.filter((r) => r.ok).length;
+      pushToast({
+        tone: okCount === res.tested_nodes && okCount > 0 ? "success" : "warning",
+        title: `Fan-out test: ${okCount}/${res.tested_nodes} passed`,
+      });
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -583,34 +729,48 @@ export function NodeManagement() {
   if (activeActivity !== "nodes") return null;
 
   return (
-    <div className="flex flex-col h-full min-h-0 border-r border-border bg-surface overflow-hidden">
-      <div className="flex items-center justify-between px-3 py-2 border-b border-border bg-raised">
+    <div className="flex flex-col h-full min-h-0 bg-panel overflow-hidden">
+      <div className="sticky top-0 z-10 flex items-center justify-between gap-1 px-3 py-2 border-b border-border bg-elevated/80 backdrop-blur-sm shrink-0 flex-wrap">
         <h2 className="text-[11px] uppercase tracking-wider text-muted shrink-0">Nodes</h2>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 flex-wrap">
+          <TactileSwitch
+            pressed={autoDiscover}
+            variant="accent"
+            onClick={() => setAutoDiscover((v) => !v)}
+            label="Auto-Discover"
+            title="Automatically probe Tailscale peers every 15s"
+          />
           <button
-            onClick={handleDiscoverTailscale}
+            type="button"
+            onClick={() => void handleDiscoverTailscale()}
             disabled={discovering}
-            className="btn text-[10px] px-2 py-1"
-            title="Probe online Tailscale peers"
+            className="btn text-[10px] px-2 py-0.5"
+            title="Probe online Tailscale peers now"
           >
-            {discovering ? "probing…" : "discover tailscale"}
+            {discovering ? "probing…" : "Discover"}
           </button>
           <button
+            type="button"
             onClick={() => setNodeGridVisible(!nodeGridVisible)}
-            className="px-2 py-1 text-xs"
-            title="Toggle grid view"
+            className="btn px-2 py-0.5 text-[10px]"
+            title="Toggle compact grid layout"
           >
-            grid
+            {nodeGridVisible ? "List" : "Grid"}
           </button>
-          <button onClick={refresh} className="btn text-xs px-2 py-1">
-            load
+          <button type="button" onClick={() => void refresh()} className="btn text-[10px] px-2 py-0.5">
+            Reload
           </button>
         </div>
       </div>
+
       <div className="flex-1 overflow-y-auto min-h-0 p-2">
-        {error && <div className="mb-2 p-1.5 text-xs text-accent border border-accent/20 rounded">{error}</div>}
+        {error && (
+          <div className="mb-2 p-1.5 text-xs text-destructive border border-destructive/30 rounded bg-destructive/10">
+            {error}
+          </div>
+        )}
         {discoveryResult && (
-          <div className="mb-2 p-1.5 text-[10px] border border-border rounded bg-raised/40 text-muted">
+          <div className="mb-2 p-1.5 text-[10px] border border-border rounded bg-elevated/40 text-muted metric-num">
             {discoveryResult.available ? (
               <>
                 Tailscale probed {discoveryResult.total_candidates} peer(s); discovered{" "}
@@ -622,30 +782,32 @@ export function NodeManagement() {
           </div>
         )}
         {!getAdminKey() && (
-          <div className="mb-2 p-2 text-xs text-muted border border-border/50 rounded bg-raised/30">
-            Loading nodes needs the admin key. Chat uses the gateway key.
+          <div className="mb-2 p-2 text-xs text-muted border border-border/50 rounded bg-elevated/30">
+            Loading nodes needs the admin key in Settings.
           </div>
         )}
+
         <div className="mb-2">
           <form onSubmit={handleAdd} className="flex gap-1">
             <input
+              ref={addInputRef}
               type="text"
               value={addAddress}
               onChange={(e) => setAddAddress(e.target.value)}
               placeholder="100.x.x.x:8080 or MagicDNS:8080"
-              className="field flex-1 px-2 py-1 text-xs"
+              className="field flex-1 px-2 py-1 text-xs font-mono"
               disabled={adding}
             />
             <button
               type="submit"
               disabled={adding || !addAddress.trim()}
-              className="btn text-xs px-2 py-1"
+              className="btn btn-primary text-xs px-2 py-1"
             >
               {adding ? "adding…" : "add node"}
             </button>
           </form>
           {addError && (
-            <div className="mt-1.5 p-1.5 text-xs text-accent border border-accent/20 rounded bg-raised/40">
+            <div className="mt-1.5 p-1.5 text-xs text-destructive border border-destructive/30 rounded bg-destructive/10">
               {addError.category && (
                 <span className="font-semibold mr-1.5">
                   [{ADD_ERROR_LABELS[addError.category] ?? addError.category}]
@@ -657,7 +819,7 @@ export function NodeManagement() {
         </div>
 
         {/* Multi-node fan-out live verification */}
-        <div className="mb-3 p-2 border border-border rounded bg-raised/20">
+        <div className="mb-3 p-2 border border-border rounded bg-elevated/25">
           <form onSubmit={handleFanoutTest} className="flex gap-1">
             <input
               type="text"
@@ -675,7 +837,7 @@ export function NodeManagement() {
               {fanoutResult.results.map((r) => (
                 <div
                   key={r.node_id}
-                  className={`p-1.5 text-[10px] rounded border ${
+                  className={`p-1.5 text-[10px] rounded border metric-num ${
                     r.ok ? "border-success/40 bg-success/10" : "border-destructive/40 bg-destructive/10"
                   }`}
                 >
@@ -695,7 +857,29 @@ export function NodeManagement() {
 
         {nodes ? (
           nodes.length === 0 ? (
-            <div className="text-xs text-muted">No nodes observed. Add a peer by hostname or ip:port above.</div>
+            <div className="card p-3 text-center space-y-2">
+              <div className="text-xs font-medium text-foreground">No Swarm Nodes Discovered</div>
+              <div className="text-[11px] text-muted">
+                Probe your Tailscale tailnet or add a peer endpoint manually.
+              </div>
+              <div className="flex items-center justify-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleDiscoverTailscale()}
+                  disabled={discovering}
+                  className="btn btn-primary px-2.5 py-1 text-[11px]"
+                >
+                  {discovering ? "Probing…" : "Discover Tailscale Peers"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => addInputRef.current?.focus()}
+                  className="btn px-2.5 py-1 text-[11px]"
+                >
+                  Add Peer IP
+                </button>
+              </div>
+            </div>
           ) : (
             <ul className="space-y-2 text-xs">
               {nodes.map((n) => (
@@ -703,6 +887,7 @@ export function NodeManagement() {
                   key={n.node_id}
                   node={n}
                   open={openId === n.node_id}
+                  highlighted={highlightedId === n.node_id}
                   onToggle={() => setOpenId((current) => (current === n.node_id ? null : n.node_id))}
                   onTrust={(id) => change(id, "trusted")}
                   onRevoke={(id) => change(id, "revoked")}
@@ -724,7 +909,7 @@ export function NodeManagement() {
             </ul>
           )
         ) : (
-          <div className="text-xs text-muted">Loading nodes…</div>
+          <div className="text-xs text-muted p-2">Loading nodes…</div>
         )}
       </div>
     </div>

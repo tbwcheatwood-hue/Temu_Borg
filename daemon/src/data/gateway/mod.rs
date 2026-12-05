@@ -17,7 +17,7 @@ use crate::data::streaming::ProxyClient;
 use crate::discovery::Beacon;
 use crate::hardware::traits::HardwareAdapter;
 use crate::identity::GatewayAuth;
-use crate::ide::{fs, terminal};
+use crate::ide::{fs, tail, terminal};
 use crate::llama::{child_reusable, model_path_allowed, plan, LlamaBins, LlamaPlan, RpcPeer};
 use crate::lms::LmsAdapter;
 use crate::telemetry::TelemetryHub;
@@ -108,6 +108,7 @@ pub struct GatewayState {
     pub ide_workspace: PathBuf,
     pub ide_snapshots: Arc<crate::ide::patch::IdeSnapshotStore>,
     pub ide_allow_remote: bool,
+    pub terminals: Arc<crate::ide::terminal::TerminalSessionRegistry>,
     pub tool_approvals: Arc<crate::tools::approval::ToolApprovalGate>,
     pub compacting_conversations: Arc<Mutex<HashSet<String>>>,
 }
@@ -286,15 +287,20 @@ pub fn app(state: GatewayState) -> AxumRouter {
         .route("/api/pipelines/run", post(nodes::pipeline_run))
         .route("/api/pipelines/{id}", get(nodes::pipeline_get))
         .route("/api/pipelines/{id}/events", get(nodes::pipeline_events))
+        .route("/api/swarm/tail", get(tail::tail_sse))
         .layer(axum::middleware::from_fn_with_state(state.clone(), require_any_key))
         .layer(axum::middleware::from_fn_with_state(state.clone(), require_allowed_origin));
     // IDE surface: restricted to loopback (127.0.0.1 / ::1) unless
-    // `ide.allow_remote = true`. The file explorer requires the admin key;
-    // the terminal authenticates on the first WebSocket frame (admin key).
+    // `ide.allow_remote = true`. The file explorer and terminal REST APIs
+    // require the admin key; the terminal WebSocket authenticates on the
+    // first frame (admin key) or Bearer header.
     let ide_fs = fs::router().layer(axum::middleware::from_fn_with_state(state.clone(), require_admin_key));
+    let ide_term_rest =
+        terminal::rest_router().layer(axum::middleware::from_fn_with_state(state.clone(), require_admin_key));
     let ide = AxumRouter::new()
         .nest("/api/fs", ide_fs)
-        .merge(terminal::router())
+        .merge(ide_term_rest)
+        .merge(terminal::ws_router())
         .layer(axum::middleware::from_fn_with_state(state.clone(), require_ide_loopback));
     // `/api/node/identity` and `/api/node/probe` are unauthenticated, like a beacon.
     // The other `/api/node/*` routes authenticate by signature inside each handler.
@@ -315,6 +321,7 @@ pub fn app(state: GatewayState) -> AxumRouter {
         .route("/", get(root_redirect))
         .route("/health", get(health))
         .route("/telemetry", get(telemetry_ws))
+        .route("/api/swarm/tail/ws", get(tail::tail_ws))
         .merge(v1)
         .merge(admin)
         .merge(pipelines_router)
@@ -1097,6 +1104,7 @@ mod tests {
             ide_workspace: dir.path().join("ws"),
             ide_snapshots: Arc::new(crate::ide::patch::IdeSnapshotStore::new()),
             ide_allow_remote: false,
+            terminals: Arc::new(crate::ide::terminal::TerminalSessionRegistry::new()),
             tool_approvals: Arc::new(crate::tools::approval::ToolApprovalGate::new()),
             compacting_conversations: Arc::new(Mutex::new(HashSet::new())),
         };

@@ -150,6 +150,7 @@ async fn serve_node(
         ide_workspace: data_dir.join("ide"),
         ide_snapshots: Arc::new(crate::ide::patch::IdeSnapshotStore::new()),
         ide_allow_remote: false,
+        terminals: Arc::new(crate::ide::terminal::TerminalSessionRegistry::new()),
         tool_approvals: Arc::new(crate::tools::approval::ToolApprovalGate::new()),
         compacting_conversations: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         swarm,

@@ -183,6 +183,7 @@ async fn spawn_test_node(
         ide_workspace: data_dir.join("ide"),
         ide_snapshots: Arc::new(lm_swarm_daemon::ide::patch::IdeSnapshotStore::new()),
         ide_allow_remote: false,
+        terminals: Arc::new(lm_swarm_daemon::ide::terminal::TerminalSessionRegistry::new()),
         tool_approvals: Arc::new(lm_swarm_daemon::tools::approval::ToolApprovalGate::new()),
         compacting_conversations: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         swarm,

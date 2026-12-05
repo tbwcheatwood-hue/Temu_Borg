@@ -274,6 +274,8 @@ impl SwarmControl {
                             availability: PeerAvailability::Unavailable,
                             accepting_workloads: false,
                             tailscale_ip: None,
+                            tailscale_path: None,
+                            tailscale_rtt_ms: None,
                             pinned_models: Vec::new(),
                             lock_loaded_model: false,
                             draining: false,
@@ -610,6 +612,49 @@ impl SwarmControl {
 
     pub fn registry(&self) -> Arc<RwLock<ModelRegistry>> {
         Arc::clone(&self.registry)
+    }
+
+    /// Update a peer's Tailscale connection path (`direct`, `relay`, `unknown`)
+    /// and fallback latency metadata without overriding existing valid RTT if
+    /// the new reading is `None`.
+    pub fn update_tailscale_link_meta(&self, node_id: NodeId, path: String, rtt_ms: Option<f64>) {
+        if node_id == self.identity {
+            return;
+        }
+        let mut nodes = self.nodes.write().unwrap();
+        if let Some(node) = nodes.get_mut(&node_id) {
+            node.tailscale_path = Some(path);
+            if let Some(rtt) = rtt_ms
+                && rtt.is_finite()
+                && rtt >= 0.0
+            {
+                node.tailscale_rtt_ms = Some(rtt);
+            }
+        }
+    }
+
+    /// Update Tailscale connection path and fallback RTT by matching a peer's IP
+    /// across primary address, Tailscale IP, or known endpoints.
+    pub fn update_tailscale_link_meta_by_ip(&self, ip: IpAddr, path: String, rtt_ms: Option<f64>) {
+        let ip_str = ip.to_string();
+        let mut nodes = self.nodes.write().unwrap();
+        for node in nodes.values_mut() {
+            if node.node_id == self.identity {
+                continue;
+            }
+            let matches = node.address == ip
+                || node.tailscale_ip.as_deref() == Some(ip_str.as_str())
+                || node.endpoints.iter().any(|ep| ep.address == ip);
+            if matches {
+                node.tailscale_path = Some(path.clone());
+                if let Some(rtt) = rtt_ms
+                    && rtt.is_finite()
+                    && rtt >= 0.0
+                {
+                    node.tailscale_rtt_ms = Some(rtt);
+                }
+            }
+        }
     }
 }
 

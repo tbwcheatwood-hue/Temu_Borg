@@ -110,6 +110,8 @@ impl SwarmControl {
                 },
                 accepting_workloads: !draining,
                 tailscale_ip,
+                tailscale_path: None,
+                tailscale_rtt_ms: None,
                 pinned_models: persisted_settings.pinned_models,
                 lock_loaded_model: persisted_settings.lock_loaded_model,
                 draining,
@@ -383,6 +385,8 @@ impl SwarmControl {
                 .unwrap_or(PeerAvailability::Unknown),
             accepting_workloads: !draining && previous.as_ref().is_none_or(|n| n.accepting_workloads),
             tailscale_ip,
+            tailscale_path: previous.as_ref().and_then(|n| n.tailscale_path.clone()),
+            tailscale_rtt_ms: previous.as_ref().and_then(|n| n.tailscale_rtt_ms),
             pinned_models: previous
                 .as_ref()
                 .map(|n| n.pinned_models.clone())

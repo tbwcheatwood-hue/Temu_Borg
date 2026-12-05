@@ -229,6 +229,14 @@ async fn chat_completions_inner(
 
     let mut exclude_nodes: Vec<NodeId> = Vec::new();
     let mut last_err_resp: Option<Response> = None;
+    let mut failed_prev_node: Option<(String, String)> = None;
+    let self_id = state.swarm.identity();
+    let self_hex = self_id.to_hex();
+    let self_name = state
+        .swarm
+        .node_info(&self_id)
+        .map(|n| n.name)
+        .unwrap_or_else(|| self_hex[..8.min(self_hex.len())].to_string());
 
     for attempt in 0..3 {
         let opts = crate::data::routing::RouteOptions {
@@ -303,6 +311,55 @@ async fn chat_completions_inner(
             .map(|n| n.name)
             .unwrap_or_default();
 
+        if attempt > 0
+            && let Some((prev_id, prev_name)) = failed_prev_node.as_ref()
+        {
+            state.mcp_router.tail_hub().publish(crate::ide::tail::SwarmTailEvent {
+                seq: 0,
+                timestamp_ms: 0,
+                kind: "node_failover".into(),
+                source_node: prev_name.clone(),
+                target_node: node_name.clone(),
+                source_node_id: Some(prev_id.clone()),
+                target_node_id: Some(node_hex.clone()),
+                traffic_type: Some("failover".into()),
+                model: Some(model.clone()),
+                tool_name: None,
+                tool: None,
+                stage_id: None,
+                run_id: None,
+                status: "running".into(),
+                exit_code: None,
+                latency_ms: None,
+                stdout: None,
+                stderr: None,
+                message: Some(format!("failover {} -> {}", prev_name, node_name)),
+            });
+        }
+
+        let dispatch_started = std::time::Instant::now();
+        state.mcp_router.tail_hub().publish(crate::ide::tail::SwarmTailEvent {
+            seq: 0,
+            timestamp_ms: 0,
+            kind: "inference_dispatch".into(),
+            source_node: self_name.clone(),
+            target_node: node_name.clone(),
+            source_node_id: Some(self_hex.clone()),
+            target_node_id: Some(node_hex.clone()),
+            traffic_type: Some("inference".into()),
+            model: Some(model.clone()),
+            tool_name: None,
+            tool: None,
+            stage_id: None,
+            run_id: None,
+            status: "running".into(),
+            exit_code: None,
+            latency_ms: None,
+            stdout: None,
+            stderr: None,
+            message: Some(format!("inference {}", model)),
+        });
+
         if is_stream {
             let stream_res = if target.via_gateway {
                 state
@@ -335,6 +392,29 @@ async fn chat_completions_inner(
                         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()));
                 }
                 Err(err) => {
+                    let err_ms = dispatch_started.elapsed().as_millis() as u64;
+                    state.mcp_router.tail_hub().publish(crate::ide::tail::SwarmTailEvent {
+                        seq: 0,
+                        timestamp_ms: 0,
+                        kind: "inference_error".into(),
+                        source_node: self_name.clone(),
+                        target_node: node_name.clone(),
+                        source_node_id: Some(self_hex.clone()),
+                        target_node_id: Some(node_hex.clone()),
+                        traffic_type: Some("failover".into()),
+                        model: Some(model.clone()),
+                        tool_name: None,
+                        tool: None,
+                        stage_id: None,
+                        run_id: None,
+                        status: "error".into(),
+                        exit_code: Some(1),
+                        latency_ms: Some(err_ms),
+                        stdout: None,
+                        stderr: Some(err.to_string()),
+                        message: None,
+                    });
+                    failed_prev_node = Some((node_hex, node_name));
                     drop(guard);
                     state.swarm.record_failure(target.node_id);
                     state.router.clear_affinity_for_node(&target.node_id);
@@ -357,6 +437,28 @@ async fn chat_completions_inner(
             drop(guard);
             match chat_res {
                 Ok(value) => {
+                    let done_ms = dispatch_started.elapsed().as_millis() as u64;
+                    state.mcp_router.tail_hub().publish(crate::ide::tail::SwarmTailEvent {
+                        seq: 0,
+                        timestamp_ms: 0,
+                        kind: "inference_complete".into(),
+                        source_node: self_name.clone(),
+                        target_node: node_name.clone(),
+                        source_node_id: Some(self_hex.clone()),
+                        target_node_id: Some(node_hex.clone()),
+                        traffic_type: Some("inference".into()),
+                        model: Some(model.clone()),
+                        tool_name: None,
+                        tool: None,
+                        stage_id: None,
+                        run_id: None,
+                        status: "ok".into(),
+                        exit_code: Some(0),
+                        latency_ms: Some(done_ms),
+                        stdout: None,
+                        stderr: None,
+                        message: Some(format!("inference {} ({done_ms}ms)", model)),
+                    });
                     state.swarm.record_recovery(target.node_id);
                     let mut resp = axum::Json(value).into_response();
                     if let Ok(hv) = header::HeaderValue::from_str(&node_hex) {
@@ -376,6 +478,29 @@ async fn chat_completions_inner(
                     return Ok(resp);
                 }
                 Err(err) => {
+                    let err_ms = dispatch_started.elapsed().as_millis() as u64;
+                    state.mcp_router.tail_hub().publish(crate::ide::tail::SwarmTailEvent {
+                        seq: 0,
+                        timestamp_ms: 0,
+                        kind: "inference_error".into(),
+                        source_node: self_name.clone(),
+                        target_node: node_name.clone(),
+                        source_node_id: Some(self_hex.clone()),
+                        target_node_id: Some(node_hex.clone()),
+                        traffic_type: Some("failover".into()),
+                        model: Some(model.clone()),
+                        tool_name: None,
+                        tool: None,
+                        stage_id: None,
+                        run_id: None,
+                        status: "error".into(),
+                        exit_code: Some(1),
+                        latency_ms: Some(err_ms),
+                        stdout: None,
+                        stderr: Some(err.to_string()),
+                        message: None,
+                    });
+                    failed_prev_node = Some((node_hex, node_name));
                     state.swarm.record_failure(target.node_id);
                     state.router.clear_affinity_for_node(&target.node_id);
                     exclude_nodes.push(target.node_id);
