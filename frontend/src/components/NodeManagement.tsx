@@ -32,7 +32,29 @@ const STATE_BADGE_CLASSES: Record<string, string> = {
   online: "text-success border-success/40 bg-success/10",
   draining: "text-warning border-warning/45 bg-warning/10",
   degraded: "text-destructive border-destructive/45 bg-destructive/10",
+  reconnecting: "text-warning border-warning/45 bg-warning/10",
 };
+
+function transportKind(address: string, host?: string | null): "LAN" | "Tailscale" | "MagicDNS" {
+  const name = (host ?? "").trim().toLowerCase();
+  if (name.includes(".") && !/^\d{1,3}(\.\d{1,3}){3}$/.test(name) && !name.startsWith("[")) {
+    return "MagicDNS";
+  }
+  const addr = address.toLowerCase();
+  if (addr.startsWith("100.") || addr.startsWith("fd7a:")) return "Tailscale";
+  return "LAN";
+}
+
+function activeTransport(node: NodeInfo): string | null {
+  const endpoints = node.endpoints ?? [];
+  if (endpoints.length < 2 && !node.tailscale_ip) return null;
+  const active = endpoints.find((ep) => ep.active) ?? endpoints[0];
+  if (!active && !node.address) return null;
+  const address = active?.address ?? node.address;
+  const kind = transportKind(address, active?.host);
+  const rtt = node.link_quality?.rtt_ms ?? node.rtt_ms;
+  return rtt != null ? `${kind} · ${Math.round(rtt)} ms` : kind;
+}
 
 const TIER_CLASSES: Record<string, string> = {
   read_only: "text-success border-success/35",
@@ -211,6 +233,13 @@ const NodeRow = memo(function NodeRow({
           </span>
         )}
         <span className={`px-1.5 py-0.2 text-[10px] border rounded ${stateCls}`}>{opState}</span>
+        {connState === "reconnecting" && (
+          <span
+            className={`px-1.5 py-0.2 text-[10px] border rounded ${STATE_BADGE_CLASSES.reconnecting}`}
+          >
+            reconnecting
+          </span>
+        )}
         {kvPinned && (
           <span className="px-1.5 py-0.2 text-[9px] border border-success/40 bg-success/10 text-success rounded">
             KV-Pinned
@@ -226,6 +255,7 @@ const NodeRow = memo(function NodeRow({
 
       <div className="text-[10px] text-muted flex flex-wrap gap-x-2 metric-num">
         <span>{tsIp ? `Tailscale ${tsIp}` : `${node.address}:${node.api_port}`}</span>
+        {activeTransport(node) && <span>{activeTransport(node)}</span>}
         {node.in_flight_requests != null && (
           <span>
             in-flight {node.in_flight_requests}/{node.max_concurrency ?? 1}
@@ -306,7 +336,11 @@ const NodeRow = memo(function NodeRow({
         </div>
       )}
 
-      {node.last_error && <div className="mt-1 text-[10px] text-destructive">{node.last_error}</div>}
+      {connState === "reconnecting" ? (
+        <div className="mt-1 text-[10px] text-warning">Reconnecting — probing saved addresses</div>
+      ) : (
+        node.last_error && <div className="mt-1 text-[10px] text-destructive">{node.last_error}</div>
+      )}
       {node.pending_address && (
         <div className="mt-1 flex items-center gap-1 text-[11px] metric-num">
           <span className="text-muted">

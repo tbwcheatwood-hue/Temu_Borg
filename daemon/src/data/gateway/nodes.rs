@@ -158,6 +158,7 @@ fn node_json(
             "inference_port": ep.inference_port,
             "rpc_port": ep.rpc_port,
             "interface": ep.interface,
+            "host": ep.host_label,
             "network_type": ep.network_type,
             "source": ep.source,
             "trust": ep.trust,

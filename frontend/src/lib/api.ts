@@ -252,6 +252,7 @@ export interface NodeInfo {
     address: string;
     api_port: number;
     interface?: string | null;
+    host?: string | null;
     network_type?: string;
     source?: string;
     trust?: string;

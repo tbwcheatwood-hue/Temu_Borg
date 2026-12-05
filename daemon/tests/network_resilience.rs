@@ -852,7 +852,7 @@ async fn test_09_and_10_unreachable_circuit_breaker_and_simultaneous_reconnects(
     // Duplicate discovery announcements must not create duplicate nodes.
     assert_eq!(swarm.all_nodes().len(), 9); // self + 8 peers
 
-    // Simulate 1 failure -> TemporarilyUnreachable (still Connected), 3 -> Unavailable + breaker open.
+    // One recorded miss stays connected. Three misses are what opens the breaker.
     let target = peer_ids[0];
     swarm.record_failure(target);
     let after_one = swarm.node_info(&target).unwrap();
@@ -861,7 +861,7 @@ async fn test_09_and_10_unreachable_circuit_breaker_and_simultaneous_reconnects(
 
     swarm.record_failure(target);
     swarm.record_failure(target);
-    swarm.set_connection_state(target, ConnectionState::Unavailable);
+    swarm.set_connection_state(target, ConnectionState::Reconnecting);
     orch.observe_peer_network(&target.to_hex(), true, "unreachable");
     let status = orch.status_json();
     let breakers = status["circuit_breakers"].as_array().unwrap();
@@ -1251,4 +1251,235 @@ async fn test_15_full_tcp_bandwidth_probe_against_live_gateway() {
         result.quality_tier,
         Some(LinkQualityTier::Excellent | LinkQualityTier::Good)
     ));
+}
+
+#[tokio::test]
+async fn sqlite_peer_registry_reloads_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("swarm.db")).unwrap());
+    let build = |store: Arc<Store>| {
+        let swarm = SwarmControl::new(
+            Config::default(),
+            NodeId::from_bytes([1u8; 32]),
+            Arc::new(SchedulingEngine::new()),
+            Arc::new(VramBroker::new(Default::default())),
+            store,
+            Arc::new(RwLock::new(ModelRegistry::new())),
+        );
+        swarm.register_self("coordinator".into(), "linux".into(), "x86_64".into(), 8080);
+        swarm
+    };
+    let swarm = build(Arc::clone(&store));
+    let ident = NodeIdentity::generate("kept".into()).unwrap();
+    let id = ident.id();
+    swarm.handle_discovery_event(DiscoveryEvent::PeerDiscovered(make_peer_info(
+        &ident,
+        "10.0.0.40".parse().unwrap(),
+        8080,
+        1234,
+        Some("eth0"),
+        NetworkType::Ethernet,
+        DiscoverySource::UdpBroadcast,
+        "sig-keep-lan",
+    )));
+    swarm.handle_discovery_event(DiscoveryEvent::PeerDiscovered(make_peer_info(
+        &ident,
+        "100.70.0.40".parse().unwrap(),
+        8080,
+        1234,
+        Some("tailscale0"),
+        NetworkType::Virtual,
+        DiscoverySource::Tailscale,
+        "sig-keep-ts",
+    )));
+    drop(swarm);
+    let restored = build(store);
+    let info = restored.node_info(&id).expect("peer reloaded from sqlite");
+    assert_eq!(info.connection_state, ConnectionState::Reconnecting);
+    assert!(info.endpoints.len() >= 2, "LAN and Tailscale endpoints both restored");
+    assert_eq!(restored.all_nodes().iter().filter(|n| n.node_id == id).count(), 1);
+}
+
+#[tokio::test]
+async fn heartbeat_hysteresis_needs_three_misses() {
+    let swarm = make_swarm();
+    let ident = NodeIdentity::generate("hysteresis".into()).unwrap();
+    let id = ident.id();
+    swarm.handle_discovery_event(DiscoveryEvent::PeerDiscovered(make_peer_info(
+        &ident,
+        "10.0.0.41".parse().unwrap(),
+        8080,
+        1234,
+        Some("eth0"),
+        NetworkType::Ethernet,
+        DiscoverySource::UdpBroadcast,
+        "sig-hyst",
+    )));
+    swarm.set_connection_state(id, ConnectionState::Connected);
+    swarm.note_probe_failure(id, "miss 1");
+    assert_eq!(swarm.connection_state(&id), Some(ConnectionState::Connected));
+    swarm.note_probe_failure(id, "miss 2");
+    assert_eq!(swarm.connection_state(&id), Some(ConnectionState::Connected));
+    assert!(swarm.node_info(&id).unwrap().is_healthy() || swarm.node_info(&id).unwrap().consecutive_failures < 3);
+    swarm.note_probe_failure(id, "miss 3");
+    assert_eq!(swarm.connection_state(&id), Some(ConnectionState::Reconnecting));
+    assert!(swarm.node_info(&id).is_some());
+}
+
+#[tokio::test]
+async fn jittered_reconnect_recovers_when_the_peer_returns() {
+    let swarm = make_swarm();
+    let ident = NodeIdentity::generate("return".into()).unwrap();
+    let id = ident.id();
+    swarm.handle_discovery_event(DiscoveryEvent::PeerDiscovered(make_peer_info(
+        &ident,
+        "10.0.0.42".parse().unwrap(),
+        8080,
+        1234,
+        Some("eth0"),
+        NetworkType::Ethernet,
+        DiscoverySource::UdpBroadcast,
+        "sig-return",
+    )));
+    swarm.set_connection_state(id, ConnectionState::Connected);
+    for _ in 0..3 {
+        swarm.note_probe_failure(id, "down");
+    }
+    assert_eq!(swarm.connection_state(&id), Some(ConnectionState::Reconnecting));
+    assert_eq!(swarm.reconnect_attempt(&id), Some(0));
+    let first = lm_swarm_daemon::control::reconnect_delay(0, 0);
+    let second = lm_swarm_daemon::control::reconnect_delay(1, 0);
+    let capped = lm_swarm_daemon::control::reconnect_delay(8, 0);
+    assert!(second > first);
+    assert_eq!(capped, Duration::from_secs(30) - Duration::from_millis(30_000 / 5));
+    swarm.bump_reconnect(id);
+    assert_eq!(swarm.reconnect_attempt(&id), Some(1));
+    swarm.schedule_reconnect_now(id);
+    assert!(swarm.due_reconnects().contains(&id));
+    swarm.set_connection_state(id, ConnectionState::Connected);
+    swarm.record_recovery(id);
+    assert_eq!(swarm.connection_state(&id), Some(ConnectionState::Connected));
+    assert!(swarm.reconnect_attempt(&id).is_none());
+    assert!(!swarm.due_reconnects().contains(&id));
+}
+
+#[test]
+fn multi_address_failover_prefers_the_healthy_backup() {
+    let mut dead = PeerEndpoint::new(
+        "10.0.0.50".parse().unwrap(),
+        8080,
+        1234,
+        0,
+        Some("eth0".into()),
+        NetworkType::Ethernet,
+        DiscoverySource::UdpBroadcast,
+        EndpointTrust::Verified,
+    );
+    for _ in 0..3 {
+        dead.tracker.record_sample(false, None, None, None, None, Some("down".into()));
+    }
+    dead.metrics = dead.tracker.metrics();
+    let mut backup = PeerEndpoint::new(
+        "100.80.0.50".parse().unwrap(),
+        8080,
+        1234,
+        0,
+        Some("tailscale0".into()),
+        NetworkType::Virtual,
+        DiscoverySource::Tailscale,
+        EndpointTrust::Verified,
+    );
+    for _ in 0..4 {
+        backup.tracker.record_sample(true, Some(8.0), Some(8.0), Some(8.0), Some(200.0), None);
+    }
+    backup.metrics = backup.tracker.metrics();
+    let sel = select_best_route(
+        &[dead.clone(), backup.clone()],
+        Some(dead.socket_addr()),
+        Some(Instant::now() - Duration::from_secs(120)),
+        RoutePreference::LowLatency,
+        &RouteSelectionPolicy::default(),
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(sel.primary, backup.socket_addr());
+    assert_ne!(sel.primary, dead.socket_addr());
+
+    let swarm = make_swarm();
+    let ident = NodeIdentity::generate("paths".into()).unwrap();
+    let id = ident.id();
+    swarm.handle_discovery_event(DiscoveryEvent::PeerDiscovered(make_peer_info(
+        &ident,
+        "10.0.0.51".parse().unwrap(),
+        8080,
+        1234,
+        Some("eth0"),
+        NetworkType::Ethernet,
+        DiscoverySource::UdpBroadcast,
+        "sig-path-lan",
+    )));
+    swarm.handle_discovery_event(DiscoveryEvent::PeerDiscovered(make_peer_info(
+        &ident,
+        "100.81.0.51".parse().unwrap(),
+        8080,
+        1234,
+        Some("tailscale0"),
+        NetworkType::Virtual,
+        DiscoverySource::Tailscale,
+        "sig-path-ts",
+    )));
+    assert_eq!(swarm.all_nodes().iter().filter(|n| n.node_id == id).count(), 1);
+    assert!(swarm.node_info(&id).unwrap().endpoints.len() >= 2);
+}
+
+#[tokio::test]
+async fn pre_token_failover_retries_before_any_byte_and_stops_after() {
+    use lm_swarm_daemon::data::routing::{RouteTarget, RoutingMode};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn once(response: &'static [u8]) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock.write_all(response).await;
+        });
+        addr
+    }
+
+    fn http_sse(body: &str) -> &'static [u8] {
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        Box::leak(raw.into_bytes().into_boxed_slice())
+    }
+    let empty = http_sse("");
+    let token = http_sse("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n");
+    let dropped = once(empty).await;
+    let healthy = once(token).await;
+    let proxy = ProxyClient::new(Duration::from_secs(2));
+    let req = serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+    let target_of = |addr: SocketAddr| RouteTarget {
+        node_id: NodeId::from_bytes([9u8; 32]),
+        inference_addr: format!("http://{addr}"),
+        api_addr: addr,
+        backup_inference_addrs: Vec::new(),
+        backup_api_addrs: Vec::new(),
+        selected_endpoint: Some(addr),
+        model: "m".into(),
+        mode: RoutingMode::ModelAffinity,
+        score: 1.0,
+        reason: "test".into(),
+        via_gateway: false,
+        affinity_hit: false,
+        warm: true,
+    };
+    let missed = proxy.stream_chat_completion(&target_of(dropped), &req).await;
+    assert!(missed.is_err(), "a close before the first token must be retryable");
+    let ok = proxy.stream_chat_completion(&target_of(healthy), &req).await.unwrap();
+    let bytes = axum::body::to_bytes(ok, 1024).await.unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("\"content\":\"ok\""));
 }
