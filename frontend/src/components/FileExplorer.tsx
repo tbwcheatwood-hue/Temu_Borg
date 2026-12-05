@@ -709,6 +709,7 @@ function findEntry(entries: FsEntry[], tree: Map<string, FsEntry[]>, path: strin
 }
 
 function InlineDraft({ value, onChange, onSubmit, onCancel }: { value: string; onChange: (value: string) => void; onSubmit: () => void; onCancel: () => void }) {
+  const cancelled = useRef(false);
   return (
     <div className="px-2 py-0.5">
       <input
@@ -716,10 +717,20 @@ function InlineDraft({ value, onChange, onSubmit, onCancel }: { value: string; o
         value={value}
         onChange={(event) => onChange(event.target.value)}
         onKeyDown={(event) => {
-          if (event.key === "Enter") onSubmit();
-          if (event.key === "Escape") onCancel();
+          if (event.key === "Enter") {
+            event.preventDefault();
+            onSubmit();
+          }
+          if (event.key === "Escape") {
+            event.preventDefault();
+            cancelled.current = true;
+            onCancel();
+          }
         }}
-        onBlur={onSubmit}
+        onBlur={() => {
+          if (cancelled.current) return;
+          onSubmit();
+        }}
         className="field w-full px-1.5 py-0.5 text-[11px]"
         aria-label="Name"
       />
