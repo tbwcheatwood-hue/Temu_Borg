@@ -4,7 +4,7 @@ The repair notes, live qualification, and remaining limits are in `docs/TOOL_CAL
 
 The daemon has two tool paths. They do not run the same call twice.
 
-- **Server agent.** `POST /v1/agent/completions`, or `POST /v1/chat/completions` with `"agent": true`, executes the daemon's tools (`list_dir`, `read_file`, `write_file`, `edit_file`, `run_command`, and configured MCP tools) and sends the real output back to the model. The built-in IDE uses this path when "agent tools" is on.
+- **Server agent.** `POST /v1/agent/completions`, or `POST /v1/chat/completions` with `"agent": true`, executes the daemon's tools (`list_files`, `search_code`, `list_dir`, `read_file`, `write_file`, `edit_file`, `delete_file`, `run_command`, and configured MCP tools) and sends the real output back to the model. The built-in IDE uses this path when "agent tools" is on. `mode` is `ask`, `plan`, `agent`, or omitted `legacy`.
 - **Client harness.** `POST /v1/chat/completions` with a non-empty `tools` array and without `agent: true` is for clients that execute tools themselves, including Cline. The daemon translates the model reply into OpenAI `tool_calls` and does not run them. `tool_choice: "none"` and an empty `tools` array stay a plain proxy.
 
 ## Paths
@@ -31,7 +31,7 @@ flowchart LR
     Harness -->|tool_calls, not executed| Client
 ```
 
-One internal call is `{ id, name, arguments }`. OpenAI streamed fragments are joined by index before that call exists. Ollama's `/api/chat` objects are converted into the same shape. The parser accepts a bare JSON object, a fenced block, a `tool_calls` list, or a tagged block such as `<tool_call>`, `<toolcall>`, `<tools>`, or `[tool_call]`. It repairs trailing commas, single quotes, bare keys, and smart quotes when the result is unambiguous. `<tool>` does not match the longer tags. Identical name and argument text is kept once.
+One internal call is `{ id, name, arguments }`. OpenAI streamed fragments are joined by index before that call exists. Ollama's `/api/chat` objects are converted into the same shape. The parser strips `<think>...</think>` before it looks for a call. It accepts a bare JSON object, a fenced block, a `tool_calls` list, or a tagged block such as `<tool_call>`, `<toolcall>`, `<tools>`, or `[tool_call]`. It repairs trailing commas, single quotes, bare keys, and smart quotes when the result is unambiguous. A block that still will not parse is returned to the model as a failed tool result. `<tool>` does not match the longer tags. Identical name and argument text is kept once.
 
 A client-tool reply that already has structured `tool_calls` for the client's tools is returned as those calls. Text is consulted only when it names one of those tools and the reply is the call, or it is wrapped in a fence or tag. A long answer that merely mentions a call stays chat text. History messages with `role: tool` or assistant `tool_calls` are context for the next turn and are not executed again.
 
@@ -63,9 +63,15 @@ LM Studio, llama.cpp `llama-server`, and Ollama's `/v1` endpoint share the OpenA
 
 The agent is offered:
 
-- `list_dir`, `read_file`, `write_file`, `edit_file` inside the workspace
-- `run_command` with the workspace as the working directory
+- `list_files` and `search_code`, capped, skipping `.git/`, `node_modules/`, `target/`, and gitignored paths
+- `list_dir` and `read_file` (a window of at most 250 lines, with the file's total line count)
+- `write_file`, `edit_file` (exact block, then a whitespace-normalized match), and `delete_file`
+- `run_command` in the workspace, default 60s, JSON `{ exit_code, timed_out, stdout_tail, stderr_tail }`
 - tools discovered from configured MCP servers, named `mcp_<server>_<tool>`
+
+`ask` and `plan` only receive the read-only names. `agent` may edit. The first successful edit in an agent turn writes `.temu_borg/checkpoints/<turn_id>/`. A repeated failing call with the same arguments stops that turn. After the model finishes a turn that changed files, the daemon runs `cargo check --offline`, `npm run build`, `npx tsc --noEmit`, or `pytest -q` when that project file is present, and asks for a fix up to three times.
+
+A repo map of paths and top-level Rust, TypeScript, and Python symbols is inserted into the system prompt (about 2 KB) and updated after `write_file`, `edit_file`, and `delete_file`. Tool results older than the last four to six turns are shortened to one line.
 
 `qr_generate` is offered to the interactive agent, in Direct mode and in orchestrated roles that run tools. It writes `qr-<hex>.png` in the workspace and returns `verified png` only after the file decodes as a PNG. The operator route `POST /api/tools/qr/execute` is the same tool. A task whose class requires a QR is not complete until that verification exists.
 

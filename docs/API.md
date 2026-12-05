@@ -51,6 +51,8 @@ Gateway key. Runs the tool loop and returns tool results to the same model.
 
 `backend` is `swarm` (LM Studio or llama.cpp via the router), `ollama` (`tools.ollama_base`), or `openai` (`tools.openai_base`, or a loopback `openai_base` in the body). `protocol` is `auto`, `native`, or `assisted`. `workspace` is a relative directory inside `tools.workspace`.
 
+`mode` is `legacy` (default), `ask`, `plan`, or `agent`. `ask` and `plan` expose only `list_files`, `search_code`, `read_file`, and `list_dir`. `agent` runs the full tool belt, snapshots the workspace before the first mutation, and verifies after edits. `max_steps` defaults to 25 for `agent` and 8 for `ask` and `plan`. When `mode` is not `legacy` and `workspace` is omitted, the loop uses `ide.workspace_dir`. `diff_review: true` (also on when the orchestrator mode is `consensus`) rejects a finished diff that contains `BEGIN PRIVATE KEY` or `aws_secret_access_key`.
+
 `stream: false` returns `{ object: "agent.completion", protocol, turns, error, choices, tool_trace }`.
 
 `stream: true` is `text/event-stream`. Each event is `data: {json}` and the stream ends with `data: [DONE]`. Event `type` values:
@@ -61,9 +63,24 @@ Gateway key. Runs the tool loop and returns tool results to the same model.
 | `text` | assistant answer text, after the turn is classified. Tool JSON is not emitted as `text`. |
 | `tool_call_delta` | one fragment of a streamed tool call (`index`, `id`, `name`, `arguments_delta`) |
 | `tool_request` | a call about to run (`status`: `running`) |
+| `tool_start` | the same call, with `execution_id` and `timestamp_ms` |
 | `tool_result` | `ok` and `output` |
+| `phase_change` | `planning`, `editing`, `verifying`, or `fixing` |
+| `plan_ready` | the Plan-mode JSON object |
+| `file_changed` | relative `path` and `turn_id` after a successful write, edit, or delete |
+| `verify_result` | `command`, `exit_code`, `ok`, `output` |
+| `checkpoint_created` | `turn_id` of the pre-edit snapshot |
+| `turn_complete` | `turn_id` and final `content` for an IDE-mode run |
 | `error` | loop protection, a format retry, or an upstream failure |
 | `done` | final `content`, `turns`, `protocol` |
+
+## GET /api/ide/checkpoints/{turn_id}/diff
+
+Admin key. Loopback unless `ide.allow_remote` is true. Returns `{ turn_id, files: [ { path, added, removed, diff } ], added, removed, tree }`. `tree` is the `git write-tree` id when the IDE workspace is inside a work tree.
+
+## POST /api/ide/checkpoints/{turn_id}/revert
+
+Admin key. Same loopback rule. Restores every file in that turn's backup and deletes files created after the snapshot. Response: `{ ok: true, message }`.
 
 ## GET /v1/ollama/models
 

@@ -24,6 +24,7 @@
 - [Visual Tour & Live Operator Console](#visual-tour--live-operator-console)
 - [Live Swarm Topology Graph](#live-swarm-topology-graph)
 - [Multi-Node Persistent Swarm Terminal](#multi-node-persistent-swarm-terminal)
+- [Closed-Loop Agentic IDE](#closed-loop-agentic-ide)
 - [System Architecture & Tailscale Single-Port Mesh](#system-architecture--tailscale-single-port-mesh)
 - [VRAM Thrash Guard, Sticky KV-Cache Affinity & Node Drain](#vram-thrash-guard-sticky-kv-cache-affinity--node-drain)
 - [Distributed MCP Tool Execution Across Nodes](#distributed-mcp-tool-execution-across-nodes)
@@ -53,6 +54,7 @@
 | **Vite + React Operator Console** | Dual dark palettes (**Copper-Slate** & **Lavender-Olive**), tactile switch controls, drag-resizable collapsible panes, **Zen Focus** (`Ctrl+Shift+Z`), fuzzy **Command Palette** (`Ctrl+Shift+P` / `Alt+K`), segmented **VRAM Thrash-Guard** meters (`15% / 1536 MB` floor), horizontal pipeline stepper, inline MCP approval banner, and toast stack. |
 | **Live Swarm Topology Graph** | Interactive pan/zoom SVG + HTML rig map (`Topology` view tab) with **Fit to View**, **Radial** & **Pipeline** auto-layouts, persisted node coordinates, Tailscale `rtt_ms` & `Direct`/`Relay` link pills, real-time color-coded traffic pulses from `/api/swarm/tail`, traffic filter + rolling hop ticker, and inline node quick-action inspector popover. |
 | **Multi-Node Persistent Swarm Terminal** | Decoupled PTY lifecycle (`@xterm/xterm@6` WebGL/DOM) with 128 KB UTF-8-safe scrollback ring buffer & `last_seq` delta replay, process-group cleanup (`killpg`/Job Objects), horizontal/vertical splits, **Broadcast Input ("Sync Panes")**, OSC 133 **"Send to Coder"**, clickable compiler `file:line` jumps, `Ctrl+K` AI command bar, `Ctrl+F` search, and live **Swarm / MCP Tail** tab. |
+| **Closed-Loop Agentic IDE** | Composer modes **Ask**, **Plan**, and **Agent**. Ask and Plan stay read-only. Agent runs a capped tool loop in the IDE workspace, verifies the project, repairs up to three times, and can roll the whole turn back from a checkpoint. |
 
 ---
 
@@ -102,6 +104,38 @@ Built on `@xterm/xterm@6` with WebGL acceleration (automatic DOM fallback) and a
 - **Browser-Resilient Sessions & 128 KB Ring Buffer**: PTY lifetimes are decoupled from WebSocket connections (`GET/POST/DELETE /api/terminal/sessions`, `WS /api/terminal/ws`). Refreshing the page or riding out a brief Tailscale drop reattaches with `last_seq` delta replay from a UTF-8-safe 128 KB scrollback buffer and reaps full process trees on explicit `DELETE` (Unix `killpg` + `/proc` tree cleanup; Windows Job Objects).
 - **Multi-Node Splits & Broadcast Input**: Split panes horizontally or vertically across any trusted Linux or Windows Tailscale node (`bash`/`zsh`/PowerShell) and toggle **Broadcast Input ("Sync Panes")** with an active warning ring.
 - **OSC 133 Command Capture, File Jumps & `Ctrl+K` AI Assist**: Shell integration emits OSC 133 prompt/output markers for one-click **"Send to Coder"**, clickable compiler `file:line` error jumps directly to CodeMirror, `Ctrl+K` OS-aware shell command generation, `Ctrl+F` terminal search, and a live **Swarm / MCP Tail** stream tab (`/api/swarm/tail`).
+
+---
+
+## Closed-Loop Agentic IDE
+
+The assistant composer has a segmented **Ask | Plan | Agent** control. With tools on, those modes call `POST /v1/agent/completions` (`mode`, `max_steps`) against the IDE workspace (`ide.workspace_dir`, default `<data_dir>/ide-workspace`). Omitting `mode` keeps the previous `legacy` loop.
+
+| Mode | What the model may do |
+|---|---|
+| **Ask** | `list_files`, `search_code`, `read_file`, `list_dir`. Writes and `run_command` are rejected. |
+| **Plan** | The same read-only tools, then one JSON plan (`stack`, `create`, `modify`, `verify`, `steps`). Nothing is written until you press **Approve & Execute**, which switches to Agent. |
+| **Agent** | Full loop, 25 steps by default. Before the first file change the daemon snapshots the workspace. After edits it runs the detected check (`cargo check --offline`, `npm run build`, `npx tsc --noEmit`, or `pytest -q`) and feeds a failure back for up to three repair cycles. |
+
+Workspace tools stay inside the sandbox root and skip `.git/`, `node_modules/`, `target/`, and gitignored paths:
+
+- `list_files(glob, max_results)` and `search_code(regex, path, max_matches)` return capped `file:line` hits.
+- `read_file(path, start_line, end_line)` is 1-indexed and returns at most 250 lines plus the total line count.
+- `edit_file(path, search_block, replace_block)` replaces an exact block, then a whitespace-normalized match, and returns nearby context when the block is missing or ambiguous.
+- `write_file` and `delete_file` create parent directories or remove one file. `run_command` returns `{ exit_code, timed_out, stdout_tail, stderr_tail }` (last 100 lines, 60s default).
+
+A compact repo map (about 2 KB) is added to the system prompt and refreshed after writes. Older `read_file`, `search_code`, and `run_command` results are collapsed to one line so a long generation stays inside a 6–12 GB KV cache. Local models can wrap calls in `<think>` blocks; a broken tool payload comes back as a tool error so the model can correct it.
+
+The stream adds `phase_change`, `plan_ready`, `tool_start`, `tool_result`, `file_changed`, `verify_result`, `checkpoint_created`, and `turn_complete`. The console shows that as a collapsible timeline, refreshes the file tree and open buffers on `file_changed`, and pins a review bar (`N files changed (+added / -removed)`) with **View Diffs**, **Keep All**, and **Revert Turn**.
+
+```http
+GET  /api/ide/checkpoints/{turn_id}/diff
+POST /api/ide/checkpoints/{turn_id}/revert
+```
+
+Both require the admin key and the loopback IDE surface (`ide.allow_remote` stays off unless you set it). Revert restores the turn's file backup and deletes files created after the snapshot. Inside a git work tree the snapshot also records `git write-tree` on a private index.
+
+Plan and repair turns prefer the highest-VRAM healthy model for planner, architect, debugging, judge, and security roles. When `orchestrator.mode = "consensus"` (or the request sets `diff_review: true`), a final diff check fails the turn if it contains `BEGIN PRIVATE KEY` or `aws_secret_access_key`.
 
 ---
 
@@ -371,7 +405,8 @@ Full schema details live in [`docs/API.md`](docs/API.md).
 | **Health** | `/health` | `GET` | none | Local health, `node_id`, `state`, `draining`, thermals, VRAM telemetry |
 | **OpenAI Gateway** | `/v1/models` | `GET` | gateway / signed node | Merged local + trusted peer model inventory |
 | **OpenAI Gateway** | `/v1/chat/completions` | `POST` | gateway / signed node | Routed chat completion (incremental SSE streaming, Sticky KV Affinity, failover, or local-only proxy) |
-| **OpenAI Gateway** | `/v1/agent/completions`, `/v1/embeddings` | `POST` | gateway / signed node | Sandboxed agent loop & embeddings |
+| **OpenAI Gateway** | `/v1/agent/completions`, `/v1/embeddings` | `POST` | gateway / signed node | Sandboxed agent loop (`mode`: `ask` / `plan` / `agent`) & embeddings |
+| **IDE checkpoints** | `/api/ide/checkpoints/{turn_id}/diff`, `/api/ide/checkpoints/{turn_id}/revert` | `GET` / `POST` | admin key, loopback | Unified diff for one agent turn, and atomic revert of that turn |
 | **Orchestrator** | `/orchestrator/{status,agents,workflows,tasks,gpus,metrics,circuit-breakers}` | `GET` / `POST` | gateway / signed node | DAG multi-agent orchestration & circuit breakers |
 | **Pipelines** | `/api/pipelines/presets` | `GET` | gateway or admin | Built-in pipeline templates (`Architect -> Coder -> Critic`) |
 | **Pipelines** | `/api/pipelines/preflight` | `POST` | gateway or admin | Pre-Flight Capability Gate validation before Stage 1 |
@@ -407,7 +442,7 @@ Full schema details live in [`docs/API.md`](docs/API.md).
 # Strict lint across daemon & integration tests
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run all 327 Rust tests (310 unit + 12 network_resilience + 4 qr + 1 shutdown)
+# Run all 343 Rust tests (326 unit + 12 network_resilience + 4 qr + 1 shutdown)
 cargo test --workspace
 
 # Frontend TypeScript check, unit tests (13 tests), and production Vite build
@@ -438,9 +473,9 @@ Temu_Borg/
 │       ├── link/                   # multipath.rs, probe.rs, quality.rs
 │       ├── mcp/                    # mod.rs (stdio/HTTP client), distributed.rs (host + approval broker)
 │       ├── pipeline/               # schema.rs, yaml.rs, preflight.rs, executor.rs
-│       ├── tools/                  # sandbox.rs, agent.rs, harness.rs, builtin.rs, service.rs
+│       ├── tools/                  # builtin.rs, ide_loop.rs, repo_map.rs, sandbox.rs, agent.rs
 │       ├── orchestrator/           # DAG planner, GPU admission, judges, breakers
-│       └── ide/                    # fs.rs, terminal.rs (persistent PTY + 128KB ring), tail.rs (live traffic SSE/WS)
+│       └── ide/                    # fs.rs, checkpoint.rs, terminal.rs, tail.rs
 ├── frontend/
 │   ├── src/
 │   │   ├── components/             # SwarmTopologyView, TerminalPanel, NodeManagement, PipelineRunner, CommandPalette, TactileSwitch, ToastStack
