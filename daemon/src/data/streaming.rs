@@ -19,7 +19,8 @@ use reqwest::Client;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const TCP_KEEPALIVE: Duration = Duration::from_secs(15);
 
 /// Event names the IDE timeline consumes. `format_sse` references the list so it stays part of the wire contract.
 pub const IDE_EVENTS: &[&str] = &[
@@ -58,11 +59,13 @@ impl ProxyClient {
         Self {
             client: Client::builder()
                 .connect_timeout(CONNECT_TIMEOUT)
+                .tcp_keepalive(TCP_KEEPALIVE)
                 .timeout(request_timeout)
                 .build()
                 .expect("building proxy client"),
             stream_client: Client::builder()
                 .connect_timeout(CONNECT_TIMEOUT)
+                .tcp_keepalive(TCP_KEEPALIVE)
                 // Silence between chunks, not a cap on the whole answer.
                 .read_timeout(request_timeout)
                 .build()
@@ -268,13 +271,29 @@ impl ProxyClient {
             return Err(LmsError::ApiError(status.as_u16(), text));
         }
 
-        let _ = resp
-            .headers()
-            .get(header::CONTENT_TYPE);
-        let upstream = resp
-            .bytes_stream()
-            .map_err(std::io::Error::other);
-        Ok(Body::from_stream(upstream))
+        let _ = resp.headers().get(header::CONTENT_TYPE);
+        // A drop before the first byte is a failed attempt. Once any byte has
+        // been produced, the caller must not retry onto another node.
+        let mut upstream = resp.bytes_stream();
+        let first = loop {
+            match upstream.next().await {
+                None => {
+                    return Err(LmsError::Unavailable(
+                        "upstream closed before the first token".into(),
+                    ));
+                }
+                Some(Err(error)) => {
+                    return Err(LmsError::Unavailable(format!(
+                        "upstream dropped before the first token: {error}"
+                    )));
+                }
+                Some(Ok(chunk)) if chunk.is_empty() => continue,
+                Some(Ok(chunk)) => break chunk,
+            }
+        };
+        let head = futures_util::stream::once(async move { Ok::<_, std::io::Error>(first) });
+        let rest = upstream.map_err(std::io::Error::other);
+        Ok(Body::from_stream(head.chain(rest)))
     }
 
     /// Forward an embeddings request unchanged and return the upstream JSON.

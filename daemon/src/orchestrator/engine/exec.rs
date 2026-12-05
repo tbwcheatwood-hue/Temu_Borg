@@ -285,6 +285,8 @@ impl Orchestrator {
                 Ok(Err(error)) => Some(error),
                 Err(_) => Some("inference timed out".into()),
             };
+            // `complete` only returns here when the peer failed before any text.
+            // The gateway completer already tried the next healthy node.
             let Some(reason) = failure else { break };
             {
                 let mut inner = self.inner.lock().expect("orchestrator");

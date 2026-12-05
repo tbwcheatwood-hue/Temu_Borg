@@ -140,48 +140,92 @@ impl Completer for GatewayCompleter {
 impl GatewayCompleter {
     async fn complete_text(&self, request: &CompleteRequest) -> Result<CompleteResponse, String> {
         let aff_key = format!("wf:{}:{}", request.workflow_id, request.role.as_str());
-        let (target, _guard) = self
-            .state
-            .router
-            .route_and_reserve(
-                &request.model,
-                crate::data::routing::RouteOptions {
-                    affinity_key: Some(aff_key),
-                    ..Default::default()
-                },
-            )
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("no trusted node has model '{}'", request.model))?;
-        ensure_loaded(&self.state, &target, &request.model).await.map_err(|_| "model could not be loaded".to_string())?;
-        let body = serde_json::json!({
-            "model": request.model,
-            "messages": [
-                { "role": "system", "content": request.system },
-                { "role": "user", "content": request.prompt }
-            ],
-            "max_tokens": request.max_tokens,
-            "temperature": 0.2,
-            "stream": false
-        });
-        let value = if target.via_gateway {
-            self.state
-                .proxy
-                .chat_completion_via(&target, &body, self.state.swarm.as_ref(), self.state.node_client.as_ref())
+        let mut excluded = Vec::new();
+        let mut last_error = format!("no trusted node has model '{}'", request.model);
+        for _ in 0..3 {
+            let Some((target, guard)) = self
+                .state
+                .router
+                .route_and_reserve(
+                    &request.model,
+                    crate::data::routing::RouteOptions {
+                        affinity_key: Some(aff_key.clone()),
+                        exclude_nodes: excluded.clone(),
+                        pref: crate::link::RoutePreference::LowLatency,
+                        ..Default::default()
+                    },
+                )
                 .await
-        } else {
-            self.state
-                .proxy
-                .chat_completion_reporting(&target, &body, self.state.swarm.as_ref())
-                .await
+                .map_err(|error| error.to_string())?
+            else {
+                break;
+            };
+            if ensure_loaded(&self.state, &target, &request.model).await.is_err() {
+                drop(guard);
+                self.state.swarm.record_failure(target.node_id);
+                self.state.router.clear_affinity_for_node(&target.node_id);
+                excluded.push(target.node_id);
+                last_error = "model could not be loaded before the first token".into();
+                continue;
+            }
+            let body = serde_json::json!({
+                "model": request.model,
+                "messages": [
+                    { "role": "system", "content": request.system },
+                    { "role": "user", "content": request.prompt }
+                ],
+                "max_tokens": request.max_tokens,
+                "temperature": 0.2,
+                "stream": false
+            });
+            let result = if target.via_gateway {
+                self.state
+                    .proxy
+                    .chat_completion_via(&target, &body, self.state.swarm.as_ref(), self.state.node_client.as_ref())
+                    .await
+            } else {
+                self.state
+                    .proxy
+                    .chat_completion_reporting(&target, &body, self.state.swarm.as_ref())
+                    .await
+            };
+            match result {
+                Ok(value) => {
+                    drop(guard);
+                    let text = value
+                        .pointer("/choices/0/message/content")
+                        .and_then(|content| content.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if text.is_empty() {
+                        self.state.swarm.record_failure(target.node_id);
+                        self.state.router.clear_affinity_for_node(&target.node_id);
+                        excluded.push(target.node_id);
+                        last_error = "model returned an empty completion".into();
+                        continue;
+                    }
+                    self.state.swarm.record_recovery(target.node_id);
+                    let total_tokens = value
+                        .pointer("/usage/total_tokens")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0) as u32;
+                    return Ok(CompleteResponse {
+                        text,
+                        total_tokens,
+                        model: request.model.clone(),
+                        tools: Vec::new(),
+                    });
+                }
+                Err(error) => {
+                    drop(guard);
+                    self.state.swarm.record_failure(target.node_id);
+                    self.state.router.clear_affinity_for_node(&target.node_id);
+                    excluded.push(target.node_id);
+                    last_error = format!("upstream failed before the first token: {error}");
+                }
+            }
         }
-        .map_err(|error| error.to_string())?;
-        let text = value.pointer("/choices/0/message/content").and_then(|content| content.as_str()).unwrap_or("").to_string();
-        if text.is_empty() {
-            return Err("model returned an empty completion".into());
-        }
-        let total_tokens = value.pointer("/usage/total_tokens").and_then(|value| value.as_u64()).unwrap_or(0) as u32;
-        Ok(CompleteResponse { text, total_tokens, model: request.model.clone(), tools: Vec::new() })
+        Err(last_error)
     }
 
     async fn complete_with_tools(&self, request: &CompleteRequest) -> Result<CompleteResponse, String> {
