@@ -1,7 +1,8 @@
 [Unit]
 Description=LM Studio LAN AI Swarm Node Daemon
-After=network-online.target
+After=network-online.target tailscaled.service
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -12,7 +13,7 @@ WorkingDirectory=/var/lib/lm-swarm
 # (~/.config/lm-swarm, ~/.local/share/lm-swarm); --data-dir is not honoured by the daemon.
 ExecStart=/opt/lm-swarm/lm-swarm --config /etc/lm-swarm/lm-swarm.toml
 Restart=always
-RestartSec=5
+RestartSec=3
 Environment=RUST_LOG=info
 TimeoutStopSec=10
 

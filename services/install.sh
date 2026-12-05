@@ -500,6 +500,8 @@ case "$(uname -s)" in
       init_config_if_missing "$BIN_DIR/lm-swarm" "$CONFIG" "" "600"
       configure_toml "$CONFIG" "" "600" ""
       CONFIG="$(cd "$(dirname "$CONFIG")" && pwd)/$(basename "$CONFIG")"
+      # The user unit waits for network-online and tailscaled, then restarts
+      # itself after a crash (Restart=always, RestartSec=3, no start limit).
       render_unit "$USER_UNIT_SOURCE" "$UNIT_DIR/lm-swarm.service" "$BIN_DIR/lm-swarm" "$CONFIG"
       configure_linux_firewall "$CONFIG" ""
       systemctl --user daemon-reload

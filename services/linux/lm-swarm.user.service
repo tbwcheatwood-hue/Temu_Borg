@@ -1,11 +1,14 @@
 [Unit]
 Description=LM Studio LAN AI Swarm Node Daemon (user)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 ExecStart=@BIN@ --config @CONFIG@
-Restart=on-failure
-RestartSec=5
+Restart=always
+RestartSec=3
 Environment=RUST_LOG=info
 TimeoutStopSec=10
 

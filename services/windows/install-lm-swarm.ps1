@@ -18,6 +18,8 @@
   Optional admin API key written to auth.admin_api_key.
 .PARAMETER InferenceUrl
   Optional local OpenAI-compatible inference base URL written to node.inference_url (e.g. http://127.0.0.1:1234/v1).
+.PARAMETER DisableNicPowerSave
+  Disable Windows power-saving sleep on active physical network adapters.
 .NOTES
   The daemon binds the gateway on gateway.bind_addr (default 0.0.0.0:8080) and UDP
   discovery on discovery.broadcast_port (default :9101). There is no :9100 listener.
@@ -35,7 +37,8 @@ param(
   [string[]]$Seed = @(),
   [string]$GatewayKey = "",
   [string]$AdminKey = "",
-  [string]$InferenceUrl = ""
+  [string]$InferenceUrl = "",
+  [switch]$DisableNicPowerSave
 )
 
 $ErrorActionPreference = "Stop"
@@ -380,6 +383,26 @@ if (-not $Loopback) {
     -Enabled True | Out-Null
 }
 
+function Disable-PhysicalNicPowerSave {
+  if (-not (Get-Command Get-NetAdapter -ErrorAction SilentlyContinue)) {
+    Write-Warning "Get-NetAdapter is unavailable; skipped NIC power-save changes"
+    return
+  }
+  $adapters = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq "Up" })
+  foreach ($adapter in $adapters) {
+    if (-not (Get-Command Disable-NetAdapterPowerManagement -ErrorAction SilentlyContinue)) {
+      Write-Warning "Disable-NetAdapterPowerManagement is unavailable"
+      return
+    }
+    try {
+      Disable-NetAdapterPowerManagement -Name $adapter.Name -ErrorAction Stop
+      Write-Host "[lm-swarm-install] disabled power saving on $($adapter.Name)"
+    } catch {
+      Write-Warning "Could not disable power saving on $($adapter.Name): $($_.Exception.Message)"
+    }
+  }
+}
+
 function ConvertTo-XmlText([string]$Value) {
   if ($null -eq $Value) { return "" }
   return ($Value -replace '&', '&amp;' -replace '<', '&lt;' -replace '>', '&gt;' -replace '"', '&quot;')
@@ -444,6 +467,16 @@ if ($LASTEXITCODE -ne 0) { throw "icacls failed for $configDir with exit $LASTEX
 if (Test-Path -LiteralPath $ConfigPath) {
   & icacls.exe $ConfigPath "/grant" "${serviceAccount}:R"
   if ($LASTEXITCODE -ne 0) { throw "icacls failed for $ConfigPath with exit $LASTEXITCODE" }
+}
+
+# Delayed auto-start lets Tailscale and physical adapters come up first.
+& sc.exe config $ServiceName start= delayed-auto
+if ($LASTEXITCODE -ne 0) { throw "sc.exe config delayed-auto failed with exit $LASTEXITCODE" }
+& sc.exe failure $ServiceName reset= 86400 actions= restart/3000/restart/3000/restart/3000
+if ($LASTEXITCODE -ne 0) { throw "sc.exe failure config failed with exit $LASTEXITCODE" }
+
+if ($DisableNicPowerSave) {
+  Disable-PhysicalNicPowerSave
 }
 
 & $serviceExe start
