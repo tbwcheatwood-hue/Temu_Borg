@@ -90,8 +90,9 @@ pub async fn run_with_session(
     let diff_review = body.get("diff_review").and_then(|v| v.as_bool()).unwrap_or_else(|| state.orchestrator.wants_diff_review());
     let explicit_workspace = body.get("workspace").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
     let workspace = if explicit_workspace.is_none() && !matches!(ide_mode, crate::tools::ide_loop::IdeMode::Legacy) {
-        let _ = std::fs::create_dir_all(&state.ide_workspace);
-        state.ide_workspace.clone()
+        let root = state.ide_workspace.root();
+        let _ = std::fs::create_dir_all(&root);
+        root
     } else {
         match state.tools.prepare_workspace(explicit_workspace) {
             Ok(path) => path,

@@ -163,10 +163,16 @@ pub async fn run(config: Config) -> Result<()> {
     let hardware: Arc<dyn HardwareAdapter> = Arc::new(CommonHardwareAdapter::new());
 
     // --- IDE workspace ---
-    let ide_workspace = match &config.ide.workspace_dir {
+    let mut ide_workspace = match &config.ide.workspace_dir {
         Some(dir) => PathBuf::from(dir),
         None => data_dir.join("ide-workspace"),
     };
+    if let Ok(Some(saved)) = store.current_workspace() {
+        let saved_path = PathBuf::from(&saved);
+        if saved_path.is_dir() {
+            ide_workspace = saved_path;
+        }
+    }
     std::fs::create_dir_all(&ide_workspace)
         .with_context(|| format!("creating IDE workspace at {}", ide_workspace.display()))?;
     info!(path = %ide_workspace.display(), "IDE workspace ready");
@@ -282,7 +288,7 @@ pub async fn run(config: Config) -> Result<()> {
             orch.vram_safety_margin_bytes = config.vram.safety_margin_bytes;
             crate::orchestrator::Orchestrator::new(orch, Some(Arc::clone(&store)))
         },
-        ide_workspace,
+        ide_workspace: crate::ide::fs::IdeWorkspace::new(ide_workspace),
         ide_snapshots: Arc::new(crate::ide::patch::IdeSnapshotStore::new()),
         ide_allow_remote: config.ide.allow_remote,
         terminals: Arc::new(crate::ide::terminal::TerminalSessionRegistry::new()),

@@ -105,7 +105,7 @@ pub struct GatewayState {
     pub beacon: Arc<dyn Fn() -> Option<Beacon> + Send + Sync>,
     pub llama: Arc<LlamaRuntime>,
     pub orchestrator: Arc<crate::orchestrator::Orchestrator>,
-    pub ide_workspace: PathBuf,
+    pub ide_workspace: crate::ide::fs::IdeWorkspace,
     pub ide_snapshots: Arc<crate::ide::patch::IdeSnapshotStore>,
     pub ide_allow_remote: bool,
     pub terminals: Arc<crate::ide::terminal::TerminalSessionRegistry>,
@@ -251,6 +251,13 @@ pub fn app(state: GatewayState) -> AxumRouter {
         .route("/api/nodes/{node_id}/drain", post(nodes::drain_node))
         .route("/api/nodes/{node_id}/settings", post(nodes::update_node_settings))
         .route("/api/nodes/{node_id}/test-inference", post(nodes::test_node_inference))
+        .route(
+            "/api/nodes/{node_id}/ide/fs/{*rest}",
+            get(fs::proxy_node_fs)
+                .post(fs::proxy_node_fs)
+                .put(fs::proxy_node_fs)
+                .delete(fs::proxy_node_fs),
+        )
         .route("/api/network/diagnostics", get(nodes::network_diagnostics))
         .route("/api/roles", post(nodes::set_role))
         .route("/api/roles/{role}", axum::routing::delete(nodes::delete_role))
@@ -313,7 +320,11 @@ pub fn app(state: GatewayState) -> AxumRouter {
         .route("/api/node/trust", get(node_api::node_trust_handler))
         .route("/api/node/models", get(node_api::node_models_handler))
         .route("/api/node/models/load", post(node_api::node_load_handler))
-        .route("/api/node/models/unload", post(node_api::node_unload_handler));
+        .route("/api/node/models/unload", post(node_api::node_unload_handler))
+        .route(
+            "/api/node/ide/fs/{*rest}",
+            get(fs::node_ide_fs).post(fs::node_ide_fs).put(fs::node_ide_fs).delete(fs::node_ide_fs),
+        );
     let worker_api: AxumRouter<GatewayState> = AxumRouter::new()
         .route("/api/node/drain", post(nodes::drain_self))
         .route("/api/mcp/tools", get(nodes::list_local_mcp_tools))
@@ -1103,7 +1114,7 @@ mod tests {
             beacon,
             llama: Arc::new(LlamaRuntime::new(false, LlamaBins { server: None, rpc: None }, 0, None, None)),
             orchestrator: crate::orchestrator::Orchestrator::new(cfg.orchestrator.clone(), Some(store)),
-            ide_workspace: dir.path().join("ws"),
+            ide_workspace: crate::ide::fs::IdeWorkspace::new(dir.path().join("ws")),
             ide_snapshots: Arc::new(crate::ide::patch::IdeSnapshotStore::new()),
             ide_allow_remote: false,
             terminals: Arc::new(crate::ide::terminal::TerminalSessionRegistry::new()),

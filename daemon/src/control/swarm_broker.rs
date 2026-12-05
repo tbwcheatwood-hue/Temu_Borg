@@ -249,6 +249,36 @@ impl NodeClient {
         .map_err(|e| BrokerError::Unavailable(format!("signing request: {e}")))
     }
 
+    /// Signed request whose signature covers `path` only. `query` is appended to the URL.
+    pub async fn exchange_bytes(
+        &self,
+        addr: SocketAddr,
+        method: Method,
+        path: &str,
+        query: &str,
+        body: &[u8],
+    ) -> Result<(u16, Vec<u8>), BrokerError> {
+        let url = if query.is_empty() {
+            format!("http://{addr}{path}")
+        } else {
+            format!("http://{addr}{path}?{query}")
+        };
+        let headers = self.sign_headers(method.as_str(), path, body)?;
+        let mut request = self.client.request(method, &url).headers(headers);
+        if !body.is_empty() {
+            request = request
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body.to_vec());
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| BrokerError::Unavailable(format!("{url}: {e}")))?;
+        let status = response.status().as_u16();
+        let bytes = response.bytes().await.unwrap_or_default().to_vec();
+        Ok((status, bytes))
+    }
+
     pub async fn post_signed_json(
         &self,
         addr: SocketAddr,

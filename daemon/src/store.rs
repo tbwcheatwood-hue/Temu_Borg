@@ -795,6 +795,50 @@ impl Store {
         }
     }
 
+    /// Last IDE workspace root the operator selected, if one was saved.
+    pub fn current_workspace(&self) -> Result<Option<String>> {
+        self.kv_get("ide_workspace_current")
+    }
+
+    /// Recent IDE workspace roots, newest first. Capped at 12.
+    pub fn recent_workspaces(&self) -> Result<Vec<String>> {
+        match self.kv_get("ide_workspace_recent")? {
+            Some(raw) => Ok(serde_json::from_str(&raw).unwrap_or_default()),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Remember `path` as the active workspace and move it to the front of recents.
+    pub fn remember_workspace(&self, path: &str) -> Result<Vec<String>> {
+        let mut recent = self.recent_workspaces()?;
+        recent.retain(|existing| existing != path);
+        recent.insert(0, path.to_string());
+        recent.truncate(12);
+        self.kv_set("ide_workspace_current", path)?;
+        let ser = serde_json::to_string(&recent)?;
+        self.kv_set("ide_workspace_recent", &ser)?;
+        Ok(recent)
+    }
+
+    fn kv_get(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT v FROM kv WHERE k=?1")?;
+        match stmt.query_row(params![key], |r| r.get::<_, String>(0)) {
+            Ok(raw) => Ok(Some(raw)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn kv_set(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO kv (k, v) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
     // ---- Historical metrics ----
 
     pub fn record_metric(

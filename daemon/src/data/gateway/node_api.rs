@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 /// decided here too: only nodes this node's operator approved may drive its
 /// LM Studio instance.
 #[allow(clippy::result_large_err)]
-async fn authenticated_node_body(
+pub(crate) async fn authenticated_node_body(
     state: &GatewayState,
     req: Request,
 ) -> Result<(NodeId, Vec<u8>), Response> {

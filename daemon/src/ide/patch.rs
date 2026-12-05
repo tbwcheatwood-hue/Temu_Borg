@@ -180,7 +180,8 @@ pub async fn apply_patch(
     State(state): State<GatewayState>,
     Json(req): Json<ApplyPatchRequest>,
 ) -> Response {
-    match apply_patch_inner(&state.ide_workspace, &state.ide_snapshots, req).await {
+    let root = state.ide_workspace.root();
+    match apply_patch_inner(&root, &state.ide_snapshots, req).await {
         Ok(resp) => Json(resp).into_response(),
         Err(err) => err.into_response(),
     }
@@ -190,7 +191,8 @@ pub async fn revert_patch(
     State(state): State<GatewayState>,
     Json(req): Json<RevertPatchRequest>,
 ) -> Response {
-    match revert_patch_inner(&state.ide_workspace, &state.ide_snapshots, req).await {
+    let root = state.ide_workspace.root();
+    match revert_patch_inner(&root, &state.ide_snapshots, req).await {
         Ok(resp) => Json(resp).into_response(),
         Err(err) => err.into_response(),
     }

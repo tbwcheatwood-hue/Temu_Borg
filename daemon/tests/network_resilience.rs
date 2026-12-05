@@ -180,7 +180,7 @@ async fn spawn_test_node(
             None,
         )),
         orchestrator: Orchestrator::new(config.orchestrator.clone(), Some(Arc::clone(&store))),
-        ide_workspace: data_dir.join("ide"),
+        ide_workspace: lm_swarm_daemon::ide::fs::IdeWorkspace::new(data_dir.join("ide")),
         ide_snapshots: Arc::new(lm_swarm_daemon::ide::patch::IdeSnapshotStore::new()),
         ide_allow_remote: false,
         terminals: Arc::new(lm_swarm_daemon::ide::terminal::TerminalSessionRegistry::new()),

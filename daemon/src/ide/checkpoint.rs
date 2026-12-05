@@ -49,14 +49,16 @@ pub fn router() -> Router<GatewayState> {
 }
 
 async fn diff_turn(State(state): State<GatewayState>, Path(turn_id): Path<String>) -> impl IntoResponse {
-    match diff(&state.ide_workspace, &turn_id) {
+    let root = state.ide_workspace.root();
+    match diff(&root, &turn_id) {
         Ok(body) => Json(body).into_response(),
         Err(message) => api_error(StatusCode::BAD_REQUEST, message).into_response(),
     }
 }
 
 async fn revert_turn(State(state): State<GatewayState>, Path(turn_id): Path<String>) -> impl IntoResponse {
-    match revert(&state.ide_workspace, &turn_id) {
+    let root = state.ide_workspace.root();
+    match revert(&root, &turn_id) {
         Ok(message) => Json(serde_json::json!({"ok": true, "message": message})).into_response(),
         Err(message) => api_error(StatusCode::BAD_REQUEST, message).into_response(),
     }

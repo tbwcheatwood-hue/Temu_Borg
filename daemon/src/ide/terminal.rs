@@ -969,7 +969,7 @@ async fn create_session_handler(
 ) -> Response {
     let req = body.map(|b| b.0).unwrap_or_default();
     let mut policy = state.tools.sandbox_policy();
-    policy.root = state.ide_workspace.clone();
+    policy.root = state.ide_workspace.root();
     let node_id = state.swarm.identity().to_hex();
     let registry = Arc::clone(&state.terminals);
     let res = tokio::task::spawn_blocking(move || registry.create_session(node_id, &policy, req)).await;
@@ -1087,7 +1087,7 @@ async fn terminal_ws(
     let registry = Arc::clone(&state.terminals);
     let node_id = state.swarm.identity().to_hex();
     let mut policy = state.tools.sandbox_policy();
-    policy.root = state.ide_workspace.clone();
+    policy.root = state.ide_workspace.root();
 
     ws.on_upgrade(move |mut socket| async move {
         if auth.enabled {
