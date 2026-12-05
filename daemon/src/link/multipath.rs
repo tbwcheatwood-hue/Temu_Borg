@@ -57,6 +57,8 @@ pub struct PeerEndpoint {
     pub network_type: NetworkType,
     pub source: DiscoverySource,
     pub trust: EndpointTrust,
+    /// Original hostname when this endpoint was learned from MagicDNS or another name.
+    pub host_label: Option<String>,
     pub metrics: LinkMetrics,
     pub tracker: EndpointQualityTracker,
     pub last_seen: Instant,
@@ -89,6 +91,7 @@ impl PeerEndpoint {
             network_type,
             source,
             trust,
+            host_label: None,
             metrics: LinkMetrics::default(),
             tracker: EndpointQualityTracker::new(),
             last_seen: now,

@@ -16,10 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
-use tracing::{debug, warn};
-
-/// How many consecutive heartbeat failures before a peer becomes `Unavailable`.
-const UNAVAILABLE_AFTER_FAILURES: u32 = 3;
+use tracing::debug;
 
 fn default_link_probe_interval_secs() -> u64 {
     60
@@ -85,6 +82,7 @@ impl HeartbeatMonitor {
                 n.node_id != self.swarm.identity()
                     && n.api_port != 0
                     && !n.suspended
+                    && n.connection_state != ConnectionState::Reconnecting
                     && n.trust != crate::identity::TrustState::Revoked
             })
             .collect();
@@ -125,6 +123,69 @@ impl HeartbeatMonitor {
             }
         }
     }
+
+    /// Probe reconnecting peers on their own backoff, across every stored address.
+    pub async fn run_reconnect(self: Arc<Self>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+        let mut tick_timer = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                biased;
+                result = shutdown.changed() => {
+                    if result.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = tick_timer.tick() => self.reconnect_due().await,
+            }
+        }
+    }
+
+    async fn reconnect_due(&self) {
+        let due = self.swarm.due_reconnects();
+        for node_id in due {
+            self.resolve_saved_hosts(node_id).await;
+            let Some(peer) = self.swarm.node_info(&node_id) else {
+                self.swarm.clear_reconnect(node_id);
+                continue;
+            };
+            if peer.node_id == self.swarm.identity() || peer.suspended || peer.trust == crate::identity::TrustState::Revoked
+            {
+                continue;
+            }
+            match probe_peer_with_config(self.swarm.as_ref(), self.node_client.as_ref(), &peer, &self.config).await {
+                ProbeResult::Ok => {}
+                ProbeResult::Rejected => {}
+                ProbeResult::Failed => self.swarm.bump_reconnect(node_id),
+            }
+        }
+    }
+
+    async fn resolve_saved_hosts(&self, node_id: NodeId) {
+        let Some(peer) = self.swarm.node_info(&node_id) else {
+            return;
+        };
+        let labels: Vec<(String, u16)> = peer
+            .endpoints
+            .iter()
+            .filter_map(|ep| ep.host_label.clone().map(|host| (host, ep.api_port)))
+            .collect();
+        for (host, port) in labels {
+            let looked_up = tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::net::lookup_host((host.as_str(), port)),
+            )
+            .await;
+            let Ok(Ok(addrs)) = looked_up else {
+                continue;
+            };
+            for addr in addrs {
+                if addr.ip().is_unspecified() || addr.ip().is_multicast() {
+                    continue;
+                }
+                self.swarm.note_resolved_endpoint(node_id, addr.ip(), addr.port(), &host);
+            }
+        }
+    }
 }
 
 /// One reachability check, shared by the heartbeat loop and the operator reconnect controls.
@@ -156,10 +217,15 @@ pub(crate) async fn probe_peer_with_config(
     let routable = SwarmControl::is_routable_trust(peer.trust);
 
     // Collect verified endpoints (or fallback to primary address).
+    let probe_all = peer.connection_state == ConnectionState::Reconnecting;
     let mut verified_endpoints: Vec<PeerEndpoint> = peer
         .endpoints
         .iter()
-        .filter(|ep| ep.trust == EndpointTrust::Verified && ep.api_port != 0 && !ep.address.is_unspecified())
+        .filter(|ep| {
+            ep.api_port != 0
+                && !ep.address.is_unspecified()
+                && (probe_all || ep.trust == EndpointTrust::Verified)
+        })
         .cloned()
         .collect();
     if verified_endpoints.is_empty() && !peer.address.is_unspecified() {
@@ -427,24 +493,7 @@ fn mark_rejected(swarm: &SwarmControl, node_id: NodeId, message: &str) {
 }
 
 fn mark_down(swarm: &SwarmControl, node_id: NodeId, message: &str) {
-    let was_connected = swarm.connection_state(&node_id) == Some(ConnectionState::Connected);
-    swarm.record_failure(node_id);
-    swarm.set_last_error(node_id, message);
-    let fails = swarm
-        .node_info(&node_id)
-        .map(|n| n.consecutive_failures)
-        .unwrap_or(UNAVAILABLE_AFTER_FAILURES);
-    let state = if fails >= UNAVAILABLE_AFTER_FAILURES {
-        ConnectionState::Unavailable
-    } else if was_connected && fails == 1 {
-        // Keep an active swarm peer connected through a single transient probe miss;
-        // PeerAvailability::TemporarilyUnreachable communicates the glitch.
-        ConnectionState::Connected
-    } else {
-        ConnectionState::Disconnected
-    };
-    swarm.set_connection_state(node_id, state);
-    warn!(node = %node_id, failures = fails, "heartbeat failed");
+    swarm.note_probe_failure(node_id, message);
 }
 
 #[cfg(test)]

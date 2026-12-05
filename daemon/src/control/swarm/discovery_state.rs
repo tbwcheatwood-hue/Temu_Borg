@@ -40,7 +40,7 @@ impl SwarmControl {
                 for s in saved {
                     let sa = SocketAddr::new(s.address, s.api_port);
                     if sa != pinned_sa {
-                        endpoints.push(PeerEndpoint::new(
+                        let mut extra = PeerEndpoint::new(
                             s.address,
                             s.api_port,
                             s.inference_port,
@@ -53,7 +53,9 @@ impl SwarmControl {
                             } else {
                                 EndpointTrust::Candidate
                             },
-                        ));
+                        );
+                        extra.host_label = s.host_label;
+                        endpoints.push(extra);
                     }
                 }
             }
@@ -92,7 +94,7 @@ impl SwarmControl {
                 consecutive_failures: 0,
                 quarantined_until: None,
                 pending_address: None,
-                connection_state: ConnectionState::Disconnected,
+                connection_state: ConnectionState::Reconnecting,
                 suspended: false,
                 hostname: String::new(),
                 cpu_cores: None,
@@ -122,6 +124,169 @@ impl SwarmControl {
                 circuit_open: false,
                 mcp_tools: Vec::new(),
             });
+        }
+        let armed: Vec<NodeId> = nodes
+            .iter()
+            .filter(|(id, node)| {
+                **id != self.identity && node.connection_state == ConnectionState::Reconnecting
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        drop(nodes);
+        for id in armed {
+            self.arm_reconnect(id);
+        }
+    }
+
+    /// Reload discovered peers that were never pinned so a reboot does not drop them.
+    pub(super) fn restore_known_peers(&self) {
+        let peers = match self.store.persisted_peers() {
+            Ok(peers) => peers,
+            Err(e) => {
+                warn!(error = %e, "could not load persisted peers");
+                return;
+            }
+        };
+        let mut armed = Vec::new();
+        {
+            let mut nodes = self.nodes.write().unwrap();
+            for peer in peers {
+                if peer.node_id == self.identity || nodes.contains_key(&peer.node_id) {
+                    continue;
+                }
+                let saved = self.store.peer_endpoints(&peer.node_id).unwrap_or_default();
+                let mut endpoints = Vec::new();
+                for item in saved {
+                    let mut ep = PeerEndpoint::new(
+                        item.address,
+                        item.api_port,
+                        item.inference_port,
+                        item.rpc_port,
+                        item.interface_name,
+                        item.network_type,
+                        DiscoverySource::Manual,
+                        if item.verified {
+                            EndpointTrust::Verified
+                        } else {
+                            EndpointTrust::Candidate
+                        },
+                    );
+                    ep.host_label = item.host_label;
+                    endpoints.push(ep);
+                }
+                if endpoints.is_empty()
+                    && let (Some(address), Some(api_port)) = (peer.address, peer.api_port)
+                {
+                    endpoints.push(PeerEndpoint::new(
+                        address,
+                        api_port,
+                        peer.inference_port,
+                        0,
+                        None,
+                        NetworkType::Unknown,
+                        DiscoverySource::Manual,
+                        EndpointTrust::Candidate,
+                    ));
+                }
+                if endpoints.is_empty() {
+                    continue;
+                }
+                let primary = endpoints[0].socket_addr();
+                let persisted_roles = self.store.node_roles(&peer.node_id).unwrap_or_default();
+                let persisted_settings = self.store.get_node_settings(&peer.node_id).unwrap_or_default();
+                let draining = persisted_settings.draining;
+                let tailscale_ip = endpoints
+                    .iter()
+                    .find(|ep| crate::discovery::is_tailscale_ip(ep.address))
+                    .map(|ep| ep.address.to_string());
+                nodes.insert(
+                    peer.node_id,
+                    NodeInfo {
+                        node_id: peer.node_id,
+                        name: peer.name,
+                        address: primary.ip(),
+                        api_port: primary.port(),
+                        os: "unknown".into(),
+                        arch: "unknown".into(),
+                        trust: peer.trust,
+                        online: false,
+                        last_seen: Instant::now(),
+                        last_heartbeat: Instant::now(),
+                        hardware: None,
+                        link: None,
+                        rpc_port: 0,
+                        inference_port: if peer.inference_port == 0 {
+                            endpoints[0].inference_port
+                        } else {
+                            peer.inference_port
+                        },
+                        roles: persisted_roles,
+                        health_score: 0.5,
+                        consecutive_failures: 0,
+                        quarantined_until: None,
+                        pending_address: None,
+                        connection_state: ConnectionState::Reconnecting,
+                        suspended: false,
+                        hostname: String::new(),
+                        cpu_cores: None,
+                        last_seen_unix: peer.last_seen,
+                        last_heartbeat_unix: 0,
+                        last_error: String::new(),
+                        endpoints,
+                        active_endpoint: Some(primary),
+                        pinned_endpoint: None,
+                        last_route_switch: None,
+                        availability: if draining {
+                            PeerAvailability::NotAcceptingWorkloads
+                        } else {
+                            PeerAvailability::TemporarilyUnreachable
+                        },
+                        accepting_workloads: !draining,
+                        tailscale_ip,
+                        tailscale_path: None,
+                        tailscale_rtt_ms: None,
+                        pinned_models: persisted_settings.pinned_models,
+                        lock_loaded_model: persisted_settings.lock_loaded_model,
+                        draining,
+                        mcp_allowlist: persisted_settings.mcp_allowlist,
+                        mcp_denylist: persisted_settings.mcp_denylist,
+                        max_concurrency: persisted_settings.max_concurrency,
+                        last_model_swap: None,
+                        circuit_open: false,
+                        mcp_tools: Vec::new(),
+                    },
+                );
+                armed.push(peer.node_id);
+            }
+        }
+        for id in armed {
+            self.arm_reconnect(id);
+        }
+    }
+
+    fn persist_seen_peer(&self, peer: &PeerInfo, trust: TrustState) {
+        if trust == TrustState::Revoked || peer.api_port == 0 || peer.address.is_unspecified() {
+            return;
+        }
+        if let Err(e) = self.store.remember_peer(&peer.node_id, &peer.name, trust) {
+            warn!(error = %e, "failed to persist discovered peer");
+        }
+        let verified = Self::is_routable_trust(trust);
+        if let Err(e) = self.store.upsert_peer_endpoint(
+            &peer.node_id,
+            peer.address,
+            peer.api_port,
+            peer.inference_port,
+            peer.rpc_port,
+            peer.interface.as_deref(),
+            peer.network_type,
+            verified,
+            None,
+        ) {
+            warn!(error = %e, "failed to persist peer endpoint");
+        }
+        if verified {
+            self.persist_pin(peer.node_id, peer.address, peer.api_port, peer.inference_port);
         }
     }
 
@@ -154,7 +319,7 @@ impl SwarmControl {
                 None
             }
             DiscoveryEvent::PeerLost(node_id) => {
-                let mark_offline = {
+                let (mark_offline, start_reconnect) = {
                     let mut nodes = self.nodes.write().unwrap();
                     if let Some(n) = nodes.get_mut(&node_id) {
                         let recent_hb = n.last_heartbeat_unix > 0
@@ -165,21 +330,25 @@ impl SwarmControl {
                                 node = %node_id,
                                 "discovery beacon timed out while TCP heartbeat remains healthy; keeping peer active"
                             );
-                            false
+                            (false, false)
                         } else {
                             n.online = false;
-                            if !n.suspended {
-                                n.connection_state = ConnectionState::Unavailable;
-                                n.availability = PeerAvailability::Unavailable;
+                            let reconnect = !n.suspended;
+                            if reconnect {
+                                n.connection_state = ConnectionState::Reconnecting;
+                                n.availability = PeerAvailability::TemporarilyUnreachable;
                                 n.last_error = "no discovery beacon before the peer timeout".into();
                             }
-                            warn!(node = %node_id, "peer marked unavailable (discovery timeout)");
-                            true
+                            warn!(node = %node_id, "peer lost; reconnecting on saved addresses");
+                            (true, reconnect)
                         }
                     } else {
-                        false
+                        (false, false)
                     }
                 };
+                if start_reconnect {
+                    self.arm_reconnect(node_id);
+                }
                 if mark_offline && let Err(e) = self.store.set_node_offline(&node_id) {
                     warn!(error = %e, "failed to mark peer offline in store");
                 }
@@ -211,7 +380,7 @@ impl SwarmControl {
             ep.metrics = ep.tracker.metrics();
         }
         if n.active_endpoint == Some(addr) {
-            self.recompute_route_locked(n, RoutePreference::Balanced);
+            self.recompute_route_locked(n, RoutePreference::LowLatency);
         }
         n.availability = Self::compute_availability(n);
     }
@@ -282,10 +451,12 @@ impl SwarmControl {
                         "recorded candidate endpoint for trusted peer without moving pinned primary"
                     );
                 } else {
-                    self.recompute_route_locked(current, RoutePreference::Balanced);
+                    self.recompute_route_locked(current, RoutePreference::LowLatency);
                     current.availability = Self::compute_availability(current);
                 }
             }
+            drop(nodes);
+            self.persist_seen_peer(&peer, trust);
             return None;
         }
 
@@ -446,19 +617,7 @@ impl SwarmControl {
             .collect();
         self.registry.write().unwrap().replace_node_models(peer.node_id, entries);
 
-        if Self::is_routable_trust(trust) {
-            self.persist_pin(peer.node_id, peer.address, peer.api_port, peer.inference_port);
-            let _ = self.store.upsert_peer_endpoint(
-                &peer.node_id,
-                peer.address,
-                peer.api_port,
-                peer.inference_port,
-                peer.rpc_port,
-                peer.interface.as_deref(),
-                peer.network_type,
-                true,
-            );
-        }
+        self.persist_seen_peer(&peer, trust);
         address_changed.then_some((peer.node_id, observed_sa))
     }
 
@@ -576,7 +735,9 @@ impl SwarmControl {
         match n.connection_state {
             ConnectionState::Unknown | ConnectionState::Connecting => PeerAvailability::Unknown,
             ConnectionState::Unavailable => PeerAvailability::Unavailable,
-            ConnectionState::Disconnected => PeerAvailability::TemporarilyUnreachable,
+            ConnectionState::Reconnecting | ConnectionState::Disconnected => {
+                PeerAvailability::TemporarilyUnreachable
+            }
             ConnectionState::Connected => {
                 if n.consecutive_failures > 0 {
                     return PeerAvailability::TemporarilyUnreachable;
@@ -664,9 +825,10 @@ impl SwarmControl {
             accepted.2,
             0,
             None,
-            NetworkType::Unknown,
-            true,
-        );
+                NetworkType::Unknown,
+                true,
+                None,
+            );
         true
     }
 
@@ -752,7 +914,7 @@ impl SwarmControl {
             if node.pinned_endpoint.is_none() {
                 node.pinned_endpoint = Some(sa);
             }
-            self.recompute_route_locked(node, RoutePreference::Balanced);
+            self.recompute_route_locked(node, RoutePreference::LowLatency);
             node.availability = Self::compute_availability(node);
             true
         };
@@ -766,6 +928,7 @@ impl SwarmControl {
                 iface.as_deref(),
                 net_type,
                 true,
+                None,
             );
         }
         updated
@@ -803,7 +966,7 @@ impl SwarmControl {
                     ep.record_backoff(now);
                 }
             }
-            self.recompute_route_locked(node, RoutePreference::Balanced);
+            self.recompute_route_locked(node, RoutePreference::LowLatency);
             node.availability = Self::compute_availability(node);
             node.hardware.clone().map(|hw| (hw, node.link.clone()))
         };
@@ -835,7 +998,7 @@ impl SwarmControl {
             if node.active_endpoint == Some(endpoint) || node.active_endpoint.is_none() {
                 node.link = Some(result);
             }
-            self.recompute_route_locked(node, RoutePreference::Balanced);
+            self.recompute_route_locked(node, RoutePreference::LowLatency);
             node.availability = Self::compute_availability(node);
             node.hardware.clone().map(|hw| (hw, node.link.clone()))
         };

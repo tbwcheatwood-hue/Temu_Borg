@@ -3,7 +3,10 @@
 
 mod discovery_state;
 mod peer_lifecycle;
+mod reconnect;
 pub mod types;
+
+pub use reconnect::{reconnect_base_ms, reconnect_delay};
 
 #[cfg(test)]
 mod tests;
@@ -43,6 +46,8 @@ pub struct SwarmControl {
     pub(super) route_policy: RouteSelectionPolicy,
     pub(super) subnet_filter: SubnetFilter,
     pub(super) diagnostics: Arc<RwLock<DiscoveryDiagnostics>>,
+    /// Per-peer backoff for peers in `ConnectionState::Reconnecting`.
+    reconnect: Mutex<HashMap<NodeId, reconnect::ReconnectSlot>>,
 }
 
 impl SwarmControl {
@@ -79,8 +84,10 @@ impl SwarmControl {
             route_policy,
             subnet_filter,
             diagnostics: Arc::new(RwLock::new(DiscoveryDiagnostics::default())),
+            reconnect: Mutex::new(HashMap::new()),
         };
         control.restore_pins();
+        control.restore_known_peers();
         control
     }
 

@@ -79,6 +79,7 @@ CREATE TABLE IF NOT EXISTS peer_endpoints (
     network_type   TEXT NOT NULL DEFAULT 'unknown',
     verified       INTEGER NOT NULL DEFAULT 0,
     last_seen      INTEGER NOT NULL,
+    host_label     TEXT,
     PRIMARY KEY (node_id, address, api_port)
 );
 

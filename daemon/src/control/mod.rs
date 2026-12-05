@@ -7,5 +7,5 @@ pub mod vram_broker;
 pub mod heartbeat_monitor;
 
 pub use scheduler::SchedulingEngine;
-pub use swarm::{ConnectionState, NodeInfo, PeerAvailability, SwarmControl};
+pub use swarm::{reconnect_base_ms, reconnect_delay, ConnectionState, NodeInfo, PeerAvailability, SwarmControl};
 pub use vram_broker::VramBroker;

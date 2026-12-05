@@ -35,7 +35,7 @@ pub use registry::{ModelCapabilities, ModelEntry, ModelRegistry, Quantization};
 pub use hardware::traits::{GpuInfo, GpuVendor, HardwareAdapter, HardwareSnapshot, LinkClass, LinkSample, TelemetrySample};
 
 use crate::control::swarm_broker::NodeClient;
-use crate::control::{PeerAvailability, SchedulingEngine, SwarmControl, VramBroker};
+use crate::control::{SchedulingEngine, SwarmControl, VramBroker};
 use crate::data::routing::Router as DataRouter;
 use crate::data::streaming::ProxyClient;
 use crate::data::{app, GatewayState};
@@ -472,7 +472,12 @@ pub async fn run(config: Config) -> Result<()> {
         let swarm_manual = Arc::clone(&swarm);
         let refresh = Duration::from_secs(config.discovery.peer_timeout_secs.max(15));
         let mut manual_shutdown = shutdown_rx.clone();
-        let manual_client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().ok();
+        let manual_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .tcp_keepalive(Duration::from_secs(15))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .ok();
         let manual_filter = subnet_filter.clone();
         background.push(tokio::spawn(async move {
             loop {
@@ -540,6 +545,11 @@ pub async fn run(config: Config) -> Result<()> {
     background.push(tokio::spawn(async move {
         hb_monitor_clone.run(hb_shutdown).await;
     }));
+    let reconnect_monitor = Arc::clone(&hb_monitor);
+    let reconnect_shutdown = shutdown_rx.clone();
+    background.push(tokio::spawn(async move {
+        reconnect_monitor.run_reconnect(reconnect_shutdown).await;
+    }));
 
     // --- Telemetry loop: hardware sample for this node ---
     let hw = Arc::clone(&hardware);
@@ -566,9 +576,15 @@ pub async fn run(config: Config) -> Result<()> {
                         if peer.node_id == node_id {
                             continue;
                         }
+                        let struck = peer.consecutive_failures >= 3
+                            || matches!(
+                                peer.connection_state,
+                                crate::control::ConnectionState::Reconnecting
+                                    | crate::control::ConnectionState::Unavailable
+                            );
                         orchestrator_hw.observe_peer_network(
                             &peer.node_id.to_hex(),
-                            peer.availability == PeerAvailability::Unavailable,
+                            struck,
                             &peer.last_error,
                         );
                         if peer.suspended
@@ -755,6 +771,9 @@ async fn refresh_manual_peers(
             .ok()
             .flatten();
             if let Some((id, probe_addr)) = probe {
+                if let crate::config::PeerAddress::HostPort { host, .. } = peer_addr {
+                    swarm.annotate_endpoint_host(id, probe_addr.ip(), probe_addr.port(), host);
+                }
                 spawn_probe(Arc::clone(&swarm), id, probe_addr, probe_timeout);
             }
             break;

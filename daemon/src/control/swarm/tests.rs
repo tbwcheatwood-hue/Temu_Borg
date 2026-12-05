@@ -217,6 +217,50 @@ use std::time::Instant;
     }
 
     #[test]
+    fn an_untrusted_peer_is_reloaded_after_restart() {
+        let c = test_control();
+        let id = NodeId::from_bytes([4u8; 32]);
+        let mut seen = peer(4);
+        seen.address = "10.1.1.4".parse().unwrap();
+        c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(seen));
+        let mut tailscale = peer(4);
+        tailscale.sig = "sig-4-ts".into();
+        tailscale.address = "100.64.0.4".parse().unwrap();
+        tailscale.network_type = NetworkType::Virtual;
+        c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(tailscale));
+        let c2 = SwarmControl::new(
+            Config::default(),
+            NodeId::from_bytes([1u8; 32]),
+            Arc::new(SchedulingEngine::new()),
+            Arc::new(VramBroker::new(Default::default())),
+            Arc::clone(&c.store()),
+            Arc::new(RwLock::new(ModelRegistry::new())),
+        );
+        let info = c2.node_info(&id).unwrap();
+        assert_eq!(info.trust, TrustState::Unknown);
+        assert_eq!(info.connection_state, ConnectionState::Reconnecting);
+        assert!(info.endpoints.len() >= 2, "saved LAN and Tailscale addresses");
+        assert!(c2.reconnect_attempt(&id).is_some());
+    }
+
+    #[test]
+    fn probe_misses_stay_connected_until_the_third() {
+        let c = test_control();
+        let id = NodeId::from_bytes([2u8; 32]);
+        c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(peer(2)));
+        c.set_connection_state(id, ConnectionState::Connected);
+        c.note_probe_failure(id, "miss");
+        assert_eq!(c.connection_state(&id), Some(ConnectionState::Connected));
+        c.note_probe_failure(id, "miss");
+        assert_eq!(c.connection_state(&id), Some(ConnectionState::Connected));
+        assert!(c.node_info(&id).unwrap().consecutive_failures < 3);
+        c.note_probe_failure(id, "miss");
+        assert_eq!(c.connection_state(&id), Some(ConnectionState::Reconnecting));
+        assert!(c.node_info(&id).is_some());
+        assert!(c.schedulable_nodes().iter().all(|n| n.node_id != id));
+    }
+
+    #[test]
     fn an_untrusted_peer_can_still_change_address() {
         let c = test_control();
         let id = NodeId::from_bytes([2u8; 32]);
@@ -255,7 +299,7 @@ use std::time::Instant;
         c.handle_discovery_event(DiscoveryEvent::PeerLost(id));
         let info = c.node_info(&id).unwrap();
         assert!(!info.online);
-        assert_eq!(info.connection_state, ConnectionState::Unavailable);
+        assert_eq!(info.connection_state, ConnectionState::Reconnecting);
         assert!(!info.last_error.is_empty());
         assert!(c.schedulable_nodes().is_empty());
     }

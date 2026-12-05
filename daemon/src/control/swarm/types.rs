@@ -120,6 +120,8 @@ pub enum ConnectionState {
     Unknown,
     Connecting,
     Connected,
+    /// The peer stays in the registry and is probed again on a backoff schedule.
+    Reconnecting,
     Disconnected,
     Unavailable,
 }

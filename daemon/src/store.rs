@@ -35,6 +35,19 @@ pub struct StoredEndpoint {
     pub network_type: crate::discovery::interfaces::NetworkType,
     pub verified: bool,
     pub last_seen: i64,
+    pub host_label: Option<String>,
+}
+
+/// A non-revoked peer reloaded after a restart, with every stored address.
+#[derive(Debug, Clone)]
+pub struct PersistedPeer {
+    pub node_id: NodeId,
+    pub name: String,
+    pub trust: TrustState,
+    pub address: Option<std::net::IpAddr>,
+    pub api_port: Option<u16>,
+    pub inference_port: u16,
+    pub last_seen: i64,
 }
 
 /// Per-node operator settings persisted across restarts.
@@ -195,6 +208,17 @@ fn ensure_node_columns(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn ensure_endpoint_columns(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(peer_endpoints)")?;
+    let names: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if !names.iter().any(|name| name == "host_label") {
+        conn.execute("ALTER TABLE peer_endpoints ADD COLUMN host_label TEXT", [])?;
+    }
+    Ok(())
+}
+
 /// Wrapper around a synchronous SQLite connection for use from async tasks.
 pub struct Store {
     conn: Mutex<Connection>,
@@ -216,6 +240,7 @@ impl Store {
         conn.execute_batch(include_str!("schema.sql"))
             .context("applying schema")?;
         ensure_node_columns(&conn).context("extending node table")?;
+        ensure_endpoint_columns(&conn).context("extending peer endpoint table")?;
         apply_migrations(&mut conn, MIGRATIONS).context("applying schema migrations")?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -264,6 +289,19 @@ impl Store {
                 trust as i32,
                 Utc::now().timestamp()
             ],
+        )?;
+        Ok(())
+    }
+
+    /// Insert a peer or refresh its name, trust, and last_seen without wiping os/arch.
+    pub fn remember_peer(&self, id: &NodeId, name: &str, trust: TrustState) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO nodes (node_id, name, os, arch, trust, last_seen)
+             VALUES (?1, ?2, 'unknown', 'unknown', ?3, ?4)
+             ON CONFLICT(node_id) DO UPDATE SET
+               name=excluded.name, trust=excluded.trust, last_seen=excluded.last_seen",
+            params![id.to_hex(), name, trust as i32, Utc::now().timestamp()],
         )?;
         Ok(())
     }
@@ -326,20 +364,22 @@ impl Store {
         interface_name: Option<&str>,
         network_type: crate::discovery::interfaces::NetworkType,
         verified: bool,
+        host_label: Option<&str>,
     ) -> Result<()> {
         let conn = self.conn();
         conn.execute(
             "INSERT INTO peer_endpoints (
                  node_id, address, api_port, inference_port, rpc_port,
-                 interface_name, network_type, verified, last_seen
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 interface_name, network_type, verified, last_seen, host_label
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(node_id, address, api_port) DO UPDATE SET
                  inference_port = excluded.inference_port,
                  rpc_port = excluded.rpc_port,
                  interface_name = COALESCE(excluded.interface_name, peer_endpoints.interface_name),
                  network_type = excluded.network_type,
                  verified = MAX(peer_endpoints.verified, excluded.verified),
-                 last_seen = excluded.last_seen",
+                 last_seen = excluded.last_seen,
+                 host_label = COALESCE(excluded.host_label, peer_endpoints.host_label)",
             params![
                 node_id.to_hex(),
                 address.to_string(),
@@ -350,6 +390,7 @@ impl Store {
                 network_type.to_string(),
                 if verified { 1i64 } else { 0i64 },
                 Utc::now().timestamp(),
+                host_label,
             ],
         )?;
         Ok(())
@@ -382,7 +423,7 @@ impl Store {
         use crate::discovery::interfaces::NetworkType;
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT address, api_port, inference_port, rpc_port, interface_name, network_type, verified, last_seen
+            "SELECT address, api_port, inference_port, rpc_port, interface_name, network_type, verified, last_seen, host_label
              FROM peer_endpoints WHERE node_id=?1 ORDER BY verified DESC, last_seen DESC",
         )?;
         let rows = stmt.query_map(params![node_id.to_hex()], |r| {
@@ -395,11 +436,12 @@ impl Store {
                 r.get::<_, String>(5)?,
                 r.get::<_, i64>(6)?,
                 r.get::<_, i64>(7)?,
+                r.get::<_, Option<String>>(8)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (addr_str, api_port, inf_port, rpc_port, iface, net_str, verified, last_seen) = row?;
+            let (addr_str, api_port, inf_port, rpc_port, iface, net_str, verified, last_seen, host_label) = row?;
             let Ok(address) = addr_str.parse() else { continue };
             let Ok(api_port) = u16::try_from(api_port) else { continue };
             if api_port == 0 {
@@ -424,6 +466,63 @@ impl Store {
                 interface_name: iface,
                 network_type,
                 verified: verified != 0,
+                last_seen,
+                host_label,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn set_endpoint_host_label(
+        &self,
+        node_id: &NodeId,
+        address: std::net::IpAddr,
+        api_port: u16,
+        host_label: &str,
+    ) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE peer_endpoints SET host_label=?4 WHERE node_id=?1 AND address=?2 AND api_port=?3",
+            params![node_id.to_hex(), address.to_string(), api_port as i64, host_label],
+        )?;
+        Ok(())
+    }
+
+    /// Every non-revoked peer, including discovered peers that were never pinned.
+    pub fn persisted_peers(&self) -> Result<Vec<PersistedPeer>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT node_id, name, trust, address, api_port, inference_port, last_seen
+             FROM nodes
+             WHERE trust != 3",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i32>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (hex, name, raw, address, api_port, inference_port, last_seen) = row?;
+            let (Ok(id), Some(trust)) = (NodeId::try_from(hex.as_str()), TrustState::from_i32(raw)) else {
+                continue;
+            };
+            let address = address.and_then(|text| text.parse().ok());
+            let api_port = api_port.and_then(|port| u16::try_from(port).ok()).filter(|port| *port != 0);
+            let inference_port = inference_port.and_then(|port| u16::try_from(port).ok()).unwrap_or(0);
+            out.push(PersistedPeer {
+                node_id: id,
+                name,
+                trust,
+                address,
+                api_port,
+                inference_port,
                 last_seen,
             });
         }
@@ -1202,6 +1301,7 @@ mod tests {
                 Some("eth0"),
                 NetworkType::Ethernet,
                 true,
+                Some("peer.tailnet.ts.net"),
             )
             .unwrap();
         store
@@ -1214,12 +1314,14 @@ mod tests {
                 Some("wlan0"),
                 NetworkType::Wifi,
                 false,
+                None,
             )
             .unwrap();
         let eps = store.peer_endpoints(&id).unwrap();
         assert_eq!(eps.len(), 2);
         assert!(eps[0].verified);
         assert_eq!(eps[0].network_type, NetworkType::Ethernet);
+        assert_eq!(eps[0].host_label.as_deref(), Some("peer.tailnet.ts.net"));
         store
             .remove_peer_endpoint(&id, "192.168.1.9".parse().unwrap(), 8080)
             .unwrap();

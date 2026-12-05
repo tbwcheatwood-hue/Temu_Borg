@@ -304,7 +304,7 @@ async fn two_nodes_discover_sync_route_and_reconnect_without_duplicates() {
         probe_peer(a.state.swarm.as_ref(), a.state.node_client.as_ref(), &peer).await;
     }
     let down = a.state.swarm.node_info(&b_ident.id()).unwrap();
-    assert_eq!(down.connection_state, crate::control::ConnectionState::Unavailable);
+    assert_eq!(down.connection_state, crate::control::ConnectionState::Reconnecting);
     assert!(!a.state.swarm.execution_ready(&b_ident.id()));
 
     let b2 = serve_node(b_ident.clone(), Arc::clone(&b_store), b_dir, completion.port(), vec!["peer-model".into()], true).await;

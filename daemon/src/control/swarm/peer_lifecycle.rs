@@ -311,6 +311,7 @@ impl SwarmControl {
                         None,
                         NetworkType::Unknown,
                         true,
+                        None,
                     );
                 }
             }
@@ -318,6 +319,31 @@ impl SwarmControl {
             warn!(error = %e, "failed to clear pinned peer address");
         }
         info!(node = %node_id, trust = ?trust, "peer trust updated");
+    }
+
+    /// Count a missed probe. One or two misses keep a connected peer healthy.
+    /// The third moves it to `reconnecting` instead of removing it.
+    pub fn note_probe_failure(&self, node_id: NodeId, message: &str) {
+        let previous = self.connection_state(&node_id);
+        let was_connected = previous == Some(ConnectionState::Connected);
+        let was_reconnecting = previous == Some(ConnectionState::Reconnecting);
+        self.record_failure(node_id);
+        if !message.is_empty() {
+            self.set_last_error(node_id, message);
+        }
+        let fails = self
+            .node_info(&node_id)
+            .map(|n| n.consecutive_failures)
+            .unwrap_or(3);
+        let state = if fails >= 3 || was_reconnecting {
+            ConnectionState::Reconnecting
+        } else if was_connected {
+            ConnectionState::Connected
+        } else {
+            ConnectionState::Connecting
+        };
+        self.set_connection_state(node_id, state);
+        warn!(node = %node_id, failures = fails, "heartbeat failed");
     }
 
     pub fn record_failure(&self, node_id: NodeId) {
@@ -554,8 +580,83 @@ impl SwarmControl {
             n.availability = Self::compute_availability(n);
             n.hardware.clone().map(|hw| (hw, n.link.clone()))
         };
+        match state {
+            ConnectionState::Reconnecting => self.arm_reconnect(node_id),
+            ConnectionState::Connected
+            | ConnectionState::Disconnected
+            | ConnectionState::Unavailable
+            | ConnectionState::Unknown => self.clear_reconnect(node_id),
+            ConnectionState::Connecting => {}
+        }
         if let Some((hw, link)) = publish {
             self.telemetry.publish(hardware_sample(node_id, hw, link.as_ref()));
+        }
+    }
+
+    /// Remember a MagicDNS (or other) hostname on an endpoint that is already stored.
+    pub fn annotate_endpoint_host(&self, node_id: NodeId, address: IpAddr, api_port: u16, host: &str) {
+        {
+            let mut nodes = self.nodes.write().unwrap();
+            if let Some(node) = nodes.get_mut(&node_id)
+                && let Some(ep) = node
+                    .endpoints
+                    .iter_mut()
+                    .find(|ep| ep.address == address && ep.api_port == api_port)
+            {
+                ep.host_label = Some(host.to_string());
+            }
+        }
+        let _ = self.store.set_endpoint_host_label(&node_id, address, api_port, host);
+    }
+
+    /// Record one more resolved address for a peer without creating a second node.
+    pub fn note_resolved_endpoint(&self, node_id: NodeId, address: IpAddr, api_port: u16, host: &str) {
+        if address.is_unspecified() || api_port == 0 {
+            return;
+        }
+        let mut persist = false;
+        {
+            let mut nodes = self.nodes.write().unwrap();
+            let Some(node) = nodes.get_mut(&node_id) else {
+                return;
+            };
+            let sa = SocketAddr::new(address, api_port);
+            if let Some(ep) = node.endpoints.iter_mut().find(|ep| ep.socket_addr() == sa) {
+                if ep.host_label.is_none() {
+                    ep.host_label = Some(host.to_string());
+                    persist = true;
+                }
+            } else {
+                let mut ep = crate::link::PeerEndpoint::new(
+                    address,
+                    api_port,
+                    node.inference_port,
+                    node.rpc_port,
+                    None,
+                    crate::discovery::NetworkType::Unknown,
+                    crate::link::DiscoverySource::Manual,
+                    crate::link::EndpointTrust::Candidate,
+                );
+                ep.host_label = Some(host.to_string());
+                node.endpoints.push(ep);
+                persist = true;
+            }
+        }
+        if persist {
+            let info = self.node_info(&node_id);
+            let inference_port = info.as_ref().map(|n| n.inference_port).unwrap_or(0);
+            let rpc_port = info.as_ref().map(|n| n.rpc_port).unwrap_or(0);
+            let _ = self.store.upsert_peer_endpoint(
+                &node_id,
+                address,
+                api_port,
+                inference_port,
+                rpc_port,
+                None,
+                crate::discovery::NetworkType::Unknown,
+                false,
+                Some(host),
+            );
         }
     }
 
