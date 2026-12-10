@@ -17,6 +17,7 @@ pub enum Builtin {
     DeleteFile,
     RunCommand,
     Qr,
+    MemorySync,
 }
 
 impl Builtin {
@@ -31,6 +32,7 @@ impl Builtin {
             Self::DeleteFile => "delete_file",
             Self::RunCommand => "run_command",
             Self::Qr => "qr_generate",
+            Self::MemorySync => crate::repo_memory::SYNC_TOOL_NAME,
         }
     }
 
@@ -98,6 +100,20 @@ impl Builtin {
                 vec!["qr".into()],
                 15,
                 crate::tools::registry::ToolSafety::LowRisk,
+            ),
+            Self::MemorySync => (
+                "Flush or pull repo memory for a workspace. Writes `.temu-borg/memory.md` (the full ledger any agent can read and edit) and refreshes the managed digest block in `AGENTS.md`. direction is export (SQLite -> files), import (files -> SQLite) or both; workspace defaults to the daemon's active workspace. Returns the exported/imported/updated/conflict counts. Needs operator approval and refuses while the read-only MCP lockdown is engaged.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "workspace": {"type": "string", "description": "Absolute workspace root. Defaults to the active workspace."},
+                        "direction": {"type": "string", "enum": ["export", "import", "both"], "description": "Defaults to both."},
+                        "include_agents_md": {"type": "boolean", "description": "Also rewrite the AGENTS.md digest. Defaults to the workspace setting."}
+                    }
+                }),
+                vec!["memory.write".into()],
+                60,
+                crate::tools::registry::ToolSafety::ModerateRisk,
             ),
         };
         Tool {
@@ -213,6 +229,15 @@ pub async fn run(kind: Builtin, id: &str, args: &Value, policy: &SandboxPolicy) 
             None => Err("argument `cmd` (or `command`) must be a string".into()),
         },
         Builtin::Qr => qr_png(args, policy),
+        // The hub, the lockdown switch and the telemetry sink live on the tool
+        // service, so this tool is executed there and never through the sandbox.
+        Builtin::MemorySync => {
+            return fail(
+                id,
+                name,
+                "memory_sync runs through the tool service, which owns the repo-memory hub",
+            );
+        }
     };
     match result {
         Ok(output) => ToolResult { id: id.into(), name: name.into(), ok: true, output },

@@ -97,7 +97,11 @@ async function requestAt(
   return res;
 }
 
-async function request(path: string, init: RequestInit = {}, auth: AuthKind = "gateway"): Promise<Response> {
+export async function request(
+  path: string,
+  init: RequestInit = {},
+  auth: AuthKind = "gateway",
+): Promise<Response> {
   return requestAt(API_BASE, path, init, auth);
 }
 

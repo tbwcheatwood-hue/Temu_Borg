@@ -192,6 +192,10 @@ async fn spawn_test_node(
         mcp_router.tail_hub(),
     );
     let state = GatewayState {
+        repo_memory: lm_swarm_daemon::repo_memory::hub::RepoMemoryHub::new(
+            Arc::clone(&store),
+            Arc::new(mcp_router.lockdown_handle()),
+        ),
         prefix_cache,
         latency,
         traces: trace_store,

@@ -16,6 +16,7 @@ import { CommandPalette } from "./components/CommandPalette";
 import { QuickOpen } from "./components/QuickOpen";
 import { ToastStack } from "./components/ToastStack";
 import { TraceWaterfallDrawer } from "./components/TraceWaterfallDrawer";
+import { MemoryInspectorDrawer } from "./components/MemoryInspectorDrawer";
 import { AssimilateModal } from "./components/AssimilateModal";
 
 const SIDEBAR_MIN = 15;
@@ -443,6 +444,7 @@ export default function App() {
       </footer>
 
       <TraceWaterfallDrawer />
+      <MemoryInspectorDrawer />
       <AssimilateModal />
       <CommandPalette />
       <QuickOpen />

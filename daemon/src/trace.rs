@@ -23,6 +23,7 @@ pub const SPAN_LLM_DECODE: &str = "llm_decode";
 pub const SPAN_MCP_EXEC: &str = "mcp_exec";
 pub const SPAN_PIPELINE_STAGE: &str = "pipeline_stage";
 pub const SPAN_CRITIC_LOOP: &str = "critic_loop";
+pub const SPAN_MEMORY_SYNC: &str = "memory_sync";
 
 /// Flag byte for a sampled root, as W3C defines it.
 const TRACEPARENT_FLAGS: &str = "01";

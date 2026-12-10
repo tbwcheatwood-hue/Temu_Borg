@@ -478,6 +478,12 @@ impl SwarmToolRouter {
         &self.lockdown
     }
 
+    /// A clone that shares this router's switch, for subsystems outside the
+    /// MCP host (repo-memory sync checks it before writing files).
+    pub fn lockdown_handle(&self) -> crate::mcp::lockdown::McpLockdown {
+        self.lockdown.clone()
+    }
+
     pub fn set_lockdown(&self, engaged: bool) -> bool {
         self.lockdown.set(engaged)
     }
