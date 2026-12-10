@@ -252,6 +252,8 @@ interface WorkspaceState {
   /** W3C trace waterfall drawer: which trace to show, if any. */
   traceDrawer: { open: boolean; traceId: string | null };
   openTrace: (traceId: string) => void;
+  /// Open the drawer with no trace selected, so it can offer recent traces.
+  openTraceDrawer: () => void;
   closeTrace: () => void;
   /** Recent trace ids so the palette can reopen one without a fresh run. */
   recentTraceIds: string[];
@@ -402,6 +404,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     },
     [noteTrace],
   );
+
+  const openTraceDrawer = useCallback(() => {
+    setTraceDrawer((prev) => ({ traceId: prev.traceId, open: true }));
+  }, []);
 
   const closeTrace = useCallback(() => {
     setTraceDrawer((prev) => ({ ...prev, open: false }));
@@ -949,6 +955,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setNodeGridVisible,
       traceDrawer,
       openTrace,
+      openTraceDrawer,
       closeTrace,
       recentTraceIds,
       noteTrace,
@@ -1031,6 +1038,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       nodeGridVisible,
       traceDrawer,
       openTrace,
+      openTraceDrawer,
       closeTrace,
       recentTraceIds,
       noteTrace,
