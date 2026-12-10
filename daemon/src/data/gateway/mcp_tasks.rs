@@ -24,6 +24,9 @@ pub struct CreateTaskRequest {
     pub node_id: Option<String>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// Server-issued single-use grant for a `mutating` / `restricted` tool.
+    #[serde(default)]
+    pub approval_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -66,6 +69,11 @@ pub async fn create_task(
     let id = task_id.clone();
     let args = body.args.clone();
     let timeout_ms = body.timeout_ms;
+    let approval_id = body
+        .approval_id
+        .clone()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty());
     tokio::spawn(async move {
         let started = std::time::Instant::now();
         bg.mcp_tasks.mark_running(&id);
@@ -80,7 +88,14 @@ pub async fn create_task(
         let res = crate::tools::sandbox::TASK_OWNER
             .scope(id.clone(), async {
                 bg.mcp_router
-                    .dispatch(&tool, args, None, None, None, Some(budget.as_millis() as u64))
+                    .dispatch(
+                        &tool,
+                        args,
+                        None,
+                        None,
+                        approval_id,
+                        Some(budget.as_millis() as u64),
+                    )
                     .await
             })
             .await;
