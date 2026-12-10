@@ -41,6 +41,35 @@ use std::time::Instant;
     }
 
     #[test]
+    fn coordinator_role_updates_self_and_lists_conflicting_peers() {
+        let c = test_control();
+        c.register_self("self".into(), "linux".into(), "x86_64".into(), 8080);
+        assert!(c.is_coordinator());
+
+        let p = peer(2);
+        let id = p.node_id;
+        c.handle_discovery_event(DiscoveryEvent::PeerDiscovered(p));
+        c.set_trust(id, TrustState::Trusted);
+        c.set_connection_state(id, ConnectionState::Connected);
+
+        c.set_role(crate::control::role::NodeMode::Worker);
+        assert!(!c.is_coordinator());
+        assert!(!c.node_info(&c.identity()).unwrap().is_coordinator);
+
+        c.set_role(crate::control::role::NodeMode::Coordinator);
+        let status = crate::control::swarm_broker::NodeStatus {
+            node_id: id.to_hex(),
+            is_coordinator: true,
+            ..Default::default()
+        };
+        c.apply_remote_status(id, &status);
+        let peers = c.active_coordinators();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].node_id, id.to_hex());
+        assert!(c.node_info(&c.identity()).unwrap().is_coordinator);
+    }
+
+    #[test]
     fn discovered_peer_is_not_schedulable_until_approved() {
         let c = test_control();
         c.register_self("self".into(), "linux".into(), "x86_64".into(), 8080);

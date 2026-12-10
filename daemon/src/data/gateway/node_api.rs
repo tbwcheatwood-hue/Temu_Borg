@@ -179,6 +179,7 @@ pub(super) async fn node_status_handler(State(state): State<GatewayState>, req: 
         tailscale_ip: info.as_ref().and_then(|node| node.tailscale_ip.clone()),
         roles: info.as_ref().map(|node| node.roles.clone()).unwrap_or_default(),
         mcp_tools: state.mcp_router.local_tools(),
+        is_coordinator: state.swarm.is_coordinator(),
     };
     axum::Json(status).into_response()
 }

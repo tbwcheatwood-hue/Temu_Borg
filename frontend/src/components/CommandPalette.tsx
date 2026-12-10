@@ -1,13 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useCommandPalette, useWorkspace } from "../lib/store";
 import {
+  ApiError,
   assimilateStatus,
   discoverTailscalePeers,
   fsWorkspace,
   getAdminKey,
+  getNodeRole,
+  listMcpUpstreams,
   listNodes,
   listSlowTraces,
+  refreshMcpUpstream,
   releaseAssimilate,
+  setNodeRole,
   testMultiNodeFanout,
   toggleNodeDrain,
   updateNodeSettings,
@@ -17,6 +22,7 @@ import {
 } from "../lib/api";
 import { syncMemories } from "../lib/memoryApi";
 import { memoryErrorMessage } from "../lib/memorySyncHelpers";
+import { describeRoleConflict, nextMode, roleLabel } from "../lib/roleHelpers";
 
 interface PaletteItem {
   id: string;
@@ -145,6 +151,35 @@ export function CommandPalette() {
         keywords: "topology graph mesh map nodes tailscale visual network",
         run: () => {
           setCenterView(centerView === "topology" ? "editor" : "topology");
+        },
+      },
+      {
+        id: "swarm:toggle-role",
+        category: "Swarm",
+        label: "Toggle Coordinator / Worker Mode",
+        hint: "node role",
+        keywords: "role coordinator worker mode toggle promote demote",
+        run: async () => {
+          const role = await getNodeRole();
+          const next = nextMode(role.mode);
+          try {
+            const state = await setNodeRole(next);
+            pushToast({
+              tone: "success",
+              title: `Node mode: ${roleLabel(state.mode)}`,
+              detail: state.persisted ? undefined : "Runtime only; the config file was not updated.",
+            });
+          } catch (e) {
+            if (e instanceof ApiError && e.status === 409) {
+              pushToast({
+                tone: "warning",
+                title: "Role change needs confirmation",
+                detail: `${describeRoleConflict(e.body)} Open the top-bar switch to force.`,
+              });
+              return;
+            }
+            throw e;
+          }
         },
       },
       {
@@ -389,6 +424,30 @@ export function CommandPalette() {
         run: () => focusNodeSettings(node.node_id),
       });
     }
+
+    list.push({
+      id: "mcp:refresh-upstreams",
+      category: "MCP",
+      label: "Refresh External MCP Upstreams",
+      hint: "re-probe every configured upstream",
+      keywords: "mcp upstream external refresh reprobe health",
+      run: async () => {
+        const { upstreams } = await listMcpUpstreams();
+        const enabled = upstreams.filter((u) => u.enabled);
+        const results = await Promise.all(
+          enabled.map((u) =>
+            refreshMcpUpstream(u.name)
+              .then((r) => r.upstream)
+              .catch(() => null),
+          ),
+        );
+        const healthy = results.filter((r) => r?.state === "healthy").length;
+        pushToast({
+          tone: healthy === enabled.length ? "success" : "warning",
+          title: `MCP upstreams refreshed: ${healthy}/${enabled.length} healthy`,
+        });
+      },
+    });
 
     if (assimilateState === "active") {
       list.push({

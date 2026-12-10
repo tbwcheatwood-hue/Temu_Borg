@@ -8,6 +8,7 @@ pub mod catalog;
 pub mod distributed;
 pub mod lockdown;
 pub mod tasks;
+pub mod upstreams;
 
 use crate::mcp::lockdown::{LockdownRejection, McpLockdown};
 use crate::tools::registry::ToolSafety;

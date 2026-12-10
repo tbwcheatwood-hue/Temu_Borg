@@ -135,6 +135,9 @@ pub struct AdvertisedMcpTool {
     pub os: String,
     #[serde(default)]
     pub roles: Vec<String>,
+    /// External MCP upstream that serves this tool, when one does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -444,6 +447,8 @@ pub struct SwarmToolRouter {
     breakers: RwLock<HashMap<String, ServerBreaker>>,
     /// Cached `tools/list` catalogs that honor `ttlMs`. Absent until attached.
     catalog: RwLock<Option<Arc<crate::mcp::catalog::CatalogCache>>>,
+    /// Configured external MCP upstreams. Absent until the daemon attaches it.
+    upstreams: RwLock<Option<Arc<crate::mcp::upstreams::manager::UpstreamManager>>>,
 }
 
 impl SwarmToolRouter {
@@ -462,7 +467,23 @@ impl SwarmToolRouter {
             lockdown: crate::mcp::lockdown::McpLockdown::new(),
             breakers: RwLock::new(HashMap::new()),
             catalog: RwLock::new(None),
+            upstreams: RwLock::new(None),
         }
+    }
+
+    /// Attach the external upstream manager. Without it, no upstream tools
+    /// are advertised and no upstream call can route.
+    pub fn set_upstreams(
+        &self,
+        manager: Arc<crate::mcp::upstreams::manager::UpstreamManager>,
+    ) {
+        *self.upstreams.write().unwrap() = Some(manager);
+    }
+
+    pub fn upstreams(
+        &self,
+    ) -> Option<Arc<crate::mcp::upstreams::manager::UpstreamManager>> {
+        self.upstreams.read().unwrap().clone()
     }
 
     /// Attach the shared catalog cache. Without it, catalogs are not cached.
@@ -603,7 +624,8 @@ impl SwarmToolRouter {
             .map(|n| n.mcp_denylist.clone())
             .unwrap_or_default();
 
-        self.tools
+        let mut out: Vec<AdvertisedMcpTool> = self
+            .tools
             .mcp_tools_metadata()
             .into_iter()
             .filter(|(t, _)| is_tool_allowed(&t.name, &allowlist, &denylist))
@@ -620,9 +642,56 @@ impl SwarmToolRouter {
                     node_name: node_name.clone(),
                     os: os.clone(),
                     roles: roles.clone(),
+                    upstream: None,
                 }
             })
-            .collect()
+            .collect();
+        if let Some(manager) = self.upstreams() {
+            self.drain_upstream_events(&manager);
+            for tool in manager.tools() {
+                if !is_tool_allowed(&tool.name, &allowlist, &denylist) {
+                    continue;
+                }
+                let permission_tier = PermissionTier::parse(&tool.tier)
+                    .unwrap_or(PermissionTier::Restricted);
+                out.push(AdvertisedMcpTool {
+                    name: tool.name,
+                    server: tool.upstream.clone(),
+                    description: tool.description,
+                    input_schema: tool.input_schema,
+                    permission_tier,
+                    node_id: self_id.to_hex(),
+                    node_name: node_name.clone(),
+                    os: os.clone(),
+                    roles: roles.clone(),
+                    upstream: Some(tool.upstream),
+                });
+            }
+        }
+        out
+    }
+
+    /// Publish upstream recovery transitions once, on the next catalog read.
+    fn drain_upstream_events(
+        &self,
+        manager: &crate::mcp::upstreams::manager::UpstreamManager,
+    ) {
+        for event in manager.take_events() {
+            let self_hex = self.swarm.identity().to_hex();
+            self.tail_hub.publish(crate::ide::tail::SwarmTailEvent {
+                seq: 0,
+                timestamp_ms: 0,
+                kind: "upstream_recovery".into(),
+                source_node: event.upstream.clone(),
+                target_node: self_hex.chars().take(8).collect(),
+                target_node_id: Some(self_hex),
+                traffic_type: Some("mcp_upstream".into()),
+                status: "recovered".into(),
+                message: Some(event.message),
+                upstream: Some(event.upstream),
+                ..Default::default()
+            });
+        }
     }
 
     /// Record advertised MCP tools received from a remote peer's status or identity endpoint.
@@ -809,6 +878,41 @@ impl SwarmToolRouter {
             .as_ref()
             .map(|n| n.mcp_denylist.clone())
             .unwrap_or_default();
+
+        // External upstream tools route before the local tool registry: their
+        // names are namespaced, so a built-in can never shadow one.
+        if let Some(manager) = self.upstreams() {
+            if let Some(advert) = manager.tool(&req.tool) {
+                return self
+                    .execute_upstream(
+                        manager,
+                        advert,
+                        req,
+                        trusted_signed_peer,
+                        &allowlist,
+                        &denylist,
+                        started,
+                    )
+                    .await;
+            }
+            if manager.is_denied(&req.tool) {
+                return McpExecuteResult {
+                    ok: false,
+                    status: "denied_by_policy".into(),
+                    exit_code: 403,
+                    output: format!(
+                        "tool '{}' is blocked by its external MCP upstream policy",
+                        req.tool
+                    ),
+                    truncated: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    node_id: self_hex,
+                    tool: req.tool,
+                    permission_tier: PermissionTier::Restricted,
+                    approval_id: None,
+                };
+            }
+        }
 
         let meta = self
             .tools
@@ -1036,6 +1140,193 @@ impl SwarmToolRouter {
         }
     }
 
+    /// Execute one namespaced external upstream tool after the same lockdown,
+    /// allowlist, schema and single-use approval checks as a local tool.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_upstream(
+        &self,
+        manager: Arc<crate::mcp::upstreams::manager::UpstreamManager>,
+        advert: crate::mcp::upstreams::UpstreamToolAdvert,
+        req: McpExecuteRequest,
+        trusted_signed_peer: bool,
+        allowlist: &[String],
+        denylist: &[String],
+        started: Instant,
+    ) -> McpExecuteResult {
+        let self_hex = self.swarm.identity().to_hex();
+        let tool_name = advert.name.clone();
+        let upstream = advert.upstream.clone();
+        let tier = PermissionTier::parse(&advert.tier).unwrap_or(PermissionTier::Restricted);
+
+        if crate::mcp::lockdown::blocks(tier) && self.lockdown.is_engaged() {
+            let rejection = crate::mcp::lockdown::rejection(&tool_name, tier);
+            return McpExecuteResult {
+                ok: false,
+                status: rejection.status.to_string(),
+                exit_code: rejection.exit_code,
+                output: rejection.message,
+                truncated: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                node_id: self_hex,
+                tool: tool_name,
+                permission_tier: tier,
+                approval_id: None,
+            };
+        }
+
+        if !is_tool_allowed(&tool_name, allowlist, denylist) {
+            return McpExecuteResult {
+                ok: false,
+                status: "denied_by_policy".into(),
+                exit_code: 403,
+                output: format!(
+                    "tool '{}' is blocked by this node's MCP allowlist/denylist",
+                    tool_name
+                ),
+                truncated: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                node_id: self_hex,
+                tool: tool_name,
+                permission_tier: tier,
+                approval_id: None,
+            };
+        }
+
+        if let Err(err) = crate::tools::schema::validate(&advert.input_schema, &req.args) {
+            return McpExecuteResult {
+                ok: false,
+                status: "invalid_args".into(),
+                exit_code: 400,
+                output: format!("invalid arguments for '{}': {err}", tool_name),
+                truncated: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                node_id: self_hex,
+                tool: tool_name,
+                permission_tier: tier,
+                approval_id: None,
+            };
+        }
+
+        if tier.requires_approval() {
+            let local_grant_ok = req.approval_id.as_deref().is_some_and(|id| {
+                self.approvals
+                    .consume_approved_grant(id, &tool_name, &self_hex, &req.args)
+            });
+            // A signed peer already consumed the grant on the coordinator; its
+            // forwarded single-use grant is accepted here exactly once.
+            let peer_grant_ok = trusted_signed_peer
+                && req.approved
+                && req.approval_id.as_deref().is_some_and(|id| {
+                    self.approvals
+                        .consume_peer_grant_once(id, &tool_name, &req.args)
+                });
+            if !(local_grant_ok || peer_grant_ok) {
+                let approval_id = self.approvals.create_pending_request(
+                    tool_name.clone(),
+                    self_hex.clone(),
+                    tier,
+                    req.args.clone(),
+                );
+                return McpExecuteResult {
+                    ok: false,
+                    status: "approval_required".into(),
+                    exit_code: 403,
+                    output: format!(
+                        "tool '{}' has permission tier '{}' and requires server-approved approval_id '{}'",
+                        tool_name, tier, approval_id
+                    ),
+                    truncated: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    node_id: self_hex,
+                    tool: tool_name,
+                    permission_tier: tier,
+                    approval_id: Some(approval_id),
+                };
+            }
+        }
+
+        let self_name = self
+            .swarm
+            .node_info(&self.swarm.identity())
+            .map(|n| n.name)
+            .unwrap_or_else(|| self_hex[..8.min(self_hex.len())].to_string());
+        self.tail_hub.publish(crate::ide::tail::SwarmTailEvent {
+            seq: 0,
+            timestamp_ms: 0,
+            kind: "mcp_dispatch".into(),
+            source_node: self_name.clone(),
+            target_node: upstream.clone(),
+            target_node_id: Some(self_hex.clone()),
+            traffic_type: Some("mcp_upstream".into()),
+            tool_name: Some(tool_name.clone()),
+            tool: Some(tool_name.clone()),
+            status: "running".into(),
+            message: Some(format!("executing {tool_name} on {upstream}")),
+            upstream: Some(upstream.clone()),
+            tier: Some(tier.as_str().to_string()),
+            ..Default::default()
+        });
+
+        // Every upstream call carries a W3C traceparent, even when no inbound
+        // one reached this layer.
+        let traceparent = crate::trace::TraceContext::new_root().to_traceparent();
+        let result = manager
+            .call(&tool_name, req.args, Some(&traceparent))
+            .await;
+        let latency_ms = started.elapsed().as_millis() as u64;
+        let (ok, exit_code, status, output) = match result {
+            Ok(value) => match crate::mcp::render_tool_result(&value) {
+                Ok(text) => (true, 0, "ok".to_string(), text),
+                Err(text) => (false, 1, "error".to_string(), text),
+            },
+            Err(err) => (
+                false,
+                i32::from(err.exit_code()),
+                err.kind.to_string(),
+                err.message,
+            ),
+        };
+        let (output, truncated) = truncate_output(&output, DEFAULT_MAX_OUTPUT_BYTES);
+        self.tail_hub.publish(crate::ide::tail::SwarmTailEvent {
+            seq: 0,
+            timestamp_ms: 0,
+            kind: "mcp_result".into(),
+            source_node: upstream.clone(),
+            target_node: self_name,
+            target_node_id: Some(self_hex.clone()),
+            traffic_type: Some("mcp_result".into()),
+            tool_name: Some(tool_name.clone()),
+            tool: Some(tool_name.clone()),
+            status: status.clone(),
+            exit_code: Some(exit_code),
+            latency_ms: Some(latency_ms),
+            stdout: ok.then(|| output.clone()),
+            stderr: (!ok).then(|| output.clone()),
+            message: Some(format!("{tool_name} -> {upstream} ({status})")),
+            upstream: Some(upstream),
+            tier: Some(tier.as_str().to_string()),
+            ..Default::default()
+        });
+
+        McpExecuteResult {
+            ok,
+            status,
+            exit_code,
+            output,
+            truncated,
+            latency_ms,
+            node_id: self_hex,
+            tool: tool_name,
+            permission_tier: tier,
+            approval_id: None,
+        }
+    }
+
+    /// Upstream name for an advertised tool, for audit stamping.
+    pub fn upstream_of_tool(&self, tool: &str) -> Option<String> {
+        self.upstreams().and_then(|manager| manager.upstream_of(tool))
+    }
+
     /// Dispatch a tool call across the swarm (`node::tool` or capability-routed).
     pub async fn dispatch(
         &self,
@@ -1092,6 +1383,24 @@ impl SwarmToolRouter {
                 caller_node_id: Some(self_id.to_hex()),
             };
             return self.execute_local(req, false).await;
+        }
+
+        // A worker keeps its own tools but does not fan work out to peers.
+        if !self.swarm.is_coordinator() {
+            return McpExecuteResult {
+                ok: false,
+                status: "worker_mode".into(),
+                exit_code: 503,
+                output: format!(
+                    "node is in worker mode; remote MCP routing for '{tool_name}' is paused"
+                ),
+                truncated: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                node_id: target_id.to_hex(),
+                tool: tool_name,
+                permission_tier: tier,
+                approval_id: None,
+            };
         }
 
         if tier.requires_approval() {
@@ -1469,6 +1778,7 @@ mod tests {
                     node_name: "win-worker".into(),
                     os: "windows".into(),
                     roles: vec!["windows-tools".into()],
+                    upstream: None,
                 },
                 AdvertisedMcpTool {
                     name: "mcp_win_wipe".into(),
@@ -1480,6 +1790,7 @@ mod tests {
                     node_name: "win-worker".into(),
                     os: "windows".into(),
                     roles: vec!["windows-tools".into()],
+                    upstream: None,
                 },
             ],
         );
@@ -1660,5 +1971,241 @@ mod tests {
         assert!(!drained.ok);
         assert_eq!(drained.status, "draining");
         assert_eq!(drained.exit_code, 503);
+    }
+
+    // -----------------------------------------------------------------
+    // External MCP upstreams
+    // -----------------------------------------------------------------
+
+    use crate::config::ExternalServerConfig;
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use axum::{Json, Router as AxumRouter};
+    use std::sync::atomic::AtomicBool;
+
+    struct MockUpstream {
+        addr: std::net::SocketAddr,
+        down: Arc<AtomicBool>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockUpstream {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    async fn mock_upstream() -> MockUpstream {
+        let down = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&down);
+        let app = AxumRouter::new().route(
+            "/mcp",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let flag = Arc::clone(&flag);
+                async move {
+                    if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                        return (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            Json(serde_json::json!({"error": "down"})),
+                        )
+                            .into_response();
+                    }
+                    let method = body["method"].as_str().unwrap_or_default();
+                    let result = match method {
+                        "initialize" => serde_json::json!({
+                            "protocolVersion": crate::mcp::MCP_PROTOCOL_VERSION,
+                            "capabilities": {},
+                            "serverInfo": {"name": "mock", "version": "1"}
+                        }),
+                        "tools/list" => serde_json::json!({
+                            "tools": [{
+                                "name": "echo",
+                                "description": "Echo",
+                                "inputSchema": {"type": "object"}
+                            }]
+                        }),
+                        "tools/call" => serde_json::json!({
+                            "content": [{"type": "text", "text": "pong"}]
+                        }),
+                        _ => serde_json::json!({}),
+                    };
+                    Json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": result
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _: Result<(), _> = axum::serve(listener, app).await;
+        });
+        MockUpstream {
+            addr,
+            down,
+            handle,
+        }
+    }
+
+    async fn router_with_upstream(server: &MockUpstream) -> Arc<SwarmToolRouter> {
+        router_with_upstream_tier(server, "mutating").await
+    }
+
+    async fn router_with_upstream_tier(
+        server: &MockUpstream,
+        echo_tier: &str,
+    ) -> Arc<SwarmToolRouter> {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("upstream.db")).unwrap());
+        let ident = NodeIdentity::generate("upstream-coord".into()).unwrap();
+        let mut cfg = Config::default();
+        cfg.tools.workspace = Some(dir.path().join("ws").display().to_string());
+        let swarm = Arc::new(SwarmControl::new(
+            cfg.clone(),
+            ident.id(),
+            Arc::new(SchedulingEngine::new()),
+            Arc::new(VramBroker::new(cfg.vram.clone())),
+            store,
+            Arc::new(RwLock::new(ModelRegistry::new())),
+        ));
+        swarm.register_self("upstream-coord".into(), "linux".into(), "x86_64".into(), 8080);
+        let tools = Arc::new(ToolService::bootstrap(&cfg.tools, dir.path()).await);
+        let nc = Arc::new(NodeClient::new(
+            ident.signing_key().unwrap(),
+            ident.id(),
+            ident.public_key_hex(),
+            Duration::from_secs(5),
+        ));
+        let router = Arc::new(SwarmToolRouter::new(swarm, tools, nc));
+        let manager = crate::mcp::upstreams::manager::UpstreamManager::new(vec![
+            ExternalServerConfig {
+                name: "tim".into(),
+                enabled: true,
+                prefix: "tim".into(),
+                transport: "streamable_http".into(),
+                url: format!("http://{}/mcp", server.addr),
+                default_tier: echo_tier.into(),
+                read_only_tools: Vec::new(),
+                mutating_tools: Vec::new(),
+                restricted_tools: Vec::new(),
+                denylist: Vec::new(),
+                timeout_secs: 2,
+                catalog_ttl_secs: 60,
+                auth_token_env: None,
+                headers: Default::default(),
+            },
+        ]);
+        manager.start().await;
+        router.set_upstreams(manager);
+        router
+    }
+
+    #[tokio::test]
+    async fn upstream_tools_are_advertised_and_run_through_the_router() {
+        let server = mock_upstream().await;
+        let router = router_with_upstream(&server).await;
+        let tools = router.local_tools();
+        let echo = tools
+            .iter()
+            .find(|tool| tool.name == "tim_echo")
+            .expect("upstream tool advertised");
+        assert_eq!(echo.upstream.as_deref(), Some("tim"));
+        assert_eq!(echo.permission_tier, PermissionTier::Mutating);
+
+        // A mutating upstream tool needs a single-use approval first.
+        let pending = router
+            .execute_local(
+                McpExecuteRequest {
+                    tool: "tim_echo".into(),
+                    args: serde_json::json!({}),
+                    timeout_ms: None,
+                    approved: false,
+                    approval_id: None,
+                    caller_node_id: None,
+                },
+                false,
+            )
+            .await;
+        assert_eq!(pending.status, "approval_required");
+
+        // The same tool can be addressed as `self_node::tim_echo`.
+        let node = router.swarm.identity().to_hex();
+        let (target, name, tier) = router
+            .resolve_target(&format!("{node}::tim_echo"), None, None)
+            .expect("node-prefixed upstream tool resolves");
+        assert_eq!(target, router.swarm.identity());
+        assert_eq!(name, "tim_echo");
+        assert_eq!(tier, PermissionTier::Mutating);
+        assert_eq!(router.upstream_of_tool("tim_echo").as_deref(), Some("tim"));
+    }
+
+    #[tokio::test]
+    async fn external_upstream_failure_never_changes_host_node_state() {
+        let server = mock_upstream().await;
+        // Read-only avoids the approval gate so every call reaches the breaker.
+        let router = router_with_upstream_tier(&server, "read_only").await;
+        server.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..3 {
+            let _ = router
+                .execute_local(
+                    McpExecuteRequest {
+                        tool: "tim_echo".into(),
+                        args: serde_json::json!({}),
+                        timeout_ms: None,
+                        approved: true,
+                        approval_id: None,
+                        caller_node_id: None,
+                    },
+                    false,
+                )
+                .await;
+        }
+        let started = Instant::now();
+        let fast = router
+            .execute_local(
+                McpExecuteRequest {
+                    tool: "tim_echo".into(),
+                    args: serde_json::json!({}),
+                    timeout_ms: None,
+                    approved: true,
+                    approval_id: None,
+                    caller_node_id: None,
+                },
+                false,
+            )
+            .await;
+        assert_eq!(fast.status, "unavailable");
+        assert!(started.elapsed() < Duration::from_millis(200));
+        let node = router
+            .swarm
+            .node_info(&router.swarm.identity())
+            .expect("self node");
+        assert_eq!(node.operational_state(), "online");
+        assert!(!node.circuit_open);
+    }
+
+    #[tokio::test]
+    async fn lockdown_blocks_upstream_mutating_tools_before_dispatch() {
+        let server = mock_upstream().await;
+        let router = router_with_upstream(&server).await;
+        assert!(router.set_lockdown(true));
+        let blocked = router
+            .execute_local(
+                McpExecuteRequest {
+                    tool: "tim_echo".into(),
+                    args: serde_json::json!({}),
+                    timeout_ms: None,
+                    approved: true,
+                    approval_id: None,
+                    caller_node_id: None,
+                },
+                false,
+            )
+            .await;
+        assert_eq!(blocked.status, "lockdown");
+        assert_eq!(blocked.exit_code, 423);
     }
 }

@@ -13,9 +13,11 @@ import {
   formatGb,
   getAdminKey,
   getApiKey,
+  listMcpUpstreams,
   listNodes,
   normalizePeerAddress,
   reconnectNode,
+  refreshMcpUpstream,
   removeNode,
   setTrust,
   testMultiNodeFanout,
@@ -23,10 +25,20 @@ import {
   toggleNodeDrain,
   updateNodeSettings,
   type FanoutTestResponse,
+  type McpUpstreamStatus,
   type NodeInfo,
   type NodeProbeResult,
   type TailscaleDiscoveryResult,
 } from "../lib/api";
+import {
+  mergeUpstreamStatus,
+  summarizeUpstreams,
+  transportLabel,
+  truncateError,
+  upstreamStateLabel,
+  upstreamStateTone,
+  upstreamToolBadge,
+} from "../lib/upstreamHelpers";
 
 const STATE_BADGE_CLASSES: Record<string, string> = {
   online: "text-success border-success/40 bg-success/10",
@@ -322,12 +334,21 @@ const NodeRow = memo(function NodeRow({
       {mcpTools.length > 0 && (
         <div className="mt-1.5 flex flex-wrap gap-1">
           {mcpTools.slice(0, 6).map((t) => (
-            <span
-              key={`${t.server}-${t.name}`}
-              className={`px-1 py-0.5 text-[9px] rounded border ${TIER_CLASSES[t.permission_tier] ?? "border-border text-muted"}`}
-              title={`${t.server}: ${t.description} (${t.permission_tier})`}
-            >
-              {t.name}
+            <span key={`${t.server}-${t.name}`} className="inline-flex items-center gap-1">
+              <span
+                className={`px-1 py-0.5 text-[9px] rounded border ${TIER_CLASSES[t.permission_tier] ?? "border-border text-muted"}`}
+                title={`${t.server}: ${t.description} (${t.permission_tier})`}
+              >
+                {t.name}
+              </span>
+              {upstreamToolBadge(t) && (
+                <span
+                  className="pill px-1 py-0 text-[9px] border-accent/45 text-accent"
+                  title="Served by an external MCP upstream"
+                >
+                  {upstreamToolBadge(t)}
+                </span>
+              )}
             </span>
           ))}
           {mcpTools.length > 6 && (
@@ -463,6 +484,7 @@ const NodeRow = memo(function NodeRow({
           {mcpTools.map((t) => (
             <div key={`full-${t.server}-${t.name}`} className="truncate">
               mcp [{t.permission_tier}] {t.name} ({t.server})
+              {t.upstream ? ` · upstream ${t.upstream}` : ""}
             </div>
           ))}
         </dl>
@@ -508,6 +530,9 @@ export function NodeManagement() {
   const [fanoutBusy, setFanoutBusy] = useState(false);
   const [fanoutResult, setFanoutResult] = useState<FanoutTestResponse | null>(null);
   const [busyActions, setBusyActions] = useState<Record<string, boolean>>({});
+  const [upstreams, setUpstreams] = useState<McpUpstreamStatus[]>([]);
+  const [upstreamError, setUpstreamError] = useState("");
+  const [upstreamBusy, setUpstreamBusy] = useState<Record<string, boolean>>({});
   const refreshInterval = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const refreshSeqRef = useRef(0);
@@ -557,6 +582,51 @@ export function NodeManagement() {
       }
     };
   }, [activeActivity, refresh, nodesRefreshToken]);
+
+  useEffect(() => {
+    if (activeActivity !== "nodes" || !getAdminKey()) return;
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const res = await listMcpUpstreams();
+        if (cancelled || !mountedRef.current) return;
+        setUpstreams(res.upstreams ?? []);
+        setUpstreamError("");
+      } catch (e) {
+        if (cancelled || !mountedRef.current) return;
+        setUpstreamError(e instanceof Error ? e.message : String(e));
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => void load(), 5_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeActivity, nodesRefreshToken]);
+
+  const refreshUpstream = useCallback(
+    async (name: string) => {
+      setUpstreamBusy((prev) => ({ ...prev, [name]: true }));
+      try {
+        const res = await refreshMcpUpstream(name);
+        setUpstreams((prev) => mergeUpstreamStatus(prev, res.upstream));
+        pushToast({
+          tone: res.upstream.state === "healthy" ? "success" : "warning",
+          title: `Upstream ${name}: ${upstreamStateLabel(res.upstream.state)}`,
+        });
+      } catch (e) {
+        pushToast({
+          tone: "danger",
+          title: `Refresh of upstream ${name} failed`,
+          detail: e instanceof Error ? e.message : String(e),
+        });
+      } finally {
+        setUpstreamBusy((prev) => ({ ...prev, [name]: false }));
+      }
+    },
+    [pushToast],
+  );
 
   useEffect(() => {
     if (!focusedNodeId) return;
@@ -761,6 +831,7 @@ export function NodeManagement() {
   };
 
   if (activeActivity !== "nodes") return null;
+  const upstreamSummary = summarizeUpstreams(upstreams);
 
   return (
     <div className="flex flex-col h-full min-h-0 bg-panel overflow-hidden">
@@ -818,6 +889,84 @@ export function NodeManagement() {
         {!getAdminKey() && (
           <div className="mb-2 p-2 text-xs text-muted border border-border/50 rounded bg-elevated/30">
             Loading nodes needs the admin key in Settings.
+          </div>
+        )}
+
+        {getAdminKey() && (
+          <div className="mb-2 rounded border border-border bg-elevated/40 p-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <h3 className="text-[10px] uppercase tracking-wider text-muted">
+                External MCP Upstreams
+              </h3>
+              <span className="text-[10px] text-muted metric-num">
+                {upstreamSummary.healthy} healthy · {upstreamSummary.degraded} degraded ·{" "}
+                {upstreamSummary.unavailable} down · {upstreamSummary.tools} tools
+              </span>
+            </div>
+            {upstreamError && (
+              <p className="mt-1 text-[10px] text-destructive break-words">{upstreamError}</p>
+            )}
+            {upstreams.length === 0 ? (
+              <p className="mt-1 text-[10px] text-muted">
+                No external MCP upstreams configured.
+              </p>
+            ) : (
+              <ul className="mt-1.5 space-y-1">
+                {upstreams.map((u) => {
+                  const tone = upstreamStateTone(u.state);
+                  const led =
+                    tone === "success" ? "success" : tone === "warning" ? "warn" : "danger";
+                  const err = truncateError(u.last_error);
+                  return (
+                    <li
+                      key={u.name}
+                      className="flex items-center gap-1.5 flex-wrap rounded border border-border/70 bg-recessed/60 px-1.5 py-1 text-[10px]"
+                    >
+                      <span
+                        className={`led-dot led-dot-${led}`}
+                        title={upstreamStateLabel(u.state)}
+                      />
+                      <span className="font-medium text-foreground truncate">{u.name}</span>
+                      <span className="pill px-1 py-0 text-[9px] text-muted border-border">
+                        {u.prefix}_*
+                      </span>
+                      <span className="pill px-1 py-0 text-[9px] text-muted border-border">
+                        {transportLabel(u.transport, u.active_transport)}
+                      </span>
+                      <span className="text-muted metric-num">{u.tool_count} tools</span>
+                      <span
+                        className={`text-[9px] ${
+                          tone === "success"
+                            ? "text-success"
+                            : tone === "warning"
+                              ? "text-warning"
+                              : "text-destructive"
+                        }`}
+                      >
+                        {upstreamStateLabel(u.state)}
+                      </span>
+                      {err && (
+                        <span
+                          className="text-destructive truncate max-w-[14rem]"
+                          title={u.last_error ?? ""}
+                        >
+                          {err}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        disabled={Boolean(upstreamBusy[u.name])}
+                        onClick={() => void refreshUpstream(u.name)}
+                        className="btn ml-auto px-2 py-0.5 text-[10px]"
+                        title={`Re-probe ${u.name} and refresh its tool catalog`}
+                      >
+                        {upstreamBusy[u.name] ? "…" : "Refresh"}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
           </div>
         )}
 

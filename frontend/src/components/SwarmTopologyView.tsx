@@ -2,7 +2,9 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   assimilateStatus,
   getAdminKey,
+  listMcpUpstreams,
   listNodes,
+  refreshMcpUpstream,
   releaseAssimilate,
   requestNodeTriage,
   streamSwarmTail,
@@ -10,6 +12,7 @@ import {
   toggleNodeDrain,
   updateNodeSettings,
   type AssimilateStatus,
+  type McpUpstreamStatus,
   type NodeGpu,
   type NodeInfo,
   type NodeProbeResult,
@@ -51,6 +54,15 @@ import {
   type TrafficType,
 } from "../lib/topologyHelpers";
 import { TactileSwitch } from "./TactileSwitch";
+import {
+  mergeUpstreamStatus,
+  summarizeUpstreams,
+  transportLabel,
+  truncateError,
+  upstreamStateLabel,
+  upstreamStateTone,
+  upstreamToolBadge,
+} from "../lib/upstreamHelpers";
 
 const THRASH_GUARD_MB = 1536;
 
@@ -698,11 +710,53 @@ const NodeInspectorPopover = memo(function NodeInspectorPopover({
   const [triage, setTriage] = useState<TriageReport | null>(null);
   const [triageBusy, setTriageBusy] = useState(false);
   const [triageError, setTriageError] = useState("");
+  const [upstreams, setUpstreams] = useState<McpUpstreamStatus[]>([]);
+  const [upstreamError, setUpstreamError] = useState("");
+  const [upstreamBusy, setUpstreamBusy] = useState<Record<string, boolean>>({});
 
   const label = node.hostname || node.name;
   const mcpTools = node.mcp_tools ?? [];
   const gpus = node.gpus ?? [];
   const inspectorLatency = latencyBadge(node.ewma_ttft_ms, node.ewma_tpot_ms);
+  const isSelf = node.self === true;
+
+  useEffect(() => {
+    if (!isSelf || !getAdminKey()) return;
+    let cancelled = false;
+    void listMcpUpstreams()
+      .then((res) => {
+        if (cancelled) return;
+        setUpstreams(res.upstreams ?? []);
+        setUpstreamError("");
+      })
+      .catch((e: unknown) => {
+        if (cancelled) return;
+        setUpstreamError(e instanceof Error ? e.message : String(e));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isSelf, node.node_id]);
+
+  const handleUpstreamRefresh = async (name: string) => {
+    setUpstreamBusy((prev) => ({ ...prev, [name]: true }));
+    try {
+      const res = await refreshMcpUpstream(name);
+      setUpstreams((prev) => mergeUpstreamStatus(prev, res.upstream));
+      pushToast({
+        tone: res.upstream.state === "healthy" ? "success" : "warning",
+        title: `Upstream ${name}: ${upstreamStateLabel(res.upstream.state)}`,
+      });
+    } catch (e) {
+      pushToast({
+        tone: "danger",
+        title: `Refresh of upstream ${name} failed`,
+        detail: e instanceof Error ? e.message : String(e),
+      });
+    } finally {
+      setUpstreamBusy((prev) => ({ ...prev, [name]: false }));
+    }
+  };
 
   const handleDrain = async () => {
     setDrainBusy(true);
@@ -947,18 +1001,28 @@ const NodeInspectorPopover = memo(function NodeInspectorPopover({
                   key={`${t.server}:${t.name}`}
                   className="rounded border border-border/70 bg-recessed/70 p-1.5 text-[10px]"
                 >
-                  <div className="flex items-center justify-between gap-1">
+                  <div className="flex items-center justify-between gap-1 flex-wrap">
                     <span className="font-mono text-foreground truncate">{t.name}</span>
-                    <span
-                      className={`pill px-1 py-0 text-[9px] shrink-0 ${
-                        t.permission_tier === "restricted"
-                          ? "border-destructive/60 text-destructive"
-                          : t.permission_tier === "mutating"
-                            ? "border-warning/60 text-warning"
-                            : "border-success/50 text-success"
-                      }`}
-                    >
-                      {t.permission_tier}
+                    <span className="inline-flex items-center gap-1 shrink-0">
+                      {upstreamToolBadge(t) && (
+                        <span
+                          className="pill px-1 py-0 text-[9px] border-accent/45 text-accent"
+                          title="Served by an external MCP upstream"
+                        >
+                          {upstreamToolBadge(t)}
+                        </span>
+                      )}
+                      <span
+                        className={`pill px-1 py-0 text-[9px] ${
+                          t.permission_tier === "restricted"
+                            ? "border-destructive/60 text-destructive"
+                            : t.permission_tier === "mutating"
+                              ? "border-warning/60 text-warning"
+                              : "border-success/50 text-success"
+                        }`}
+                      >
+                        {t.permission_tier}
+                      </span>
                     </span>
                   </div>
                   {t.description && (
@@ -970,6 +1034,79 @@ const NodeInspectorPopover = memo(function NodeInspectorPopover({
           </ul>
         )}
       </div>
+
+      {isSelf && (
+        <div className="mt-2.5 pt-2 border-t border-border/70">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <span className="text-[10px] uppercase tracking-wider text-muted">
+              External MCP Upstreams
+            </span>
+            <span className="text-[10px] text-muted metric-num">
+              {summarizeUpstreams(upstreams).healthy} healthy ·{" "}
+              {summarizeUpstreams(upstreams).tools} tools
+            </span>
+          </div>
+          {upstreamError && (
+            <p className="mt-1 text-[10px] text-destructive break-words">{upstreamError}</p>
+          )}
+          {upstreams.length === 0 ? (
+            <p className="mt-1 text-[10px] text-muted">No external MCP upstreams configured.</p>
+          ) : (
+            <ul className="mt-1.5 space-y-1 max-h-44 overflow-y-auto pr-0.5">
+              {upstreams.map((u) => {
+                const tone = upstreamStateTone(u.state);
+                const led =
+                  tone === "success" ? "success" : tone === "warning" ? "warn" : "danger";
+                const err = truncateError(u.last_error);
+                return (
+                  <li
+                    key={u.name}
+                    className="flex items-center gap-1.5 flex-wrap rounded border border-border/70 bg-recessed/70 px-1.5 py-1 text-[10px]"
+                  >
+                    <span className={`led-dot led-dot-${led}`} title={upstreamStateLabel(u.state)} />
+                    <span className="font-medium text-foreground truncate">{u.name}</span>
+                    <span className="pill px-1 py-0 text-[9px] text-muted border-border">
+                      {u.prefix}_*
+                    </span>
+                    <span className="pill px-1 py-0 text-[9px] text-muted border-border">
+                      {transportLabel(u.transport, u.active_transport)}
+                    </span>
+                    <span className="text-muted metric-num">{u.tool_count} tools</span>
+                    <span
+                      className={`text-[9px] ${
+                        tone === "success"
+                          ? "text-success"
+                          : tone === "warning"
+                            ? "text-warning"
+                            : "text-destructive"
+                      }`}
+                    >
+                      {upstreamStateLabel(u.state)}
+                    </span>
+                    {err && (
+                      <span
+                        className="text-destructive truncate max-w-[14rem]"
+                        title={u.last_error ?? ""}
+                      >
+                        {err}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      disabled={Boolean(upstreamBusy[u.name])}
+                      onClick={() => void handleUpstreamRefresh(u.name)}
+                      className="btn ml-auto px-2 py-0.5 text-[10px]"
+                      title={`Re-probe ${u.name} and refresh its tool catalog`}
+                    >
+                      {upstreamBusy[u.name] ? "…" : "Refresh"}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      )}
 
       <div className="mt-2.5 pt-2 border-t border-border/70">
         <div className="flex items-center justify-between gap-2">
@@ -1150,6 +1287,10 @@ export function SwarmTopologyView() {
       if (ev.seq && ev.seq <= lastSeqRef.current) return;
       if (ev.seq) {
         lastSeqRef.current = ev.seq;
+      }
+      if (ev.kind === "node_role_changed") {
+        // The badge and radial layout follow the heartbeat; refresh at once.
+        void fetchNodes();
       }
       const now = Date.now();
       const pulse = mapTailEventToPulse(ev, nodesRef.current, coordinatorIdRef.current, now);

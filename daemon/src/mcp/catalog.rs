@@ -251,6 +251,7 @@ mod tests {
             node_name: node.into(),
             os: "linux".into(),
             roles: Vec::new(),
+            upstream: None,
         }
     }
 

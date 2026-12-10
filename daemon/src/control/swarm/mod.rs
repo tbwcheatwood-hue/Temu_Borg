@@ -14,6 +14,7 @@ mod tests;
 pub use types::{ConnectionState, NodeInfo, PeerAvailability};
 
 use crate::config::Config;
+use crate::control::role::{NodeMode, NodeRoleHandle, RolePeer};
 use crate::control::scheduler::SchedulingEngine;
 use crate::control::vram_broker::VramBroker;
 use crate::discovery::{DiscoveryDiagnostics, NetworkType, SubnetFilter};
@@ -48,6 +49,8 @@ pub struct SwarmControl {
     pub(super) diagnostics: Arc<RwLock<DiscoveryDiagnostics>>,
     /// Per-peer backoff for peers in `ConnectionState::Reconnecting`.
     reconnect: Mutex<HashMap<NodeId, reconnect::ReconnectSlot>>,
+    /// Live coordinator/worker role. Clones share one watch channel.
+    role: NodeRoleHandle,
 }
 
 impl SwarmControl {
@@ -67,6 +70,10 @@ impl SwarmControl {
             stale_endpoint_timeout: Duration::from_secs(config.discovery.peer_timeout_secs.max(30) * 6),
         };
         let subnet_filter = SubnetFilter::from_config(&config.discovery).unwrap_or_default();
+        let role = NodeRoleHandle::new(
+            NodeMode::parse(&config.node.mode).unwrap_or_default(),
+            config.config_path.clone(),
+        );
         vram_broker.set_vram_floor(
             config.scheduling.vram_floor_percent,
             config.scheduling.vram_floor_min_mb,
@@ -85,6 +92,7 @@ impl SwarmControl {
             subnet_filter,
             diagnostics: Arc::new(RwLock::new(DiscoveryDiagnostics::default())),
             reconnect: Mutex::new(HashMap::new()),
+            role,
         };
         control.restore_pins();
         control.restore_known_peers();
@@ -113,6 +121,38 @@ impl SwarmControl {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    pub fn role(&self) -> &NodeRoleHandle {
+        &self.role
+    }
+
+    pub fn is_coordinator(&self) -> bool {
+        self.role.is_coordinator()
+    }
+
+    /// Apply a live role change and make the self `NodeInfo` match at once.
+    pub fn set_role(&self, mode: NodeMode) {
+        self.role.set_runtime(mode);
+        if let Some(node) = self.nodes.write().unwrap().get_mut(&self.identity) {
+            node.is_coordinator = mode == NodeMode::Coordinator;
+        }
+    }
+
+    /// Online peers that already act as coordinators, self excluded.
+    pub fn active_coordinators(&self) -> Vec<RolePeer> {
+        self.all_nodes()
+            .into_iter()
+            .filter(|node| {
+                node.node_id != self.identity && node.is_coordinator && node.online && !node.suspended
+            })
+            .map(|node| RolePeer {
+                node_id: node.node_id.to_hex(),
+                name: node.name,
+                hostname: node.hostname,
+                tailscale_ip: node.tailscale_ip,
+            })
+            .collect()
     }
 
     pub fn register_self(&self, name: String, os: String, arch: String, api_port: u16) {
@@ -190,6 +230,7 @@ impl SwarmControl {
                 last_model_swap: None,
                 circuit_open: false,
                 mcp_tools: Vec::new(),
+                is_coordinator: self.role.is_coordinator(),
             },
         );
         drop(nodes);

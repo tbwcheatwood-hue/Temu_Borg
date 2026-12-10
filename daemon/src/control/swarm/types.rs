@@ -110,6 +110,8 @@ pub struct NodeInfo {
     pub circuit_open: bool,
     /// Advertised MCP tools reported by this peer.
     pub mcp_tools: Vec<crate::mcp::distributed::AdvertisedMcpTool>,
+    /// Runtime coordinator mode advertised by the peer's heartbeat.
+    pub is_coordinator: bool,
 }
 
 /// Direction-agnostic connection state for a peer, tracked by the heartbeat

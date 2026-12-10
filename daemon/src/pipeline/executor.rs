@@ -272,11 +272,28 @@ impl PipelineExecutor {
         }
     }
 
+    /// Number of runs that are still executing. Used by the role guard.
+    pub fn active_runs(&self) -> usize {
+        self.runs
+            .read()
+            .unwrap()
+            .values()
+            .filter(|run| run.snapshot.read().unwrap().status == "running")
+            .count()
+    }
+
     pub fn start_run(
         self: &Arc<Self>,
         spec: PipelineSpec,
         goal: String,
-    ) -> (String, broadcast::Receiver<PipelineEvent>) {
+    ) -> Result<(String, broadcast::Receiver<PipelineEvent>), String> {
+        // A worker node keeps its gateway, telemetry, local MCP host and
+        // terminals, but it does not execute coordinator-dispatched work.
+        if !self.swarm.is_coordinator() {
+            return Err(
+                "node is in worker mode; coordinator pipeline execution is paused".to_string(),
+            );
+        }
         let run_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = broadcast::channel(256);
         let initial_ctx = PipelineContext {
@@ -321,7 +338,7 @@ impl PipelineExecutor {
             exec.execute_run(rid, spec, record).await;
         });
 
-        (run_id, rx)
+        Ok((run_id, rx))
     }
 
     pub fn get_run(&self, run_id: &str) -> Option<PipelineRunSnapshot> {
@@ -1651,7 +1668,30 @@ mod tests {
             node_name: String::new(),
             os: String::new(),
             roles: vec![],
+            upstream: None,
         };
+    }
+
+    #[tokio::test]
+    async fn worker_mode_refuses_new_pipeline_runs() {
+        let (swarm, router, mcp_router) = setup_test_swarm(4096).await;
+        let completer = Arc::new(MockCompleter {
+            always_revise: false,
+            calls: Arc::new(AtomicUsize::new(0)),
+            seen_nodes: Arc::new(std::sync::Mutex::new(Vec::new())),
+        });
+        let exec = Arc::new(PipelineExecutor::with_completer(
+            Arc::clone(&swarm),
+            router,
+            mcp_router,
+            completer,
+        ));
+        swarm.set_role(crate::control::role::NodeMode::Worker);
+        let error = exec
+            .start_run(crate::pipeline::architect_coder_critic_preset(), "x".into())
+            .unwrap_err();
+        assert!(error.contains("worker mode"), "{error}");
+        assert_eq!(exec.active_runs(), 0);
     }
 
     #[tokio::test]
@@ -1671,7 +1711,7 @@ mod tests {
             completer,
         ));
         let spec = crate::pipeline::architect_coder_critic_preset();
-        let (run_id, mut rx) = exec.start_run(spec, "Build a cache".into());
+        let (run_id, mut rx) = exec.start_run(spec, "Build a cache".into()).expect("pipeline starts on a coordinator");
 
         let mut finished = None;
         let mut loop_retries = 0;
@@ -1790,7 +1830,7 @@ mod tests {
             )],
         };
 
-        let (_run_id, mut rx) = exec.start_run(spec, "test fanout".into());
+        let (_run_id, mut rx) = exec.start_run(spec, "test fanout".into()).expect("pipeline starts on a coordinator");
         let mut finished = None;
         while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
             if let PipelineEvent::PipelineFinished {
@@ -1950,7 +1990,7 @@ mod tests {
                 }),
             ],
         };
-        let (_run_id, mut rx) = exec.start_run(spec, "test cap".into());
+        let (_run_id, mut rx) = exec.start_run(spec, "test cap".into()).expect("pipeline starts on a coordinator");
         let mut finished = None;
         while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
             if let PipelineEvent::PipelineFinished {
@@ -2014,7 +2054,7 @@ mod tests {
         if let PipelineStep::Stage(ref mut s) = spec.stages[2] {
             s.max_iterations = Some(1);
         }
-        let (_run_id, mut rx) = exec.start_run(spec, "one iteration only".into());
+        let (_run_id, mut rx) = exec.start_run(spec, "one iteration only".into()).expect("pipeline starts on a coordinator");
         let mut finished = None;
         let mut retries = 0;
         while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
@@ -2116,7 +2156,7 @@ mod tests {
             )],
         };
 
-        let (_run_id, mut rx) = exec.start_run(spec, "test panic isolation".into());
+        let (_run_id, mut rx) = exec.start_run(spec, "test panic isolation".into()).expect("pipeline starts on a coordinator");
         let mut finished = None;
         while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
             if let PipelineEvent::PipelineFinished {

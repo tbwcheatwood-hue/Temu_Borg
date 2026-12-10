@@ -285,6 +285,7 @@ impl SwarmControl {
                             last_model_swap: None,
                             circuit_open: false,
                             mcp_tools: Vec::new(),
+                            is_coordinator: false,
                         },
                     );
                 }
@@ -470,6 +471,7 @@ impl SwarmControl {
             if !status.roles.is_empty() {
                 n.roles = status.roles.clone();
             }
+            n.is_coordinator = status.is_coordinator;
             if !status.mcp_tools.is_empty() {
                 n.mcp_tools = status.mcp_tools.clone();
             }

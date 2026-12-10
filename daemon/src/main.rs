@@ -59,6 +59,8 @@ async fn main() -> anyhow::Result<()> {
     let mut config = Config::load(&config_path)?;
     config.apply_env_overrides();
     config.validate()?;
+    // Keep the path so a runtime coordinator/worker change can be persisted.
+    config.config_path = Some(config_path.clone());
     if let Some(dir) = args.data_dir {
         config.node.data_dir = Some(dir.display().to_string());
     }

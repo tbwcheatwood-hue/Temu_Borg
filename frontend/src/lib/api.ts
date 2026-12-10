@@ -56,10 +56,13 @@ export function endpointUrl(): string {
 export class ApiError extends Error {
   status: number;
   category?: string;
-  constructor(status: number, message: string, category?: string) {
+  /** Parsed JSON error body, for typed conflict payloads (`409`). */
+  body?: unknown;
+  constructor(status: number, message: string, category?: string, body?: unknown) {
     super(message);
     this.status = status;
     this.category = category;
+    this.body = body;
   }
 }
 
@@ -85,14 +88,16 @@ async function requestAt(
     const text = await res.text().catch(() => "");
     let message = text;
     let category: string | undefined;
+    let body: unknown;
     try {
       const parsed = JSON.parse(text);
-      message = parsed?.error?.message ?? text;
+      body = parsed;
+      message = parsed?.error?.message ?? parsed?.message ?? text;
       category = parsed?.error?.category;
     } catch {
       // plain-text error body
     }
-    throw new ApiError(res.status, message || `HTTP ${res.status}`, category);
+    throw new ApiError(res.status, message || `HTTP ${res.status}`, category, body);
   }
   return res;
 }
@@ -212,6 +217,27 @@ export interface McpToolInfo {
   node_name: string;
   os: string;
   roles?: string[];
+  /** External MCP upstream that serves this tool, when one does. */
+  upstream?: string | null;
+}
+
+/** Health of one configured external MCP upstream. */
+export type McpUpstreamState = "healthy" | "degraded" | "unavailable" | "half_open";
+
+export interface McpUpstreamStatus {
+  name: string;
+  prefix: string;
+  transport: "auto" | "streamable_http" | "sse" | string;
+  active_transport: string | null;
+  url: string;
+  enabled: boolean;
+  state: McpUpstreamState;
+  tool_count: number;
+  default_tier: "read_only" | "mutating" | "restricted" | string;
+  last_error: string | null;
+  last_success_at: number | null;
+  last_probe_at: number | null;
+  consecutive_failures: number;
 }
 
 export interface NodeInfo {
@@ -249,6 +275,9 @@ export interface NodeInfo {
   consecutive_failures?: number;
   active_endpoint?: string | null;
   suspended?: boolean;
+  /** Runtime coordinator/worker mode advertised by the node's heartbeat. */
+  is_coordinator?: boolean;
+  mode?: NodeMode;
   online: boolean;
   healthy: boolean;
   execution_ready?: boolean;
@@ -1411,6 +1440,70 @@ export async function testMultiNodeFanout(
 
 export async function listSwarmMcpTools(): Promise<{ tools: McpToolInfo[]; pending_approvals: unknown[] }> {
   return (await request("/api/mcp/registry", {}, "admin")).json();
+}
+
+/** Configured external MCP upstreams on this node, with live health. */
+export async function listMcpUpstreams(): Promise<{ node_id: string; upstreams: McpUpstreamStatus[] }> {
+  return (await request("/api/mcp/upstreams", {}, "admin")).json();
+}
+
+/** Force a re-probe and tool-catalog refresh for one upstream. */
+export async function refreshMcpUpstream(name: string): Promise<{ upstream: McpUpstreamStatus }> {
+  return (
+    await request(
+      `/api/mcp/upstreams/${encodeURIComponent(name)}/refresh`,
+      { method: "POST" },
+      "admin",
+    )
+  ).json();
+}
+
+/** Runtime role of this node in the swarm. */
+export type NodeMode = "coordinator" | "worker";
+
+/** A peer that already advertises coordinator mode. */
+export interface NodeRolePeer {
+  node_id: string;
+  name: string;
+  hostname?: string;
+  tailscale_ip?: string | null;
+}
+
+/** Live role state returned by `GET /api/node/role`. */
+export interface NodeRoleState {
+  mode: NodeMode;
+  active_coordinators: NodeRolePeer[];
+  in_flight_requests: number;
+  active_pipelines: number;
+  persisted: boolean;
+}
+
+/** Typed `409` payload when a role change needs `force: true`. */
+export interface NodeRoleConflict {
+  conflict: "split_brain" | "in_flight";
+  message: string;
+  peer?: NodeRolePeer | null;
+  in_flight_requests?: number;
+  active_pipelines?: number;
+  role?: NodeRoleState;
+}
+
+export async function getNodeRole(): Promise<NodeRoleState> {
+  return (await request("/api/node/role", {}, "admin")).json();
+}
+
+export async function setNodeRole(mode: NodeMode, force = false): Promise<NodeRoleState> {
+  return (
+    await request(
+      "/api/node/role",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode, force }),
+      },
+      "admin",
+    )
+  ).json();
 }
 
 /** Swarm-wide read-only kill switch for MCP tool execution. */
