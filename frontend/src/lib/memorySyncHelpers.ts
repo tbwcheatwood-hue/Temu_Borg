@@ -4,7 +4,7 @@
 // under plain Node, where `src/lib/api.ts` cannot load (it reads
 // `import.meta.env`). Keeping the formatting helpers here lets them be unit
 // tested without a bundler.
-import type { MemorySyncState } from "./memoryApi";
+import type { MemorySyncState, SyncReport, SyncStatus } from "./memoryApi";
 
 export const MEMORY_SYNC_STATES: MemorySyncState[] = [
   "synced",
@@ -70,4 +70,58 @@ export function memoryErrorMessage(err: unknown): string {
   if (isLockdownError(err)) return "Read-only lockdown is on. Memory files cannot be written.";
   if (err instanceof Error) return err.message;
   return String(err);
+}
+
+/// Guard for any async result: apply it only when it belongs to the workspace
+/// that is on screen now and no newer request has started since.
+export function shouldApplyResult(
+  resultWs: string | null,
+  currentWs: string | null,
+  requestToken: number,
+  currentToken: number,
+): boolean {
+  if (!resultWs || !currentWs) return false;
+  return resultWs === currentWs && requestToken === currentToken;
+}
+
+export type SyncOutcomeTone = "ok" | "warn" | "danger";
+
+export interface SyncOutcome {
+  tone: SyncOutcomeTone;
+  message: string;
+}
+
+/// Turn a sync report into one honest line. A run that kept conflicts, skipped
+/// work, or finished only part of its files is never reported as a clean sync.
+export function describeSyncReport(report: SyncReport): SyncOutcome {
+  const counts = `${report.exported} exported · ${report.imported} imported · ${report.updated} updated`;
+  if (report.conflicts > 0) {
+    return {
+      tone: "warn",
+      message: `${counts} · ${report.conflicts} conflict(s) kept in .temu-borg/memory.conflicts.md`,
+    };
+  }
+  if (report.reason) {
+    return {
+      tone: "warn",
+      message: `${report.skipped ? "nothing written" : counts} — ${report.reason}`,
+    };
+  }
+  if (report.skipped) {
+    return { tone: "warn", message: "nothing to do" };
+  }
+  return { tone: "ok", message: counts };
+}
+
+/// Pending-edit line for the drawer, or null when nothing is waiting.
+export function pendingHint(status: SyncStatus | null): string | null {
+  if (!status || status.state === "locked" || status.pending_exports <= 0) return null;
+  const n = status.pending_exports;
+  return `${n} ${n === 1 ? "memory" : "memories"} not yet in the ledger`;
+}
+
+/// Message for a rejected toggle, naming the reason the operator can act on.
+export function toggleFailureMessage(err: unknown): string {
+  if (isLockdownError(err)) return "Read-only lockdown is on. The setting is unchanged.";
+  return `${memoryErrorMessage(err)} The setting is unchanged.`;
 }
