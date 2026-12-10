@@ -701,7 +701,7 @@ const NodeInspectorPopover = memo(function NodeInspectorPopover({
   onClose: () => void;
   onRefreshNodes: () => void;
 }) {
-  const { dispatchTerminalAction, setTerminalCollapsed, setAssimilateOpen, pushToast } = useWorkspace();
+  const { dispatchTerminalAction, setTerminalCollapsed, setAssimilateOpen, pushToast, requestDiagnosis } = useWorkspace();
   const [drainBusy, setDrainBusy] = useState(false);
   const [lockBusy, setLockBusy] = useState(false);
   const [probing, setProbing] = useState(false);
@@ -1111,15 +1111,25 @@ const NodeInspectorPopover = memo(function NodeInspectorPopover({
       <div className="mt-2.5 pt-2 border-t border-border/70">
         <div className="flex items-center justify-between gap-2">
           <span className="text-[10px] uppercase tracking-wider text-muted">Fault triage</span>
-          <button
-            type="button"
-            disabled={triageBusy}
-            onClick={() => void handleTriage()}
-            className="btn px-2 py-0.5 text-[10px]"
-            title="Ask a healthy warm node to root-cause this node's telemetry window"
-          >
-            {triageBusy ? "Running…" : "Run Triage"}
-          </button>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => requestDiagnosis({ nodeId: node.node_id, nodeName: label })}
+              className="btn px-2 py-0.5 text-[10px] border-accent/50 text-accent"
+              title="Run read-only connection, model, capacity and eligibility checks"
+            >
+              Diagnose this node
+            </button>
+            <button
+              type="button"
+              disabled={triageBusy}
+              onClick={() => void handleTriage()}
+              className="btn px-2 py-0.5 text-[10px]"
+              title="Ask a healthy warm node to root-cause this node's telemetry window"
+            >
+              {triageBusy ? "Running…" : "Run Triage"}
+            </button>
+          </div>
         </div>
         {triageError && (
           <p className="mt-1 text-[10px] text-destructive break-words">{triageError}</p>

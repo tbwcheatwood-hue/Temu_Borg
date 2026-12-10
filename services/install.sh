@@ -15,7 +15,12 @@
 #   --config FILE           config to run with (created by --init-config if missing).
 #                           Default: <repo>/lm-swarm.toml for --user, /etc/lm-swarm/lm-swarm.toml otherwise.
 #   --inference-url URL     set node.inference_url (e.g. http://127.0.0.1:1234/v1)
-#   --loopback              bind 127.0.0.1:8080 (default: 0.0.0.0:8080 with allow_plaintext_lan=true)
+#   --share lan|tailscale   share the gateway beyond this host (default: local-only)
+#                           LAN/Tailscale sharing is previewed but firewall rules are NOT
+#                           changed unless --apply-firewall is also passed.
+#   --apply-firewall        apply the previewed firewall changes (needs sudo)
+#   --loopback, --local-only
+#                           force local-only binding on an existing config
 #   --seed PEER             add seed peer host:port / ip:port to discovery.manual_peers (repeatable/comma-separated)
 #   --gateway-key KEY       set auth.gateway_api_key in the config
 #   --admin-key KEY         set auth.admin_api_key in the config
@@ -57,7 +62,10 @@ BINARY=""
 CONFIG=""
 INFERENCE_URL=""
 BUILD_RELEASE=0
-LOOPBACK=0
+LOOPBACK=1
+BIND_EXPLICIT=0
+SHARE=""
+APPLY_FIREWALL=0
 SEEDS=()
 GATEWAY_KEY=""
 ADMIN_KEY=""
@@ -78,6 +86,20 @@ while [ $# -gt 0 ]; do
       ;;
     --loopback|--local-only)
       LOOPBACK=1
+      BIND_EXPLICIT=1
+      ;;
+    --share)
+      [ $# -ge 2 ] || { echo "--share needs 'lan' or 'tailscale'" >&2; exit 2; }
+      case "$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" in
+        lan|tailscale) SHARE="$2" ;;
+        *) echo "--share must be 'lan' or 'tailscale'" >&2; exit 2 ;;
+      esac
+      LOOPBACK=0
+      BIND_EXPLICIT=1
+      shift
+      ;;
+    --apply-firewall)
+      APPLY_FIREWALL=1
       ;;
     --seed)
       [ $# -ge 2 ] || { echo "--seed needs a peer argument" >&2; exit 2; }
@@ -99,7 +121,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     -*) echo "unknown option: $1" >&2; exit 2 ;;
@@ -144,14 +166,17 @@ init_config_if_missing() {
 configure_toml() {
   local cfg="$1" sudo_cmd="${2:-}" mode_perm="${3:-600}" owner_spec="${4:-}"
   local apply_bind=0 bind_addr="" allow_lan=""
-  if [ "$LOOPBACK" -eq 1 ]; then
+  # A fresh install is local-only unless --share was given. An existing config
+  # keeps its working bind unless the caller explicitly asked to change it.
+  if [ "$BIND_EXPLICIT" -eq 1 ] || [ "$CREATED_CONFIG" -eq 1 ]; then
     apply_bind=1
-    bind_addr="127.0.0.1:8080"
-    allow_lan="false"
-  elif [ "$CREATED_CONFIG" -eq 1 ]; then
-    apply_bind=1
-    bind_addr="0.0.0.0:8080"
-    allow_lan="true"
+    if [ "$LOOPBACK" -eq 1 ]; then
+      bind_addr="127.0.0.1:8080"
+      allow_lan="false"
+    else
+      bind_addr="0.0.0.0:8080"
+      allow_lan="true"
+    fi
   fi
 
   local seeds_joined=""
@@ -409,6 +434,53 @@ detect_lan_cidrs() {
   '
 }
 
+read_bind_addr() {
+  local cfg="$1" sudo_cmd="${2:-}"
+  if [ -n "$sudo_cmd" ]; then
+    $sudo_cmd awk '/^\[gateway\]/{g=1;next}/^\[/{g=0}g && /^[[:space:]]*bind_addr[[:space:]]*=/{print;exit}' "$cfg" 2>/dev/null | sed 's/.*= *//; s/"//g'
+  else
+    awk '/^\[gateway\]/{g=1;next}/^\[/{g=0}g && /^[[:space:]]*bind_addr[[:space:]]*=/{print;exit}' "$cfg" 2>/dev/null | sed 's/.*= *//; s/"//g'
+  fi
+}
+
+# Show exactly what sharing would expose, and the firewall commands it implies.
+# This function never changes a firewall rule; --apply-firewall is separate.
+preview_sharing() {
+  local cfg="$1" cfg_sudo="${2:-}" bind port
+  bind="$(read_bind_addr "$cfg" "$cfg_sudo")"
+  port="$(read_gateway_port "$cfg" "$cfg_sudo")"
+  if [ "$LOOPBACK" -eq 1 ]; then
+    echo "[lm-swarm-install] sharing: local-only (bind ${bind:-127.0.0.1:8080}); only this host can connect"
+    echo "[lm-swarm-install] auth: gateway_api_key and admin_api_key are still required"
+    echo "[lm-swarm-install] no firewall rules were read or changed"
+    return 0
+  fi
+  echo "[lm-swarm-install] sharing: ${SHARE:-lan} (bind ${bind:-0.0.0.0:8080})"
+  echo "[lm-swarm-install] transport: plain HTTP on the shared network; API keys are required for every call"
+  local found=0
+  while IFS= read -r _cidr; do
+    [ -n "$_cidr" ] || continue
+    found=1
+    echo "[lm-swarm-install] LAN interface: $_cidr"
+  done < <(detect_lan_cidrs)
+  if command -v tailscale >/dev/null 2>&1 && tailscale ip -4 >/dev/null 2>&1; then
+    found=1
+    echo "[lm-swarm-install] Tailscale interface: $(tailscale ip -4 | head -n1) (tailscale0)"
+  fi
+  [ "$found" -eq 1 ] || echo "[lm-swarm-install] no LAN or Tailscale interface detected"
+  echo "[lm-swarm-install] firewall changes that sharing would need:"
+  echo "[lm-swarm-install]   sudo ufw allow in on tailscale0 to any port $port proto tcp"
+  while IFS= read -r _cidr; do
+    [ -n "$_cidr" ] || continue
+    echo "[lm-swarm-install]   sudo ufw allow from $_cidr to any port $port proto tcp"
+  done < <(detect_lan_cidrs)
+  if [ "$APPLY_FIREWALL" -eq 1 ]; then
+    configure_linux_firewall "$cfg" "$cfg_sudo"
+  else
+    echo "[lm-swarm-install] no firewall changes applied (pass --apply-firewall to apply them)"
+  fi
+}
+
 configure_linux_firewall() {
   [ "$LOOPBACK" -eq 0 ] || return 0
   local cfg="$1" cfg_sudo="${2:-}"
@@ -497,13 +569,19 @@ case "$(uname -s)" in
       if [ -f "${HOME}/.cargo/bin/lm-swarm" ] && [ -w "${HOME}/.cargo/bin/lm-swarm" ]; then
         install -m 755 "$BINARY" "${HOME}/.cargo/bin/lm-swarm"
       fi
+      # The daemon serves the built console at / and finds it here.
+      UI_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/lm-swarm/frontend"
+      if [ -d "$ROOT/frontend/dist" ]; then
+        mkdir -p "$UI_DIR"
+        cp -a "$ROOT/frontend/dist/." "$UI_DIR/"
+      fi
       init_config_if_missing "$BIN_DIR/lm-swarm" "$CONFIG" "" "600"
       configure_toml "$CONFIG" "" "600" ""
       CONFIG="$(cd "$(dirname "$CONFIG")" && pwd)/$(basename "$CONFIG")"
       # The user unit waits for network-online and tailscaled, then restarts
       # itself after a crash (Restart=always, RestartSec=3, no start limit).
       render_unit "$USER_UNIT_SOURCE" "$UNIT_DIR/lm-swarm.service" "$BIN_DIR/lm-swarm" "$CONFIG"
-      configure_linux_firewall "$CONFIG" ""
+      preview_sharing "$CONFIG" ""
       systemctl --user daemon-reload
       # Restart rather than `enable --now`: an already-running unit would keep the old binary.
       systemctl --user enable lm-swarm.service
@@ -524,6 +602,10 @@ case "$(uname -s)" in
 
       echo "[lm-swarm-install] installing binary"
       sudo install -o root -g root -m 755 "$BINARY" "$OPT_DIR/lm-swarm"
+      if [ -d "$ROOT/frontend/dist" ]; then
+        sudo mkdir -p /usr/local/share/lm-swarm/frontend
+        sudo cp -a "$ROOT/frontend/dist/." /usr/local/share/lm-swarm/frontend/
+      fi
 
       echo "[lm-swarm-install] writing config"
       init_config_if_missing "$OPT_DIR/lm-swarm" "$CONFIG" "sudo" "640"
@@ -531,7 +613,7 @@ case "$(uname -s)" in
       sudo chown root:lm-swarm "$CONFIG"
       sudo chmod 640 "$CONFIG"
 
-      configure_linux_firewall "$CONFIG" "sudo"
+      preview_sharing "$CONFIG" "sudo"
 
       echo "[lm-swarm-install] installing systemd service"
       sudo cp "$UNIT_SOURCE" /etc/systemd/system/lm-swarm.service
@@ -564,6 +646,7 @@ case "$(uname -s)" in
     echo "[lm-swarm-install] writing config"
     init_config_if_missing /opt/lm-swarm/lm-swarm "$CONFIG" "sudo" "600"
     configure_toml "$CONFIG" "sudo" "600" "lm-swarm:staff"
+    preview_sharing "$CONFIG" "sudo"
     sudo chown lm-swarm:staff "$CONFIG"
     sudo chmod 600 "$CONFIG"
     sudo touch /var/log/lm-swarm.log /var/log/lm-swarm.err.log

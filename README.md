@@ -66,12 +66,13 @@
 | **Live Swarm Topology Graph** | Interactive pan/zoom SVG + HTML rig map (`Topology` view tab) with **Fit to View**, **Radial** & **Pipeline** auto-layouts, persisted node coordinates, Tailscale `rtt_ms` & `Direct`/`Relay` link pills, real-time color-coded traffic pulses from `/api/swarm/tail`, traffic filter + rolling hop ticker, and inline node quick-action inspector popover. |
 | **Multi-Node Persistent Swarm Terminal** | Decoupled PTY lifecycle (`@xterm/xterm@6` WebGL/DOM) with 128 KB UTF-8-safe scrollback ring buffer & `last_seq` delta replay, process-group cleanup (`killpg`/Job Objects), horizontal/vertical splits, **Broadcast Input ("Sync Panes")**, OSC 133 **"Send to Coder"**, clickable compiler `file:line` jumps, `Ctrl+K` AI command bar, `Ctrl+F` search, and live **Swarm / MCP Tail** tab. |
 | **Closed-Loop Agentic IDE** | Composer modes **Ask**, **Plan**, and **Agent**. Ask and Plan stay read-only. Agent runs a capped tool loop in the IDE workspace, verifies the project, repairs up to three times, and can roll the whole turn back from a checkpoint. |
+| **Chat Output, Swarm Triage & Deterministic Diagnosis** | The center pane adds **Chat Output** and **Triage** tabs. **Diagnose** (composer) or **Diagnose this node** (topology inspector) runs a read-only, model-independent check of the coordinator, worker gateway, real model backend, loaded model, and job eligibility. Triage shows the five-step route, the first blocker, measured facts, and per-GPU VRAM. Natural prompts such as “Why is this node not taking jobs?” use the same path. |
 
 ---
 
 ## Visual Tour & Live Operator Console
 
-Every node runs `lm-swarm` (`daemon/`). The coordinator's Vite + React console (`frontend/`, `:5173`) streams real-time CPU thermals (`k10temp` / `coretemp` / `hwmon`), per-card GPU VRAM/fan/utilization (`nvidia-smi` / sysfs), measured RAM (`sysinfo`), peer operational state (`online` / `draining` / `degraded`), link quality, and live multi-agent pipelines.
+Every node runs `lm-swarm` (`daemon/`). The installed daemon serves the built Vite + React console at `http://127.0.0.1:8080/`; `:5173` is only for Vite development. It streams real-time CPU thermals (`k10temp` / `coretemp` / `hwmon`), per-card GPU VRAM/fan/utilization (`nvidia-smi` / sysfs), measured RAM (`sysinfo`), peer operational state (`online` / `draining` / `degraded`), link quality, and live multi-agent pipelines.
 
 ### Wide Desktop & Responsive Narrow Layouts
 
@@ -95,6 +96,15 @@ In `direct`, `swarm`, `consensus`, or `resource-saver` modes, sandboxed agent lo
 
 ![Explicit VRAM broker refusal when a model exceeds safe GPU/memory headroom](docs/images/broker-refusal.png)
 
+### Chat Output, Triage & "Diagnose this node"
+
+The center workspace has two diagnostics tabs beside the file editor. **Chat Output** shows the full streamed transcript, tool cards, attachments, and trace links. **Triage** keeps the evidence for the selected run. Both share one run state: closing Chat Output does not cancel the reply, and reopening it shows the existing answer.
+- **`Ctrl+Shift+O`** opens Chat Output; **`Ctrl+Shift+D`** opens Triage. The Command Palette has the same actions.
+- **Diagnose** sits beside the composer. **Diagnose this node** sits in the topology inspector. A named node is resolved against the registry; an unknown name does not fall back to a different machine silently.
+- The route strip is **Coordinator → Worker gateway → Model backend → Model loaded → Eligible for job**. Each step says Passed, Failed, Unknown, or Not checked, and the first blocker appears above the raw facts.
+- The engine measures real state. It probes the model REST server, reads the trusted peer's signed node status, uses one GPU card at a time, and never treats a busy model as a failed one.
+- Diagnosis is read-only. It does not run shell commands, restart services, change trust, load models, or apply repairs. Copy redacts credential-shaped values.
+
 ---
 
 ## Live Swarm Topology Graph
@@ -105,7 +115,7 @@ Switch the center workspace to **Topology** from the top header (or run **Open S
 - **Rig Cards & Thrash-Guard Visibility**: Displays hostname, OS badge, Tailscale IP (`100.64.0.0/10`), **Coordinator** tag, live LED operational state (`online` / `draining` / `degraded`), **Model Locked** / **KV-Pinned** / `in_flight_requests` indicators, a 20-segment VRAM meter with a **15% / 1536 MB Thrash-Guard floor marker**, loaded models, role tags, and advertised MCP tool count.
 - **Tailscale Paths & Directed Traffic Pulses**: Curved Bézier links render live `rtt_ms` + `Direct` / `Relay` status and animate directional pulses driven by `/api/swarm/tail` (`inference`, `mcp_call`, `mcp_result`, `pipeline_handoff`, `critique_loop`, and red dashed `failover` flashes), filterable via **All | Inference | MCP | Pipeline** alongside a rolling 10-hop ticker.
 - **NIC Load vs. Path Health**: Rig cards carry a compact `RX/TX` row and a 1 px saturation bar (`idle` -> `saturated`) with a tooltip (`NIC 62% of 1 Gb/s · RX 74.2 MB/s · TX 12.1 MB/s`). A `LAN busy` pill appears only when local NIC load, not a WireGuard path, is the likely bottleneck; relayed cards are dimmed with a `relay` pill.
-- **Inline Quick-Action Inspector**: Click any rig card to toggle **Drain / Pause**, toggle **Model Lock**, **Open Node Terminal**, run **Test Inference**, inspect advertised MCP tools and permission tiers, or press **Run Triage** for a peer-generated root cause and command.
+- **Inline Quick-Action Inspector**: Click any rig card to toggle **Drain / Pause**, toggle **Model Lock**, **Open Node Terminal**, run **Test Inference**, inspect advertised MCP tools and permission tiers, press **Diagnose this node** for the deterministic read-only route, or press **Run Triage** for a peer-generated root cause and command.
 
 ---
 
@@ -313,7 +323,7 @@ cd frontend && npm install && npm run build && cd ..
 
 ### 2. Install & Run on Ubuntu Linux
 
-`services/install.sh` defaults to `0.0.0.0:8080` (`allow_plaintext_lan = true`), merges `--seed` peers and API keys cleanly, opens TCP `8080` for `tailscale0` + local LAN (`ufw` / `firewalld`), and starts `lm-swarm.service`. The unit waits for `network-online.target` and `tailscaled.service`, then uses `Restart=always`, `RestartSec=3`, and no start-rate limit:
+`services/install.sh` makes a fresh install **local-only** (`127.0.0.1:8080`, `allow_plaintext_lan = false`). Pass `--share lan` or `--share tailscale` to expose the gateway; the installer previews the bind address, interfaces, key requirements and the exact firewall commands, but changes no firewall rule unless you also pass `--apply-firewall`. Existing configs keep their settings on upgrade. The unit waits for `network-online.target` and `tailscaled.service`, then uses `Restart=always`, `RestartSec=3`, and no start-rate limit:
 
 ```bash
 # Recommended on desktop/workstation rigs: systemd --user service (sees user's `lms` CLI & LM Studio)
@@ -330,7 +340,9 @@ services/install.sh --user --build --inference-url http://127.0.0.1:11434/v1
 # System-wide service (installs to /opt/lm-swarm, config in /etc/lm-swarm/lm-swarm.toml):
 services/install.sh --build
 
-# Desktop Console launcher (ensures daemon + Vite console at :5173 are running and opens browser):
+# The installer copies frontend/dist into the user data directory, so the
+# installed daemon serves the console at http://127.0.0.1:8080/.
+# Desktop development launcher (daemon + Vite console at :5173):
 ./launch.sh
 ```
 
@@ -352,7 +364,28 @@ Requires `lm-swarm.exe` built natively on Windows (`cargo build --release`) and 
 
 ### 4. macOS & Manual Run
 
-- **macOS**: `services/install.sh` installs the LaunchDaemon plist (`services/macos/io.lmswarm.node.plist`) and supports `--build`, `--inference-url`, `--seed`, `--gateway-key`, `--admin-key`, and `--loopback`.
+- **macOS**: `services/install.sh` installs the LaunchDaemon plist (`services/macos/io.lmswarm.node.plist`) and supports `--build`, `--inference-url`, `--seed`, `--gateway-key`, `--admin-key`, `--share`, and `--loopback`.
+
+### Two-node setup
+
+![First-run two-node guide](docs/images/two-node-guide.png)
+
+1. **Install node A locally.** `services/install.sh --user --build` keeps the gateway on `127.0.0.1:8080`. Open `http://127.0.0.1:8080` and set the gateway and admin keys from `lm-swarm.toml` in the header.
+2. **Connect a model backend.** Start LM Studio or Ollama, then `services/install.sh --user --inference-url http://127.0.0.1:1234/v1` (or `:11434/v1`). The first-run guide shows `GET /health` and the loaded models; load one model before continuing.
+3. **Share node A and install node B.** Rerun node A with `services/install.sh --user --share lan` (review the preview, add `--apply-firewall` only if you accept the rules). On node B run the same install plus `--seed <node-A-ip>:8080`.
+4. **Approve node B.** Open **Nodes** on node A and approve the pending peer. Discovery only finds peers; it never grants trust. Until approval, the peer stays in the pending list.
+5. **Send one test prompt.** Use the first-run guide's **Send** button or the chat panel. The response headers name the node that served it (`x-swarm-node-name`); the trace drawer shows the routing reason.
+
+Support and verification:
+
+| Platform | Install | Launch | Verified command |
+| --- | --- | --- | --- |
+| Ubuntu Linux | `services/install.sh --user --build` | systemd user unit | `systemctl --user status lm-swarm`, `curl -s localhost:8080/health` |
+| Windows 11 | `services/windows/install-lm-swarm.ps1` (WinSW + Windows SDK) | WinSW service | `cargo build --release`, then the service's health URL |
+| macOS | `services/install.sh --build` (LaunchDaemon) | launchd | `launchctl list | grep lmswarm`, health URL |
+
+CI runs Linux Rust checks, Windows `cargo check`/`build`, macOS (build plus startup smoke), and the frontend typecheck, tests, and production build. Live LM Studio, Ollama and real-GPU checks are labeled separately in [`docs/PLATFORMS.md`](docs/PLATFORMS.md); fixture backends cover the CI smoke path.
+
 - **Manual foreground run**:
   ```bash
   ./target/release/lm-swarm --init-config lm-swarm.toml
@@ -391,8 +424,8 @@ inference_port = 1234
 inference_url = null                    # e.g. "http://127.0.0.1:11434/v1" for Ollama
 
 [gateway]
-bind_addr = "0.0.0.0:8080"
-allow_plaintext_lan = true              # required for non-loopback HTTP when TLS is unset
+bind_addr = "127.0.0.1:8080"          # local-only default; share with --share lan
+allow_plaintext_lan = false            # set true only for non-loopback HTTP without TLS
 proxy_via_gateway = true                # proxy peer inference through :8080 SSE gateway
 request_timeout_secs = 300
 max_request_body_bytes = 16777216       # 16 MiB
@@ -485,6 +518,7 @@ Full schema details live in [`docs/API.md`](docs/API.md).
 | **MCP Approvals** | `/api/mcp/approvals/{approval_id}` | `POST` | gateway or admin | Approve or deny a pending `mutating`/`restricted` MCP tool call |
 | **MCP Lockdown** | `/api/mcp/lockdown` | `GET` / `POST` | admin key | Read the swarm-wide read-only kill switch, or set `{"engaged": true}` / `{"engaged": false}` |
 | **Auto Routing** | `/v1/chat/completions` with `"model": "auto"` | `POST` | gateway / signed node | Pre-flight tier (`light` / `standard` / `heavy`) with automatic model and node selection |
+| **Diagnose** | `/api/diagnose` | `POST` | admin key | Deterministic, read-only route check for one node and optional pipeline run; accepts no arbitrary address and runs no repair |
 | **Fault Triage** | `/api/nodes/{id}/triage` | `POST` | admin key | Pack the node's telemetry ring and ask a healthy warm peer for a hypothesis and one diagnostic command |
 | **Traces** | `/api/traces`, `/api/traces/slow`, `/api/traces/{trace_id}` | `GET` | admin key | Recent W3C traces, slow traces (>= 1.5 s), and the span tree with relative `start_ms` |
 | **Memories** | `/api/memories`, `/api/memories/{id}` | `GET` / `POST` / `PATCH` / `DELETE` | admin key | List (`q` uses FTS5), create, update and delete one workspace memory |
@@ -517,10 +551,10 @@ Full schema details live in [`docs/API.md`](docs/API.md).
 # Strict lint across daemon & integration tests
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run all 535 Rust tests (513 unit + 17 network_resilience + 4 qr + 1 shutdown)
+# Run all 620 Rust tests (598 unit + 17 network_resilience + 4 qr + 1 shutdown)
 cargo test --workspace
 
-# Frontend TypeScript check, unit tests (32 tests), and production Vite build
+# Frontend TypeScript check, unit tests (69 tests), and production Vite build
 cd frontend && ./node_modules/.bin/tsc --noEmit && npm test && npm run build
 ```
 
@@ -574,6 +608,9 @@ Temu_Borg/
 - **No Cross-Node Tensor Splitting for LM Studio**: LM Studio executes each completion on a single node; parallel pipeline branches and concurrent chat requests scale across nodes. Multi-node `.gguf` RPC splitting requires optional `llama.enabled = true` with local `llama-server` / `rpc-server`.
 - **Per-Card VRAM**: Multiple GPUs on one host are admitted individually rather than summed into one pool.
 - **Windows Native Builds**: Require MSVC linker + Windows SDK libraries (or `lld-link` + SDK) and `winsw.exe` next to [`services/windows/install-lm-swarm.ps1`](services/windows/install-lm-swarm.ps1).
+- **Diagnosis Run History**: Triage keeps runs in session storage, so a full reload starts a new history. The deterministic report is not written to SQLite.
+- **Orchestrator Tool Policy**: Orchestrator tasks run tools in read-only Plan mode until an interactive approval channel exists. Pipeline requests cannot disable approval for mutating tools.
+- **Handoff**: The target must be trusted and execution-ready. The source is demoted only after the target confirms the coordinator role; a later failure rolls the target back. There is no quorum or fencing, so a network partition can still produce two coordinators.
 
 ---
 

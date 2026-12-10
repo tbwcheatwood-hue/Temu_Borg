@@ -130,7 +130,12 @@ impl Completer for GatewayCompleter {
         if request.cancel.load(Ordering::SeqCst) {
             return Err("cancelled".into());
         }
-        if request.tools && self.state.tools.enabled() {
+        // Lockdown keeps inference and read-only tools working but refuses
+        // every mutating tool path.
+        if request.tools
+            && self.state.tools.enabled()
+            && !self.state.mcp_router.lockdown().is_engaged()
+        {
             return self.complete_with_tools(&request).await;
         }
         self.complete_text(&request).await
@@ -250,10 +255,13 @@ impl GatewayCompleter {
             max_tokens: Some(u64::from(request.max_tokens)),
             timeout: self.state.request_timeout,
             need_artifact: request.need_artifact,
+            // Orchestrator tasks have no interactive approval channel. Plan
+            // mode offers read-only tools only, so a caller cannot mutate files
+            // or run commands without a user decision.
             approval: None,
             node_id: resolved.node_id.clone(),
             node_name: resolved.node_name.clone(),
-            ide_mode: crate::tools::ide_loop::IdeMode::Legacy,
+            ide_mode: crate::tools::ide_loop::IdeMode::Plan,
             max_steps: 0,
             diff_review: false,
         };

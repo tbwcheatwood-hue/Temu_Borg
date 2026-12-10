@@ -35,6 +35,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
 pub mod assimilate;
@@ -311,10 +312,7 @@ pub fn app(state: GatewayState) -> AxumRouter {
             require_api_key,
         ));
     let admin: AxumRouter<GatewayState> = AxumRouter::new()
-        .route(
-            "/api/node/role",
-            get(nodes::get_node_role).post(nodes::post_node_role),
-        )
+        .route("/api/node/role", get(nodes::get_node_role))
         .route("/api/nodes", get(nodes::list_nodes))
         .route("/api/nodes/add", post(nodes::add_node))
         .route(
@@ -328,6 +326,14 @@ pub fn app(state: GatewayState) -> AxumRouter {
         .route(
             "/api/nodes/{node_id}",
             get(nodes::get_node).delete(nodes::remove_node),
+        )
+        .route(
+            "/api/nodes/{node_id}/role",
+            post(nodes::set_node_role_proxy),
+        )
+        .route(
+            "/api/nodes/{node_id}/handoff",
+            post(nodes::handoff_node),
         )
         .route("/api/nodes/{node_id}/trust", post(nodes::set_node_trust))
         .route("/api/nodes/{node_id}/connect", post(nodes::connect_node))
@@ -389,6 +395,7 @@ pub fn app(state: GatewayState) -> AxumRouter {
             get(nodes::get_mcp_lockdown).post(nodes::set_mcp_lockdown),
         )
         .route("/api/nodes/{node_id}/triage", post(nodes::triage_node))
+        .route("/api/diagnose", post(nodes::diagnose_node))
         .route(
             "/api/memories",
             get(memory::list_memories).post(memory::create_memory),
@@ -529,6 +536,7 @@ pub fn app(state: GatewayState) -> AxumRouter {
         );
     let worker_api: AxumRouter<GatewayState> = AxumRouter::new()
         .route("/api/node/drain", post(nodes::drain_self))
+        .route("/api/node/role", post(nodes::post_node_role))
         .route("/api/mcp/tools", get(nodes::list_local_mcp_tools))
         .route("/api/mcp/execute", post(nodes::execute_local_mcp_tool))
         .layer(axum::middleware::from_fn_with_state(
@@ -539,12 +547,13 @@ pub fn app(state: GatewayState) -> AxumRouter {
             state.clone(),
             require_worker_or_key,
         ));
-    AxumRouter::new()
-        .route("/", get(root_redirect))
-        .route("/health", get(health))
-        .route("/telemetry", get(telemetry_ws))
-        .route("/api/swarm/tail/ws", get(tail::tail_ws))
-        .merge(v1)
+    with_ui(
+        AxumRouter::new()
+            .route("/health", get(health))
+            .route("/telemetry", get(telemetry_ws))
+            .route("/api/swarm/tail/ws", get(tail::tail_ws)),
+    )
+    .merge(v1)
         .merge(admin)
         .merge(pipelines_router)
         .merge(node_api)
@@ -992,11 +1001,11 @@ async fn node_identity(State(state): State<GatewayState>) -> Response {
             .collect();
         (loaded, models_json, tc_count)
     };
-    let backend_installed =
-        tokio::time::timeout(Duration::from_millis(500), state.lms.is_installed())
-            .await
-            .unwrap_or(false);
-    let backend_status = if backend_installed {
+    let backend_online = matches!(
+        tokio::time::timeout(Duration::from_millis(800), state.lms.server_running()).await,
+        Ok(Ok(true))
+    );
+    let backend_status = if backend_online {
         "online"
     } else {
         "unavailable"
@@ -1148,6 +1157,66 @@ async fn root_redirect() -> axum::response::Redirect {
     axum::response::Redirect::to("/health")
 }
 
+/// Add the built console when it exists. The API keeps its own routes; only
+/// `/` and `/assets/*` are handled here, so an unknown API path never returns
+/// HTML by accident.
+fn with_ui(app: AxumRouter<GatewayState>) -> AxumRouter<GatewayState> {
+    let Some(dir) = find_ui_dir(ui_dir_candidates()) else {
+        return app.route("/", get(root_redirect));
+    };
+    app.route_service("/", ServeFile::new(dir.join("index.html")))
+        .nest_service("/assets", ServeDir::new(dir.join("assets")))
+}
+
+fn ui_dir_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(dir) = std::env::var("LM_SWARM_UI_DIR")
+        && !dir.trim().is_empty()
+    {
+        out.push(PathBuf::from(dir));
+    }
+    out.push(PathBuf::from("frontend/dist"));
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(bin_dir) = exe.parent()
+    {
+        out.push(bin_dir.join("frontend/dist"));
+        if let Some(prefix) = bin_dir.parent() {
+            out.push(prefix.join("share/lm-swarm/frontend"));
+            out.push(prefix.join("frontend/dist"));
+        }
+    }
+    if let Some(data) = dirs_next::data_dir() {
+        out.push(data.join("lm-swarm/frontend"));
+    }
+    out.push(PathBuf::from("/usr/local/share/lm-swarm/frontend"));
+    out.push(PathBuf::from("/usr/share/lm-swarm/frontend"));
+    out
+}
+
+fn find_ui_dir(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    candidates
+        .into_iter()
+        .find(|dir| dir.join("index.html").is_file() && dir.join("assets").is_dir())
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+
+    #[test]
+    fn ui_dir_requires_an_index_and_assets() {
+        let dir = std::env::temp_dir().join(format!("lm-swarm-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(find_ui_dir([dir.clone()]).is_none());
+        std::fs::write(dir.join("index.html"), "<div id=\"root\"></div>").unwrap();
+        assert!(find_ui_dir([dir.clone()]).is_none());
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        assert_eq!(find_ui_dir([dir.clone()]), Some(dir.clone()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 async fn health(State(state): State<GatewayState>) -> axum::Json<serde_json::Value> {
     let identity = state.swarm.identity();
     let info = state.swarm.node_info(&identity);
@@ -1159,11 +1228,11 @@ async fn health(State(state): State<GatewayState>) -> axum::Json<serde_json::Val
         .read()
         .unwrap()
         .loaded_models_on(&identity);
-    let backend_installed =
-        tokio::time::timeout(Duration::from_millis(500), state.lms.is_installed())
-            .await
-            .unwrap_or(false);
-    let backend_status = if backend_installed {
+    let backend_online = matches!(
+        tokio::time::timeout(Duration::from_millis(800), state.lms.server_running()).await,
+        Ok(Ok(true))
+    );
+    let backend_status = if backend_online {
         "online"
     } else {
         "unavailable"

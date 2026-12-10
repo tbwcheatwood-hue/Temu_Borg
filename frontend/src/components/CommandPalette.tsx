@@ -86,6 +86,9 @@ export function CommandPalette() {
     memoryWorkspace,
     setMemoryWorkspace,
     bumpMemoryRefresh,
+    setCenterTab,
+    requestDiagnosis,
+    focusedNodeId,
   } = useWorkspace();
   const { commandPaletteOpen, setCommandPaletteOpen } = useCommandPalette();
 
@@ -143,6 +146,30 @@ export function CommandPalette() {
 
   const items = useMemo<PaletteItem[]>(() => {
     const list: PaletteItem[] = [
+      {
+        id: "center:chat-output",
+        category: "Center",
+        label: "Open Chat Output",
+        hint: "Ctrl+Shift+O",
+        keywords: "chat transcript conversation reply streaming output",
+        run: () => setCenterTab({ kind: "chat" }),
+      },
+      {
+        id: "center:triage",
+        category: "Center",
+        label: "Open Triage",
+        hint: "Ctrl+Shift+D",
+        keywords: "diagnose diagnostics checks evidence blocker route",
+        run: () => setCenterTab({ kind: "triage" }),
+      },
+      {
+        id: "swarm:diagnose-selected",
+        category: "Swarm",
+        label: "Diagnose Selected Node",
+        hint: focusedNodeId ? "selected node" : "this node",
+        keywords: "diagnose why not taking jobs refused unreachable model vram",
+        run: () => requestDiagnosis({ nodeId: focusedNodeId ?? undefined }),
+      },
       {
         id: "swarm:open-topology",
         category: "Swarm",
@@ -424,6 +451,28 @@ export function CommandPalette() {
         run: () => focusNodeSettings(node.node_id),
       });
     }
+
+    list.push({
+      id: "onboarding:guide",
+      category: "Swarm",
+      label: "Open Two-Node Setup Guide",
+      hint: "backend, model, peer approval, first prompt",
+      keywords: "onboarding first run setup guide two node",
+      run: () => {
+        window.dispatchEvent(new CustomEvent("lm-swarm:open-guide"));
+      },
+    });
+
+    list.push({
+      id: "swarm:handoff",
+      category: "Swarm",
+      label: "Guided Coordinator Handoff",
+      hint: "drain, demote, promote and verify a worker",
+      keywords: "coordinator worker handoff transfer promote demote drain",
+      run: () => {
+        window.dispatchEvent(new CustomEvent("lm-swarm:open-handoff"));
+      },
+    });
 
     list.push({
       id: "mcp:refresh-upstreams",

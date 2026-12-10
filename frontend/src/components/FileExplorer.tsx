@@ -65,6 +65,7 @@ export function FileExplorer() {
     agentTouched,
     queueChatAttachment,
     closeAllFiles,
+    openFiles,
   } = useWorkspace();
   const [fsNode, setFsNode] = useState("");
   const [nodes, setNodes] = useState<NodeInfo[]>([]);
@@ -172,8 +173,18 @@ export function FileExplorer() {
     void refreshTree();
   }, [activeActivity, refreshTree, showIgnored]);
 
+  const confirmDiscardDirty = (action: string): boolean => {
+    const dirty = openFiles.filter((file) => file.dirty);
+    if (dirty.length === 0) return true;
+    const names = dirty.slice(0, 3).map((file) => file.name).join(", ");
+    return window.confirm(
+      `${dirty.length} open file${dirty.length === 1 ? " has" : "s have"} unsaved changes (${names}). ${action} and discard them?`,
+    );
+  };
+
   const chooseNode = (nodeId: string) => {
     if (nodeId === fsNode) return;
+    if (!confirmDiscardDirty("Switch node")) return;
     setActiveFsNode(nodeId || null);
     closeAllFiles();
     setOpenDirs(new Set());
@@ -186,6 +197,7 @@ export function FileExplorer() {
   const switchWorkspace = async (nextPath: string) => {
     const trimmed = nextPath.trim();
     if (!trimmed) return;
+    if (!confirmDiscardDirty("Switch workspace")) return;
     try {
       const body = await fsSetWorkspace(trimmed);
       setWorkspaceInfo(body);

@@ -18,6 +18,10 @@ import { ToastStack } from "./components/ToastStack";
 import { TraceWaterfallDrawer } from "./components/TraceWaterfallDrawer";
 import { MemoryInspectorDrawer } from "./components/MemoryInspectorDrawer";
 import { AssimilateModal } from "./components/AssimilateModal";
+import { OnboardingGuide } from "./components/OnboardingGuide";
+import { HandoffDialog } from "./components/HandoffDialog";
+import { ADVANCED_KEY, ONBOARDING_KEY } from "./lib/onboardingHelpers";
+import { getChatSnapshot, subscribeChat } from "./lib/chatRuntime";
 
 const SIDEBAR_MIN = 15;
 const SIDEBAR_MAX = 50;
@@ -145,6 +149,7 @@ export default function App() {
     theme,
     activeActivity,
     setActiveActivity,
+    triggerNodesRefresh,
     centerView,
     requestExplorerSearch,
     openTrace,
@@ -152,6 +157,10 @@ export default function App() {
     closeTrace,
     traceDrawer,
     recentTraceIds,
+    centerTab,
+    setCenterTab,
+    markChatUnread,
+    clearChatUnread,
   } = useWorkspace();
   const { commandPaletteOpen, setCommandPaletteOpen } = useCommandPalette();
 
@@ -174,6 +183,21 @@ export default function App() {
   useResizable(terminalRef, "y", () => terminalHeight, setTerminalHeight, TERMINAL_MIN, TERMINAL_MAX, centerRect, true);
   useResizable(assistantRef, "x", () => assistantWidth, setAssistantWidth, ASSISTANT_MIN, ASSISTANT_MAX, mainRect, true);
 
+  // One unread badge per completed reply, only while another tab is active.
+  const lastChatCount = useRef(getChatSnapshot().messages.length);
+  useEffect(() => {
+    return subscribeChat(() => {
+      const snap = getChatSnapshot();
+      if (snap.messages.length > lastChatCount.current && centerTab.kind !== "chat") {
+        markChatUnread();
+      }
+      lastChatCount.current = snap.messages.length;
+    });
+  }, [centerTab, markChatUnread]);
+  useEffect(() => {
+    if (centerTab.kind === "chat") clearChatUnread();
+  }, [centerTab, clearChatUnread]);
+
   // Global keyboard shortcuts (Command Palette, Sidebar, Terminal, Zen Focus)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -186,6 +210,16 @@ export default function App() {
       if (e.altKey && !e.ctrlKey && !e.metaKey && key === "k") {
         e.preventDefault();
         setCommandPaletteOpen(!commandPaletteOpen);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && key === "o") {
+        e.preventDefault();
+        setCenterTab({ kind: "chat" });
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && key === "d") {
+        e.preventDefault();
+        setCenterTab({ kind: "triage" });
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && key === "f") {
@@ -239,12 +273,44 @@ export default function App() {
     closeTrace,
     openTrace,
     recentTraceIds,
+    setCenterTab,
   ]);
 
   const [keyFlags, setKeyFlags] = useState(() => ({
     hasApiKey: Boolean(getApiKey()),
     hasAdminKey: Boolean(getAdminKey()),
   }));
+  const [onboardingDone, setOnboardingDone] = useState(
+    () => window.localStorage.getItem(ONBOARDING_KEY) === "1",
+  );
+  const [guideOpen, setGuideOpen] = useState(
+    () => window.localStorage.getItem(ONBOARDING_KEY) !== "1",
+  );
+  const [advanced, setAdvanced] = useState(
+    () => window.localStorage.getItem(ADVANCED_KEY) === "1",
+  );
+  const [handoffOpen, setHandoffOpen] = useState(false);
+  // Advanced panes stay mounted but collapsed until the guide is done or the
+  // person explicitly unlocks them.
+  const advancedLocked = !onboardingDone && !advanced;
+  type SidebarTab = "explorer" | "nodes" | "pipelines";
+  const sidebarTabs: readonly SidebarTab[] = advancedLocked
+    ? ["explorer", "nodes"]
+    : ["explorer", "nodes", "pipelines"];
+  useEffect(() => {
+    if (advancedLocked && activeActivity === "pipelines") setActiveActivity("explorer");
+  }, [advancedLocked, activeActivity, setActiveActivity]);
+  // The command palette can reopen both guided flows.
+  useEffect(() => {
+    const openGuide = () => setGuideOpen(true);
+    const openHandoff = () => setHandoffOpen(true);
+    window.addEventListener("lm-swarm:open-guide", openGuide);
+    window.addEventListener("lm-swarm:open-handoff", openHandoff);
+    return () => {
+      window.removeEventListener("lm-swarm:open-guide", openGuide);
+      window.removeEventListener("lm-swarm:open-handoff", openHandoff);
+    };
+  }, []);
 
   const handleKeysChange = useCallback((hasApiKey: boolean, hasAdminKey: boolean) => {
     setKeyFlags((prev) =>
@@ -265,7 +331,7 @@ export default function App() {
               style={{ width: `${sidebarWidth}%` }}
             >
               <div className="flex items-center gap-1 px-2 py-1.5 border-b border-border bg-elevated/60 shrink-0">
-                {(["explorer", "nodes", "pipelines"] as const).map((tab) => (
+                {sidebarTabs.map((tab) => (
                   <button
                     key={tab}
                     type="button"
@@ -279,6 +345,35 @@ export default function App() {
                     {tab}
                   </button>
                 ))}
+                {advancedLocked && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAdvanced(true);
+                      window.localStorage.setItem(ADVANCED_KEY, "1");
+                    }}
+                    className="btn px-1.5 py-0.5 text-[10px] text-muted hover:text-foreground"
+                    title="Show terminals, pipelines and memory controls"
+                  >
+                    Show advanced
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setGuideOpen(true)}
+                  className="btn px-1.5 py-0.5 text-[10px] text-muted hover:text-foreground"
+                  title="Reopen the two-node setup guide"
+                >
+                  Guide
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHandoffOpen(true)}
+                  className="btn px-1.5 py-0.5 text-[10px] text-muted hover:text-foreground"
+                  title="Guided coordinator handoff"
+                >
+                  Handoff
+                </button>
                 <button
                   type="button"
                   onClick={() => setSidebarCollapsed(true)}
@@ -317,28 +412,22 @@ export default function App() {
             >
               〉
             </button>
-            {(
-              [
-                { id: "explorer", label: "E", title: "Explorer" },
-                { id: "nodes", label: "N", title: "Nodes" },
-                { id: "pipelines", label: "P", title: "Pipelines" },
-              ] as const
-            ).map((item) => (
+            {sidebarTabs.map((item) => (
               <button
-                key={item.id}
+                key={item}
                 type="button"
                 onClick={() => {
-                  setActiveActivity(item.id);
+                  setActiveActivity(item);
                   setSidebarCollapsed(false);
                 }}
-                className={`w-6 h-6 rounded text-[10px] font-semibold flex items-center justify-center border ${
-                  activeActivity === item.id
+                className={`w-6 h-6 rounded text-[10px] font-semibold flex items-center justify-center border capitalize ${
+                  activeActivity === item
                     ? "border-accent/60 bg-accent/15 text-accent"
                     : "border-transparent text-muted hover:text-foreground hover:bg-elevated"
                 }`}
-                title={item.title}
+                title={item}
               >
-                {item.label}
+                {item[0]}
               </button>
             ))}
           </div>
@@ -350,7 +439,7 @@ export default function App() {
             {centerView === "topology" ? <SwarmTopologyView /> : <EditorArea />}
           </div>
 
-          {!terminalCollapsed && (
+          {!terminalCollapsed && !advancedLocked && (
             <div
               className="divider-y cursor-ns-resize select-none"
               ref={terminalRef}
@@ -363,7 +452,7 @@ export default function App() {
           <div
             style={terminalCollapsed ? undefined : { height: `${terminalHeight}%` }}
             className={
-              terminalCollapsed
+              terminalCollapsed || advancedLocked
                 ? "hidden"
                 : "border-t border-border bg-panel overflow-hidden min-h-0 shrink-0"
             }
@@ -371,7 +460,7 @@ export default function App() {
             <TerminalPanel />
           </div>
 
-          {terminalCollapsed && (
+          {terminalCollapsed && !advancedLocked && (
             <div className="flex items-center justify-between px-3 py-1 border-t border-border bg-elevated/60 text-[11px] shrink-0">
               <span className="text-muted">Terminal drawer collapsed (PTY sessions remain active)</span>
               <button
@@ -444,8 +533,27 @@ export default function App() {
       </footer>
 
       <TraceWaterfallDrawer />
-      <MemoryInspectorDrawer />
+      {!advancedLocked && <MemoryInspectorDrawer />}
       <AssimilateModal />
+      {guideOpen && (
+        <OnboardingGuide
+          onOpenNodes={() => {
+            setActiveActivity("nodes");
+            setSidebarCollapsed(false);
+          }}
+          onDone={() => {
+            window.localStorage.setItem(ONBOARDING_KEY, "1");
+            setOnboardingDone(true);
+            setGuideOpen(false);
+          }}
+        />
+      )}
+      {handoffOpen && (
+        <HandoffDialog
+          onClose={() => setHandoffOpen(false)}
+          onRefreshNodes={() => triggerNodesRefresh()}
+        />
+      )}
       <CommandPalette />
       <QuickOpen />
       <ToastStack />

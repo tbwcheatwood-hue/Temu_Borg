@@ -247,6 +247,12 @@ pub fn parse_ledger(text: &str) -> Result<Vec<LedgerEntry>, SyncError> {
 
     for line in normalized.split('\n') {
         if line.trim_start().starts_with(ENTRY_PREFIX) {
+            // A half-written comment line is a damaged ledger, not an empty one.
+            if !line.trim_end().ends_with("-->") {
+                return Err(SyncError::Invalid {
+                    detail: "unterminated ledger entry comment".into(),
+                });
+            }
             flush(&mut current, &mut out);
             pending_attrs = Some(parse_attrs(line));
             continue;
@@ -289,6 +295,16 @@ pub fn parse_ledger(text: &str) -> Result<Vec<LedgerEntry>, SyncError> {
     }
 
     flush(&mut current, &mut out);
+    let mut seen = std::collections::HashSet::new();
+    for entry in &out {
+        if let Some(id) = entry.id.as_deref()
+            && !seen.insert(id.to_string())
+        {
+            return Err(SyncError::Invalid {
+                detail: format!("duplicate ledger entry id '{id}'"),
+            });
+        }
+    }
     Ok(out)
 }
 

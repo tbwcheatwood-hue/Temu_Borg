@@ -145,6 +145,9 @@ pub struct NodeStatus {
     /// Runtime coordinator mode. Older peers omit it, which reads as `false`.
     #[serde(default)]
     pub is_coordinator: bool,
+    /// Real inference-server state: `online`, `offline`, or `unknown` on older peers.
+    #[serde(default)]
+    pub backend_status: String,
 }
 
 /// One model the peer actually has. Size is omitted when the peer does not know it.

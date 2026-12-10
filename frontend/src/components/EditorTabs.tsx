@@ -1,5 +1,5 @@
-// Editor tabs with dirty indicators. File contents live in the workspace
-// store and are synchronized with the real editor instances.
+// Center tab strip: open files, Chat Output and Triage share one strip so the
+// transcript has room without hiding the editor.
 import { useWorkspace } from "../lib/store";
 
 interface EditorTabProps {
@@ -51,8 +51,56 @@ export function EditorTab({ file, active, onSelect, onClose }: EditorTabProps) {
   );
 }
 
+function CenterButton({
+  active,
+  label,
+  hint,
+  badge,
+  onClick,
+}: {
+  active: boolean;
+  label: string;
+  hint: string;
+  badge?: number;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="tab"
+      aria-selected={active}
+      onClick={onClick}
+      className={`relative inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-t border shrink-0 transition-colors ${
+        active
+          ? "border-border-strong border-b-transparent bg-canvas text-foreground shadow-[inset_0_2px_0_rgb(var(--accent-rgb))]"
+          : "border-transparent text-muted hover:text-foreground hover:bg-elevated/50"
+      }`}
+      title={hint}
+    >
+      <span>{label}</span>
+      {badge ? (
+        <span
+          className="min-w-[1.1rem] rounded-full bg-accent text-accent-ink text-[9px] px-1 text-center font-semibold"
+          aria-label={`${badge} unread`}
+        >
+          {badge > 9 ? "9+" : badge}
+        </span>
+      ) : null}
+    </button>
+  );
+}
+
 export function EditorTabs() {
-  const { openFiles, activeFileId, setActiveFile, closeFile, closeOthers } = useWorkspace();
+  const {
+    openFiles,
+    activeFileId,
+    setActiveFile,
+    closeFile,
+    closeOthers,
+    centerTab,
+    setCenterTab,
+    chatUnread,
+  } = useWorkspace();
 
   return (
     <div
@@ -66,11 +114,28 @@ export function EditorTabs() {
         <EditorTab
           key={file.id}
           file={file}
-          active={file.id === activeFileId}
-          onSelect={setActiveFile}
+          active={centerTab.kind === "files" && file.id === activeFileId}
+          onSelect={(id) => {
+            setCenterTab({ kind: "files" });
+            setActiveFile(id);
+          }}
           onClose={closeFile}
         />
       ))}
+      <span className="w-px h-4 bg-border shrink-0 mx-0.5" aria-hidden="true" />
+      <CenterButton
+        active={centerTab.kind === "chat"}
+        label="Chat Output"
+        hint="Full conversation and streaming reply"
+        badge={centerTab.kind === "chat" ? 0 : chatUnread}
+        onClick={() => setCenterTab({ kind: "chat" })}
+      />
+      <CenterButton
+        active={centerTab.kind === "triage"}
+        label="Triage"
+        hint="Structured diagnostic checks and evidence"
+        onClick={() => setCenterTab({ kind: "triage" })}
+      />
       {openFiles.length > 1 && (
         <button
           type="button"

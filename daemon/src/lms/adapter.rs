@@ -47,6 +47,11 @@ impl LmsAdapter for LmsAdapterImpl {
         self.rest.list_models().await.is_ok()
     }
 
+    async fn server_running(&self) -> LmsResult<bool> {
+        // CLI presence says nothing about a running server. Ask the REST API.
+        self.rest.list_models().await.map(|_| true)
+    }
+
     async fn status(&self) -> LmsResult<LmsStatus> {
         match self.cli.status().await {
             Ok(status) => Ok(status),
@@ -115,10 +120,40 @@ impl LmsAdapter for LmsAdapterImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn default_adapter_has_cli_and_rest() {
         let a = LmsAdapterImpl::default();
         assert!(a.rest().base().starts_with("http://"));
+    }
+
+    #[tokio::test]
+    async fn server_probe_is_false_when_nothing_listens() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let adapter = LmsAdapterImpl::with_base(Some(&format!("http://{addr}")));
+        assert!(adapter.server_running().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn server_probe_is_true_when_rest_answers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await.unwrap();
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"data\":[],\"object\":\"list\"}",
+                )
+                .await
+                .unwrap();
+        });
+        let adapter = LmsAdapterImpl::with_base(Some(&format!("http://{addr}")));
+        assert!(adapter.server_running().await.unwrap());
+        server.await.unwrap();
     }
 }

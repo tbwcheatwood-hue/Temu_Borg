@@ -294,6 +294,18 @@ impl PipelineExecutor {
                 "node is in worker mode; coordinator pipeline execution is paused".to_string(),
             );
         }
+        // A draining node is handing off: accept no new coordinator work while
+        // its running jobs settle.
+        if self
+            .swarm
+            .node_info(&self.swarm.identity())
+            .is_some_and(|node| node.draining)
+        {
+            return Err(
+                "node is draining for a coordinator handoff; new pipeline runs are paused"
+                    .to_string(),
+            );
+        }
         let run_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = broadcast::channel(256);
         let initial_ctx = PipelineContext {
@@ -1691,6 +1703,29 @@ mod tests {
             .start_run(crate::pipeline::architect_coder_critic_preset(), "x".into())
             .unwrap_err();
         assert!(error.contains("worker mode"), "{error}");
+        assert_eq!(exec.active_runs(), 0);
+    }
+
+    #[tokio::test]
+    async fn draining_coordinator_refuses_new_pipeline_runs() {
+        let (swarm, router, mcp_router) = setup_test_swarm(4096).await;
+        let completer = Arc::new(MockCompleter {
+            always_revise: false,
+            calls: Arc::new(AtomicUsize::new(0)),
+            seen_nodes: Arc::new(std::sync::Mutex::new(Vec::new())),
+        });
+        let exec = Arc::new(PipelineExecutor::with_completer(
+            Arc::clone(&swarm),
+            router,
+            mcp_router,
+            completer,
+        ));
+        assert!(swarm.is_coordinator());
+        swarm.set_draining(swarm.identity(), true);
+        let error = exec
+            .start_run(crate::pipeline::architect_coder_critic_preset(), "x".into())
+            .unwrap_err();
+        assert!(error.contains("draining"), "{error}");
         assert_eq!(exec.active_runs(), 0);
     }
 

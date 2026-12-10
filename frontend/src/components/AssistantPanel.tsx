@@ -15,6 +15,15 @@ import { parseDetectedChanges } from "../lib/diffParser";
 import { parseThinking } from "../lib/thinking";
 import { useWorkspace } from "../lib/store";
 import { useConversations, type ConversationMeta } from "../lib/conversations";
+import { publishChatSnapshot } from "../lib/chatRuntime";
+import {
+  diagnosisMarkdown,
+  diagnosticTargetName,
+  isDiagnosticPrompt,
+  runDiagnosis,
+  selectDiagnosis,
+  useDiagnostics,
+} from "../lib/diagnostics";
 import { useTelemetrySocket } from "../lib/telemetrySocket";
 import {
   ApiError,
@@ -27,6 +36,7 @@ import {
   getContextBudget,
   health,
   listModels,
+  listNodes,
   listOllamaModels,
   resolveAgentApproval,
   submitTask,
@@ -197,6 +207,11 @@ export function AssistantPanel() {
     noteAgentTouch,
     clearAgentTouched,
     openTrace,
+    diagnoseRequest,
+    clearDiagnosisRequest,
+    setCenterTab,
+    pushToast,
+    focusedNodeId: focusedNode,
   } = useWorkspace();
   const [apiKey] = useState(getApiKey);
   const [models, setModels] = useState<ModelInfo[]>([]);
@@ -209,6 +224,7 @@ export function AssistantPanel() {
   const [contextWarnings, setContextWarnings] = useState<string[]>([]);
   const chats = useConversations();
   const messages = chats.active?.messages ?? [];
+  const diagnostics = useDiagnostics();
   const [output, setOutput] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -864,6 +880,21 @@ export function AssistantPanel() {
   const sendWithPrompt = async (overridePrompt?: string, modeOverride?: IdeMode) => {
     const visiblePrompt = (overridePrompt ?? prompt).trim();
     if (!visiblePrompt || busy) return;
+    if (isDiagnosticPrompt(visiblePrompt)) {
+      setPrompt("");
+      setAttachments([]);
+      setAtTrigger(null);
+      const named = diagnosticTargetName(visiblePrompt);
+      void diagnoseNode(
+        {
+          nodeId: named ? undefined : focusedNode || localId.current || undefined,
+          nodeName: named ?? (focusedNode ? "selected node" : "this node"),
+          resolveName: Boolean(named),
+        },
+        visiblePrompt,
+      );
+      return;
+    }
     clearAgentTouched();
     const mode = modeOverride ?? ideMode;
     const direct = runMode === "direct";
@@ -1123,6 +1154,159 @@ export function AssistantPanel() {
     if (id) void cancelTask(id).catch(() => undefined);
   };
 
+  // Mirror the active conversation and run for the center Chat Output tab.
+  // Closing that tab unmounts only the view, never this panel or the request.
+  useEffect(() => {
+    publishChatSnapshot({
+      conversationId: chats.active?.id ?? "",
+      conversationTitle: chats.active?.title ?? "Chat",
+      messages,
+      output,
+      busy: busy || diagnostics.busy,
+      error: error || diagnostics.error,
+      toolCards,
+      timeline,
+      stages: stages.map((stage) => ({ id: stage.id, role: stage.role, status: stage.state })),
+    });
+  }, [
+    chats.active?.id,
+    chats.active?.title,
+    messages,
+    output,
+    busy,
+    error,
+    diagnostics.busy,
+    diagnostics.error,
+    toolCards,
+    timeline,
+    stages,
+  ]);
+
+  const diagnoseNode = async (
+    target: { nodeId?: string; nodeName?: string; jobId?: string; resolveName?: boolean },
+    userText?: string,
+  ) => {
+    if (busy) return;
+    let nodeId = target.nodeId;
+    if (!nodeId && target.resolveName) {
+      try {
+        const nodes = await listNodes();
+        const wanted = (target.nodeName ?? "").trim().toLowerCase();
+        const exact = nodes.filter((node) => node.name.trim().toLowerCase() === wanted);
+        if (exact.length !== 1) {
+          pushToast({
+            tone: "warning",
+            title: exact.length ? "Node name is ambiguous" : "Node not found",
+            detail: exact.length
+              ? `More than one node is named ${target.nodeName}. Select one in Topology.`
+              : `No node named ${target.nodeName} is known. Check the name, then retry.`,
+          });
+          return;
+        }
+        nodeId = exact[0].node_id;
+      } catch (err) {
+        pushToast({
+          tone: "danger",
+          title: "Could not resolve the node",
+          detail: err instanceof Error ? err.message : String(err),
+        });
+        return;
+      }
+    }
+    setCenterTab({ kind: "chat" });
+    const report = await runDiagnosis({
+      nodeId,
+      jobId: target.jobId,
+      model: model === AUTO_MODEL ? undefined : model,
+    });
+    if (!report) {
+      pushToast({
+        tone: "danger",
+        title: "Diagnosis failed",
+        detail: diagnostics.error || "The checks did not run.",
+      });
+      return;
+    }
+    selectDiagnosis(report.run_id);
+    let explanation = diagnosisMarkdown(report);
+    // Optional: let a loaded model rephrase the fixed facts. It gets no tool
+    // access, a bounded time budget, and its text is appended after the
+    // deterministic explanation. A failure keeps the deterministic text.
+    const summaryModel =
+      model !== AUTO_MODEL
+        ? model
+        : (models.find((entry) => entry.loaded && entry.local)?.id ?? null);
+    if (summaryModel) {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 8000);
+      try {
+        let text = "";
+        await chatCompletion(
+          {
+            model: summaryModel,
+            max_tokens: 160,
+            messages: [
+              {
+                role: "system",
+                content:
+                  "You summarize a fixed swarm diagnostic report. Use only the supplied JSON facts. Do not invent measurements, do not claim any check passed, and give no actions beyond the reported next steps. Reply in at most two short sentences.",
+              },
+              {
+                role: "user",
+                content: JSON.stringify({
+                  conclusion: report.conclusion,
+                  route: report.route,
+                  findings: report.findings,
+                }),
+              },
+            ],
+          },
+          (delta) => {
+            text += delta;
+          },
+          controller.signal,
+        );
+        if (text.trim()) explanation += `\n\n**Model summary:** ${text.trim()}`;
+      } catch {
+        // Deterministic explanation stands on its own.
+      } finally {
+        window.clearTimeout(timer);
+      }
+    }
+    const activeId = chats.active?.id;
+    if (!activeId) return;
+    const userMessage = {
+      role: "user",
+      content: userText?.trim() || `Diagnose ${target.nodeName ?? "this node"}.`,
+    };
+    chats.writeMessages(
+      activeId,
+      [
+        ...messages,
+        userMessage,
+        {
+          role: "assistant",
+          content: explanation,
+          diagnosisRunId: report.run_id,
+        },
+      ],
+      currentMeta(),
+    );
+    pushToast({
+      tone: report.findings.some((f) => f.severity === "blocker") ? "warning" : "success",
+      title: `Diagnosis: ${target.nodeName ?? "this node"}`,
+      detail: report.conclusion.slice(0, 140),
+    });
+  };
+
+  useEffect(() => {
+    if (!diagnoseRequest) return;
+    const request = diagnoseRequest;
+    clearDiagnosisRequest();
+    void diagnoseNode({ nodeId: request.nodeId, nodeName: request.nodeName, jobId: request.jobId });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [diagnoseRequest]);
+
   return (
     <div className="relative flex flex-col h-full min-h-0 bg-surface">
       {/* Header bar */}
@@ -1261,176 +1445,57 @@ export function AssistantPanel() {
         </div>
       )}
 
-      {/* Full-height message feed */}
-      <div
-        ref={scrollRef}
-        onScroll={() => {
-          const el = scrollRef.current;
-          if (!el) return;
-          stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-        }}
-        className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-3"
-      >
-        {messages.map((message, index) => {
-          const isUser = message.role === "user";
-          return (
-            <div
-              key={`${message.role}-${index}`}
-              className={`rounded-md border px-2.5 py-2 ${
-                message.isCompactionSummary
-                  ? "border-accent/40 bg-accent/5"
-                  : isUser
-                    ? "border-border bg-raised/50 ml-3"
-                    : "border-border/70 bg-bg/40"
-              }`}
-            >
-              <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wide text-muted mb-1">
-                <span>{message.isCompactionSummary ? "compacted history" : message.role}</span>
-              </div>
-              {isUser && message.attachments && message.attachments.length > 0 && (
-                <div className="flex flex-wrap gap-1 mb-1.5">
-                  {message.attachments.map((att, attIdx) => (
-                    <button
-                      key={`${att.kind}-${att.label}-${attIdx}`}
-                      type="button"
-                      onClick={() => {
-                        if (att.path) openFile(att.path);
-                      }}
-                      disabled={!att.path}
-                      className={`pill px-1.5 py-0.5 text-[10px] inline-flex items-center gap-1 ${
-                        att.error ? "border-red-500/40 text-red-300" : att.path ? "hover:border-accent cursor-pointer" : ""
-                      }`}
-                      title={att.error || att.path || att.label}
-                    >
-                      <span className="text-accent">@{att.kind}</span>
-                      <span>{att.label}</span>
-                      {att.dirty && <span className="text-accent">●</span>}
-                      {att.truncated && <span className="text-muted">(trimmed)</span>}
-                    </button>
-                  ))}
-                </div>
-              )}
-              {isUser ? (
-                <div className="text-xs whitespace-pre-wrap break-words leading-relaxed">{message.content}</div>
-              ) : (
-                <>
-                  {message.toolCards && message.toolCards.length > 0 && (
-                    <div className="mb-2 space-y-1.5">
-                      {message.toolCards.map((card) => (
-                        <ToolCard key={card.id} item={card} />
-                      ))}
-                    </div>
-                  )}
-                  <MarkdownMessage
-                    content={message.content}
-                    thinkingDurationMs={message.thinkingDurationMs}
-                  />
-                  <DiffCardGroup
-                    changes={parseDetectedChanges(message.content)}
-                    decisions={message.diffDecisions ?? {}}
-                    onDecisionsChange={(updates: Record<string, DiffDecisionRecord>) => {
-                      const activeId = chats.active?.id;
-                      if (!activeId) return;
-                      const updated = messages.map((m, mIdx) =>
-                        mIdx === index
-                          ? { ...m, diffDecisions: { ...(m.diffDecisions ?? {}), ...updates } }
-                          : m,
-                      );
-                      chats.writeMessages(activeId, updated, currentMeta());
-                    }}
-                  />
-                  <TelemetryFooter telemetry={message.telemetry} />
-                  {message.telemetry?.traceId && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const id = message.telemetry?.traceId;
-                        if (id) openTrace(id);
-                      }}
-                      className="mt-1 px-1.5 py-0.5 text-[10px] border border-border rounded text-muted hover:text-accent"
-                      title="Open the W3C trace waterfall for this turn"
-                    >
-                      Trace
-                    </button>
-                  )}
-                </>
-              )}
-              {qrNames(message.content).map((name) => (
-                <QrPicture key={name} name={name} />
-              ))}
-              {message.images?.map((src) => (
-                <img key={src.slice(0, 64)} src={src} alt="generated" className="mt-2 h-40 w-40 bg-white p-2 rounded" />
-              ))}
-            </div>
-          );
-        })}
-
-        {(output || busy || toolCards.length > 0 || stages.length > 0 || timeline.length > 0) && (
-          <div className="rounded-md border border-border/80 bg-bg/50 px-2.5 py-2 space-y-2">
-            <div className="text-[10px] uppercase tracking-wide text-muted">assistant</div>
-            {stages.length > 0 && (
-              <div className="flex flex-wrap gap-1">
-                {stages.map((st) => (
-                  <span key={st.id} className="pill px-1.5 py-0.5 text-[10px]">
-                    {st.role}: {st.state}
-                  </span>
-                ))}
-              </div>
-            )}
-            {timeline.length > 0 && (
-              <div className="text-[11px]">
-                <button
-                  type="button"
-                  onClick={() => setTimelineOpen((open) => !open)}
-                  className="text-muted hover:text-foreground"
-                >
-                  {timelineOpen ? "▾" : "▸"} {timeline.length} steps
-                </button>
-                {timelineOpen && (
-                  <ol className="mt-1 space-y-0.5">
-                    {timeline.map((step) => (
-                      <li key={step.id} className="flex items-baseline justify-between gap-2">
-                        <span className="truncate">{step.label}</span>
-                        <span className="text-muted shrink-0">
-                          {[step.node, step.ms != null ? `${step.ms}ms` : ""].filter(Boolean).join(" · ")}
-                        </span>
-                      </li>
-                    ))}
-                  </ol>
-                )}
-              </div>
-            )}
-            {consensusLine && <div className="text-[11px] text-accent">{consensusLine}</div>}
-            {toolCards.length > 0 && (
-              <div className="space-y-1.5">
-                {toolCards.map((card) => (
-                  <ToolCard
-                    key={card.id}
-                    item={card}
-                    onResolveApproval={handleResolveApproval}
-                  />
-                ))}
-              </div>
-            )}
-            {output ? (
-              <MarkdownMessage
-                content={output}
-                streaming={busy}
-                thinkingStartedAt={thinkStartRef.current ?? undefined}
-                thinkingDurationMs={thinkDurationRef.current ?? undefined}
-              />
-            ) : busy ? (
-              <div className="text-xs text-muted">waiting for the first token…</div>
-            ) : null}
-            <TelemetryFooter telemetry={liveTelemetry} />
-          </div>
-        )}
-
-        {!output && !busy && messages.length === 0 && (
+      {/* Compact activity summary. The full transcript lives in Chat Output. */}
+      <div className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-2">
+        {messages.length === 0 && !output && !busy && (
           <div className="h-full flex items-center justify-center text-xs text-muted py-8">
             Ask the swarm something.
           </div>
         )}
+        {messages.length > 0 && (
+          <div className="rounded-md border border-border/70 bg-bg/40 px-2.5 py-2 space-y-1.5">
+            <div className="text-[10px] uppercase tracking-wide text-muted">Latest activity</div>
+            <div className="text-xs text-foreground line-clamp-2 break-words">
+              {messages[messages.length - 1]?.role === "assistant"
+                ? messages[messages.length - 1].content.replace(/[#*`>\n]+/g, " ").slice(0, 180)
+                : messages[messages.length - 1]?.content}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-muted">
+              <span>{messages.length} messages</span>
+              {toolCards.length > 0 && <span>· {toolCards.length} tool card(s)</span>}
+              {diagnostics.busy && <span className="text-accent">· running checks</span>}
+            </div>
+          </div>
+        )}
+        {(output || busy) && (
+          <div className="rounded-md border border-accent/40 bg-panel/60 px-2.5 py-2 space-y-1" aria-live="polite">
+            <div className="text-[10px] uppercase tracking-wide text-accent">
+              assistant{diagnostics.busy ? " · diagnosis" : busy ? " · streaming" : ""}
+            </div>
+            <div className="text-xs text-muted">
+              {diagnostics.busy
+                ? "Running read-only checks. The explanation streams into Chat Output."
+                : "Reply streaming. Open Chat Output to read the full transcript."}
+            </div>
+          </div>
+        )}
+        <div className="flex flex-wrap gap-1.5">
+          <button
+            type="button"
+            onClick={() => setCenterTab({ kind: "chat" })}
+            className="btn px-2 py-0.5 text-[11px]"
+          >
+            Open Chat Output
+          </button>
+          <button
+            type="button"
+            onClick={() => setCenterTab({ kind: "triage" })}
+            className="btn px-2 py-0.5 text-[11px] text-muted hover:text-foreground"
+          >
+            Open Triage
+          </button>
+        </div>
+        {error && <div className="text-xs text-red-400 break-words">error: {error}</div>}
       </div>
 
       {/* Composer */}
@@ -1655,6 +1720,20 @@ export function AssistantPanel() {
           <div className="flex flex-col gap-1">
             <button onClick={send} disabled={busy || !prompt.trim()} className="btn btn-primary px-3 py-1.5 text-xs">
               {busy ? (useTools || runMode === "direct" ? "streaming…" : "working…") : "send"}
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                void diagnoseNode({
+                  nodeId: focusedNode || localId.current || undefined,
+                  nodeName: focusedNode ? "selected node" : "this node",
+                })
+              }
+              disabled={busy || diagnostics.busy}
+              className="btn px-2 py-1 text-[10px] text-muted hover:text-foreground"
+              title="Run read-only checks and explain why this node is not taking jobs"
+            >
+              {diagnostics.busy ? "checking…" : "Diagnose"}
             </button>
             {busy && (
               <button type="button" onClick={stop} className="btn px-3 py-1 text-xs">
