@@ -1018,6 +1018,14 @@ fn bind_fd(fd: libc::c_int, addr: SocketAddr) -> std::io::Result<()> {
     let result = match addr {
         SocketAddr::V4(addr) => {
             let storage = libc::sockaddr_in {
+                #[cfg(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "freebsd",
+                    target_os = "openbsd",
+                    target_os = "netbsd"
+                ))]
+                sin_len: std::mem::size_of::<libc::sockaddr_in>() as u8,
                 sin_family: libc::AF_INET as libc::sa_family_t,
                 sin_port: addr.port().to_be(),
                 sin_addr: libc::in_addr { s_addr: u32::from(*addr.ip()).to_be() },
