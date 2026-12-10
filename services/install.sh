@@ -449,7 +449,11 @@ preview_sharing() {
   local cfg="$1" cfg_sudo="${2:-}" bind port
   bind="$(read_bind_addr "$cfg" "$cfg_sudo")"
   port="$(read_gateway_port "$cfg" "$cfg_sudo")"
-  if [ "$LOOPBACK" -eq 1 ]; then
+  local local_only=0
+  case "${bind%:*}" in
+    ""|127.*|localhost|"[::1]") local_only=1 ;;
+  esac
+  if [ "$local_only" -eq 1 ]; then
     echo "[lm-swarm-install] sharing: local-only (bind ${bind:-127.0.0.1:8080}); only this host can connect"
     echo "[lm-swarm-install] auth: gateway_api_key and admin_api_key are still required"
     echo "[lm-swarm-install] no firewall rules were read or changed"
@@ -482,9 +486,12 @@ preview_sharing() {
 }
 
 configure_linux_firewall() {
-  [ "$LOOPBACK" -eq 0 ] || return 0
   local cfg="$1" cfg_sudo="${2:-}"
-  local port
+  local port bind
+  bind="$(read_bind_addr "$cfg" "$cfg_sudo")"
+  case "${bind%:*}" in
+    ""|127.*|localhost|"[::1]") return 0 ;;
+  esac
   port="$(read_gateway_port "$cfg" "$cfg_sudo")"
 
   local fw_sudo=""
