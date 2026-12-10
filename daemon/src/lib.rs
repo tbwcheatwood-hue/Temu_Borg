@@ -284,6 +284,8 @@ pub async fn run(config: Config) -> Result<()> {
         Arc::clone(&tools),
         Arc::clone(&node_client),
     ));
+    // One switch for every tool entry point: agent, REST, and pipeline.
+    tools.attach_lockdown(mcp_router.lockdown_handle());
     // External MCP upstreams are independent network services: the daemon
     // probes them but never spawns or owns their processes.
     if !config.mcp.external_servers.is_empty() {

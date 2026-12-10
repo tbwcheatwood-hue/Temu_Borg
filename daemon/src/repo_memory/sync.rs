@@ -127,12 +127,15 @@ impl SyncEngine {
         let config = self.store.memory_sync_config(&ws_str)?;
         let (rows, _) = self.store.list_workspace_memories(&ws_str, MAX_ROWS, 0)?;
         let pending = rows.iter().filter(|row| is_pending(row)).count();
+        // Pending file work (an edit, an addition, or an unreadable ledger) is
+        // work too: status must not claim Synced while it waits for an import.
+        let file_pending = ledger_has_pending_file_work(&ws, &rows);
         let ledger = ledger_path(&ws);
         let state = if self.lockdown.is_engaged() && pending > 0 {
             SyncState::Locked
         } else if config.conflict_count > 0 {
             SyncState::Conflict
-        } else if pending > 0 {
+        } else if pending > 0 || file_pending {
             SyncState::Dirty
         } else if config.state == SyncState::Dirty.as_str() {
             // A partial write (ledger done, digest skipped) stays dirty until a
@@ -514,11 +517,32 @@ impl SyncEngine {
         let jailed =
             jail::resolve_inside(ws, &format!("{}/{}", super::LEDGER_DIR, super::LEDGER_FILE))?;
         let (rows, _) = self.store.list_workspace_memories(ws_str, MAX_ROWS, 0)?;
+        let config_before = self.store.memory_sync_config(ws_str)?;
+        // One snapshot plans the whole export. Its bytes are also the exact
+        // state the guarded replace expects; a later change cancels the write.
+        let snapshot = read_ledger_snapshot(&jailed);
+        let (entries, expected) = match &snapshot {
+            LedgerSnapshot::Unreadable(reason) => {
+                // A read or parse error is never an empty ledger: leave the file
+                // alone and report what blocked the export.
+                report.exported = 0;
+                report.skipped = true;
+                report.reason = Some(format!(
+                    "{} left untouched: {reason}",
+                    jailed.display()
+                ));
+                report.state = Some(SyncState::Dirty);
+                return Ok(false);
+            }
+            LedgerSnapshot::Absent => (Vec::new(), None),
+            LedgerSnapshot::Present { bytes, entries } => {
+                (entries.clone(), Some(sha256_hex(bytes)))
+            }
+        };
         // Conflicts from an earlier run still apply: the file version stays in
         // the ledger until the two sides agree, even across a restart.
         let mut kept = kept.to_vec();
-        let current = std::fs::read_to_string(&jailed).unwrap_or_default();
-        let current_entries = codec::parse_ledger(&current).unwrap_or_default();
+        let current_entries = entries.as_slice();
         for id in conflict_marker_ids(&super::conflicts_path(ws)) {
             if kept.iter().any(|entry| entry.id == id) {
                 continue;
@@ -550,6 +574,39 @@ impl SyncEngine {
             }
         }
         let kept_ids: HashSet<&str> = kept.iter().map(|entry| entry.id.as_str()).collect();
+        // Export-only must never erase work that is waiting to be imported. A
+        // changed entry, an untagged addition, or an id this workspace does not
+        // own makes the merge uncertain: leave the whole ledger untouched.
+        let pending_file = entries
+            .iter()
+            .filter(|entry| {
+                !entry
+                    .id
+                    .as_deref()
+                    .is_some_and(|id| kept_ids.contains(id))
+            })
+            .filter(|entry| ledger_entry_needs_import(entry, &rows))
+            .count();
+        if pending_file > 0 {
+            report.exported = 0;
+            report.skipped = true;
+            report.reason = Some(format!(
+                "{} has {pending_file} pending file change(s) or new entry(ies); left untouched until an import merges them",
+                jailed.display()
+            ));
+            report.state = Some(SyncState::Dirty);
+            return Ok(false);
+        }
+        // A ledger this workspace already synced but which is now missing is
+        // rebuilt, and reported: it is not the same as a brand-new workspace.
+        let previously_synced = config_before.last_synced_at.is_some()
+            || rows.iter().any(|row| row.last_synced_hash.is_some());
+        if matches!(snapshot, LedgerSnapshot::Absent) && previously_synced {
+            report.reason = Some(format!(
+                "{} was missing; rebuilt from SQLite",
+                jailed.display()
+            ));
+        }
         // The file version of a conflicted entry is not erased: the ledger keeps
         // it until the operator resolves the pair.
         let render_rows: Vec<MemoryRecord> = rows
@@ -567,10 +624,6 @@ impl SyncEngine {
             })
             .collect();
         let text = codec::render_ledger(ws_str, &render_rows);
-        let expected = match std::fs::read(&jailed) {
-            Ok(bytes) => Some(sha256_hex(&bytes)),
-            Err(_) => None,
-        };
         match replace_guarded(&jailed, &text, expected.as_deref())? {
             WriteOutcome::Concurrent => {
                 report.skipped = true;
@@ -770,6 +823,79 @@ impl ConflictKind {
 /// Rows whose stored content is not the content the ledger last received.
 fn is_pending(row: &MemoryRecord) -> bool {
     row.last_synced_hash.as_deref() != Some(row.content_hash.as_str())
+}
+
+/// One read of the ledger, so an export plans from one snapshot only.
+enum LedgerSnapshot {
+    Absent,
+    Present {
+        bytes: Vec<u8>,
+        entries: Vec<codec::LedgerEntry>,
+    },
+    /// Read or parse failed. Never treated as an empty ledger.
+    Unreadable(String),
+}
+
+fn read_ledger_snapshot(path: &Path) -> LedgerSnapshot {
+    match std::fs::read(path) {
+        Ok(bytes) => match String::from_utf8(bytes.clone()) {
+            Ok(text) => match codec::parse_ledger(&text) {
+                Ok(entries) => LedgerSnapshot::Present { bytes, entries },
+                Err(err) => {
+                    LedgerSnapshot::Unreadable(format!("malformed ledger: {}", err.message()))
+                }
+            },
+            Err(_) => LedgerSnapshot::Unreadable("ledger is not valid UTF-8".into()),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => LedgerSnapshot::Absent,
+        Err(err) => LedgerSnapshot::Unreadable(format!("cannot read ledger: {err}")),
+    }
+}
+
+/// True when this entry is not represented by the SQLite row and shared base.
+/// Such an entry must be imported before an export may rewrite the ledger.
+fn ledger_entry_needs_import(entry: &codec::LedgerEntry, rows: &[MemoryRecord]) -> bool {
+    let Some(title) = non_empty(&entry.title) else {
+        return true;
+    };
+    let file_hash =
+        MemoryRecord::compute_content_hash(entry.kind.as_str(), &title, &entry.body, &entry.tags);
+    let Some(id) = entry.id.as_deref() else {
+        // An untagged entry just adopted by an import (same title and body, no
+        // shared base yet) is safe: the export writes its portable id back.
+        return match rows.iter().find(|row| row.title == title) {
+            Some(row) => row.content_hash != file_hash || row.last_synced_hash.is_some(),
+            None => true,
+        };
+    };
+    let Some(row) = rows.iter().find(|row| row.id == id) else {
+        return true;
+    };
+    if file_hash == row.content_hash {
+        return false;
+    }
+    // A SQLite-only change leaves the file at the shared base; that is safe to
+    // publish. Anything else is a pending file edit or a real divergence.
+    row.last_synced_hash.as_deref() != Some(file_hash.as_str())
+}
+
+fn ledger_has_pending_file_work(ws: &Path, rows: &[MemoryRecord]) -> bool {
+    match read_ledger_snapshot(&ledger_path(ws)) {
+        LedgerSnapshot::Absent => false,
+        LedgerSnapshot::Unreadable(_) => true,
+        LedgerSnapshot::Present { entries, .. } => {
+            let kept: HashSet<String> = conflict_marker_ids(&super::conflicts_path(ws))
+                .into_iter()
+                .collect();
+            entries.iter().any(|entry| {
+                !entry
+                    .id
+                    .as_deref()
+                    .is_some_and(|id| kept.contains(id))
+                    && ledger_entry_needs_import(entry, rows)
+            })
+        }
+    }
 }
 
 fn canonical(workspace: &Path) -> Result<PathBuf, SyncError> {
@@ -1124,6 +1250,140 @@ mod tests {
         assert_eq!(stored.body, "changed only in sqlite");
         // The pending export still owns the row.
         assert!(h.engine.status(&h.ws).expect("status").pending_exports >= 1);
+    }
+
+    #[test]
+    fn export_only_keeps_a_pending_ledger_edit() {
+        let h = harness();
+        h.store
+            .upsert_memory(&memory(&h.ws, "m1", "procedural", "Build", "cargo build"))
+            .expect("insert");
+        h.engine.sync(&h.ws, SyncDirection::Export, None).expect("export");
+
+        let ledger = ledger_path(&h.ws);
+        let edited = read(&ledger).replace("cargo build", "cargo build --release");
+        std::fs::write(&ledger, &edited).expect("human edit");
+
+        let report = h
+            .engine
+            .sync(&h.ws, SyncDirection::Export, None)
+            .expect("export-only");
+        assert!(report.skipped, "{report:?}");
+        assert!(
+            report
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("left untouched"),
+            "{report:?}"
+        );
+        assert_eq!(report.imported, 0, "export must not import");
+        assert_eq!(read(&ledger), edited, "the pending edit must survive byte-for-byte");
+        let stored = h.store.get_memory("m1").expect("get").expect("row");
+        assert_eq!(stored.body, "cargo build", "SQLite is unchanged by an export");
+        let status = h.engine.status(&h.ws).expect("status");
+        assert_eq!(status.state, SyncState::Dirty, "{status:?}");
+    }
+
+    #[test]
+    fn export_only_keeps_an_untagged_addition() {
+        let h = harness();
+        h.store
+            .upsert_memory(&memory(&h.ws, "m1", "procedural", "Build", "cargo build"))
+            .expect("insert");
+        h.engine.sync(&h.ws, SyncDirection::Export, None).expect("export");
+
+        let ledger = ledger_path(&h.ws);
+        let mut edited = read(&ledger);
+        edited.push_str("\n### Hand written addition\nKeep the notes short.\n");
+        std::fs::write(&ledger, &edited).expect("hand addition");
+
+        let report = h
+            .engine
+            .sync(&h.ws, SyncDirection::Export, None)
+            .expect("export-only");
+        assert!(report.skipped, "{report:?}");
+        assert_eq!(read(&ledger), edited);
+        assert_eq!(total(&h), 1, "export must not adopt the addition");
+        assert_eq!(h.engine.status(&h.ws).expect("status").state, SyncState::Dirty);
+    }
+
+    #[test]
+    fn export_only_leaves_a_malformed_ledger_untouched() {
+        let h = harness();
+        h.store
+            .upsert_memory(&memory(&h.ws, "m1", "semantic", "Router", "body"))
+            .expect("insert");
+        let ledger = ledger_path(&h.ws);
+        std::fs::create_dir_all(ledger.parent().unwrap()).expect("dir");
+        let damaged = "<!-- temu-borg:entry id=\"m1\" kind=\"semantic\"\nno close";
+        std::fs::write(&ledger, damaged).expect("damaged ledger");
+
+        let report = h
+            .engine
+            .sync(&h.ws, SyncDirection::Export, None)
+            .expect("export-only");
+        assert!(report.skipped, "{report:?}");
+        assert!(
+            report
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("malformed ledger"),
+            "{report:?}"
+        );
+        assert_eq!(read(&ledger), damaged, "a damaged file is never replaced");
+        assert_eq!(total(&h), 1);
+        assert_eq!(h.engine.status(&h.ws).expect("status").state, SyncState::Dirty);
+    }
+
+    #[test]
+    fn a_missing_synced_ledger_is_rebuilt_and_reported() {
+        let h = harness();
+        h.store
+            .upsert_memory(&memory(&h.ws, "m1", "semantic", "Router", "body"))
+            .expect("insert");
+        h.engine.sync(&h.ws, SyncDirection::Export, None).expect("export");
+        std::fs::remove_file(ledger_path(&h.ws)).expect("remove ledger");
+
+        let report = h
+            .engine
+            .sync(&h.ws, SyncDirection::Export, None)
+            .expect("export-only");
+        assert!(
+            report
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("rebuilt"),
+            "{report:?}"
+        );
+        assert!(ledger_path(&h.ws).exists());
+        assert_eq!(report.state, Some(SyncState::Dirty));
+
+        let next = h
+            .engine
+            .sync(&h.ws, SyncDirection::Export, None)
+            .expect("export-only");
+        assert_eq!(next.state, Some(SyncState::Synced), "{next:?}");
+    }
+
+    #[test]
+    fn an_ordinary_sqlite_only_update_still_exports() {
+        let h = harness();
+        h.store
+            .upsert_memory(&memory(&h.ws, "m1", "semantic", "Router", "first"))
+            .expect("insert");
+        h.engine.sync(&h.ws, SyncDirection::Export, None).expect("export");
+        patch_body(&h, "m1", "changed only in sqlite");
+
+        let report = h
+            .engine
+            .sync(&h.ws, SyncDirection::Export, None)
+            .expect("export-only");
+        assert!(!report.skipped, "{report:?}");
+        assert!(read(&ledger_path(&h.ws)).contains("changed only in sqlite"));
+        assert_eq!(report.state, Some(SyncState::Synced), "{report:?}");
     }
 
     #[test]

@@ -136,7 +136,14 @@ export interface Health {
   status: string;
   service: string;
   node_id: string;
+  hostname?: string;
   thermal?: Thermal;
+  /** Present on current daemons: live local inference backend probe. */
+  inference_backend?: {
+    status?: string;
+    url?: string;
+    loaded_models?: string[];
+  } | null;
 }
 
 export interface TelemetrySample {
@@ -523,6 +530,8 @@ export interface ChatMessage {
   telemetry?: ResponseTelemetry;
   toolCards?: ToolCardItem[];
   isCompactionSummary?: boolean;
+  /** Triage run created by a Diagnose action for this reply. */
+  diagnosisRunId?: string;
 }
 
 export interface ChatRequest {
@@ -1486,6 +1495,83 @@ export interface NodeRoleConflict {
   in_flight_requests?: number;
   active_pipelines?: number;
   role?: NodeRoleState;
+}
+
+/** One step of a guided coordinator handoff. */
+export interface HandoffStep {
+  step: string;
+  status: "ok" | "warn" | "failed" | "skipped" | string;
+  detail: string;
+}
+
+export interface HandoffResult {
+  ok: boolean;
+  from: NodeRolePeer | null;
+  to: NodeRolePeer | null;
+  steps: HandoffStep[];
+  observed: NodeRoleState | null;
+}
+
+/** Move coordinator work from this node to `nodeId`, with a step log. */
+export async function handoffToNode(nodeId: string, force = false): Promise<HandoffResult> {
+  return (
+    await request(
+      `/api/nodes/${encodeURIComponent(nodeId)}/handoff`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force }),
+      },
+      "admin",
+    )
+  ).json();
+}
+
+/** Change the role of another node through the local coordinator. */
+export async function setNodeRoleOn(
+  nodeId: string,
+  mode: NodeMode,
+  force = false,
+): Promise<NodeRoleState> {
+  return (
+    await request(
+      `/api/nodes/${encodeURIComponent(nodeId)}/role`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode, force }),
+      },
+      "admin",
+    )
+  ).json();
+}
+
+/** One short non-streaming prompt, for the first-run check. */
+export async function testPrompt(prompt: string, model = ""): Promise<{
+  text: string;
+  node_id: string | null;
+  node_name: string | null;
+  trace_id: string | null;
+}> {
+  const res = await request("/v1/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model,
+      messages: [{ role: "user", content: prompt }],
+      stream: false,
+      max_tokens: 64,
+    }),
+  });
+  const payload = (await res.json()) as {
+    choices?: { message?: { content?: string } }[];
+  };
+  return {
+    text: payload.choices?.[0]?.message?.content ?? "",
+    node_id: res.headers.get("x-swarm-node-id"),
+    node_name: res.headers.get("x-swarm-node-name"),
+    trace_id: res.headers.get("x-swarm-trace-id"),
+  };
 }
 
 export async function getNodeRole(): Promise<NodeRoleState> {

@@ -7,11 +7,12 @@
 use super::builtin::Builtin;
 use super::capability::{CapabilityBook, Protocol};
 use super::format::{ToolCall, ToolResult};
-use super::registry::{Tool, ToolRegistry};
+use super::registry::{Tool, ToolRegistry, ToolSafety};
 use super::sandbox::SandboxPolicy;
 use super::schema;
 use crate::capabilities;
 use crate::config::ToolsConfig;
+use crate::mcp::lockdown::McpLockdown;
 use crate::mcp::{McpHost, McpLaunch};
 use crate::repo_memory::hub::RepoMemoryHub;
 use crate::repo_memory::{SyncDirection, SyncError, SyncReport};
@@ -70,6 +71,7 @@ pub struct ToolService {
     executors: RwLock<HashMap<String, Exec>>,
     registry_hook: RwLock<Option<RegistryHook>>,
     memory_sync: RwLock<Option<MemorySyncRuntime>>,
+    lockdown: RwLock<Option<McpLockdown>>,
 }
 
 impl ToolService {
@@ -107,6 +109,7 @@ impl ToolService {
             executors: RwLock::new(HashMap::new()),
             registry_hook: RwLock::new(None),
             memory_sync: RwLock::new(None),
+            lockdown: RwLock::new(None),
         };
         for kind in [
             Builtin::ListDir,
@@ -144,6 +147,11 @@ impl ToolService {
 
     pub fn enabled(&self) -> bool {
         self.config.enabled
+    }
+
+    /// Share the operator's read-only kill switch with every tool path.
+    pub fn attach_lockdown(&self, switch: McpLockdown) {
+        *self.lockdown.write().unwrap() = Some(switch);
     }
 
     pub fn sandbox_policy(&self) -> SandboxPolicy {
@@ -332,6 +340,23 @@ impl ToolService {
             && let Err(error) = schema::validate(&definition.parameters, &call.arguments)
         {
             return ToolResult { id: call.id.clone(), name: call.name.clone(), ok: false, output: error };
+        }
+        let locked = self
+            .lockdown
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(McpLockdown::is_engaged);
+        if locked && !matches!(self.tool_safety(&call.name), ToolSafety::ReadOnly) {
+            return ToolResult {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                ok: false,
+                output: format!(
+                    "tool '{}' is blocked by the swarm MCP lockdown; read-only tools and LLM inference are unaffected",
+                    call.name
+                ),
+            };
         }
         if matches!(exec, Exec::Builtin(Builtin::MemorySync)) {
             return self.run_memory_sync(call).await;
@@ -610,6 +635,36 @@ mod tests {
             .expect("named call");
         assert!(!operator.ok);
         assert!(operator.output.contains("operator API"));
+    }
+
+    #[tokio::test]
+    async fn lockdown_blocks_writes_but_allows_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ToolsConfig::default();
+        config.mcp.clear();
+        let service = ToolService::bootstrap(&config, dir.path()).await;
+        let switch = McpLockdown::new();
+        service.attach_lockdown(switch.clone());
+        switch.set(true);
+        let policy = service.sandbox_policy();
+
+        let write = crate::tools::format::ToolCall::new(
+            "t1",
+            "write_file",
+            serde_json::json!({"path": "x.txt", "content": "x"}),
+        );
+        let blocked = service.execute(&policy, &write).await;
+        assert!(!blocked.ok);
+        assert!(blocked.output.contains("lockdown"), "{}", blocked.output);
+        assert!(!dir.path().join("agent-workspace/x.txt").exists());
+
+        let read = crate::tools::format::ToolCall::new(
+            "t2",
+            "read_file",
+            serde_json::json!({"path": "missing.txt"}),
+        );
+        let allowed = service.execute(&policy, &read).await;
+        assert!(!allowed.output.contains("lockdown"), "{}", allowed.output);
     }
 
     #[tokio::test]

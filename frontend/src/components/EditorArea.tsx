@@ -1,10 +1,39 @@
 // Central editor area: tabs plus a live CodeMirror editor bound to the real
 // filesystem through /api/fs. Contents and dirty state survive tab switches.
-import { memo, useCallback, useEffect, useState } from "react";
+import { Component, Suspense, lazy, memo, useCallback, useEffect, useState, type ReactNode } from "react";
 import { useWorkspace } from "../lib/store";
 import { fsRead, fsWrite } from "../lib/api";
-import { CodeEditor } from "./EditorPane";
 import { EditorTabs } from "./EditorTabs";
+import { ChatOutput } from "./ChatOutput";
+import { TriagePanel } from "./TriagePanel";
+
+// CodeMirror and its language modes are a 630 kB chunk. Load them on the first
+// opened file, not on the initial console load.
+const CodeEditor = lazy(() =>
+  import("./EditorPane").then((module) => ({ default: module.CodeEditor })),
+);
+
+class EditorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (this.state.failed) {
+      return (
+        <div className="lazy-panel lazy-panel-error">
+          <span>The code editor failed to load.</span>
+          <button type="button" className="btn px-2 py-0.5 text-[10px]" onClick={() => window.location.reload()}>
+            Retry
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 export const EditorArea = memo(function EditorArea() {
   const {
@@ -20,6 +49,7 @@ export const EditorArea = memo(function EditorArea() {
     dispatchTerminalAction,
     requestPipelineLaunch,
     pushToast,
+    centerTab,
   } = useWorkspace();
   const file = openFiles.find((f) => f.id === activeFileId) ?? null;
   const [loading, setLoading] = useState(false);
@@ -70,6 +100,28 @@ export const EditorArea = memo(function EditorArea() {
     }
   }, [file, pushToast, setFileDirty]);
 
+  if (centerTab.kind === "chat") {
+    return (
+      <div className="flex flex-col h-full min-h-0 bg-canvas">
+        <EditorTabs />
+        <div className="flex-1 min-h-0">
+          <ChatOutput />
+        </div>
+      </div>
+    );
+  }
+
+  if (centerTab.kind === "triage") {
+    return (
+      <div className="flex flex-col h-full min-h-0 bg-canvas">
+        <EditorTabs />
+        <div className="flex-1 min-h-0">
+          <TriagePanel />
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="flex flex-col h-full min-h-0 bg-canvas">
       <EditorTabs />
@@ -80,17 +132,27 @@ export const EditorArea = memo(function EditorArea() {
               loading…
             </div>
           ) : (
-            <CodeEditor
-              key={file.id}
-              fileId={file.id}
-              filePath={file.path}
-              value={file.content}
-              language={file.language}
-              loaded={Boolean(file.loaded)}
-              onChange={(v) => handleChange(file.id, v)}
-              onSave={handleSave}
-              readOnly={false}
-            />
+            <EditorBoundary>
+              <Suspense
+                fallback={
+                  <div className="lazy-panel" role="status" aria-live="polite">
+                    Loading editor…
+                  </div>
+                }
+              >
+                <CodeEditor
+                  key={file.id}
+                  fileId={file.id}
+                  filePath={file.path}
+                  value={file.content}
+                  language={file.language}
+                  loaded={Boolean(file.loaded)}
+                  onChange={(v) => handleChange(file.id, v)}
+                  onSave={handleSave}
+                  readOnly={false}
+                />
+              </Suspense>
+            </EditorBoundary>
           )}
         </div>
       ) : (

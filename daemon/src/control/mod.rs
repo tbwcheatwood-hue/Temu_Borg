@@ -6,6 +6,7 @@ pub mod role;
 pub mod scheduler;
 pub mod swarm;
 pub mod swarm_broker;
+pub mod diagnose;
 pub mod triage;
 pub mod vram_broker;
 

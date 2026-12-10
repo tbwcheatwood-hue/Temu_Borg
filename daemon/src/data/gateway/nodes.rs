@@ -1072,6 +1072,18 @@ pub(super) async fn post_node_role(
         );
     };
     let force = body.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+    match apply_role_change(&state, mode, force) {
+        Ok(value) => axum::Json(value).into_response(),
+        Err(response) => *response,
+    }
+}
+
+/// Shared role transition used by the local endpoint and the peer proxy.
+fn apply_role_change(
+    state: &GatewayState,
+    mode: NodeMode,
+    force: bool,
+) -> Result<serde_json::Value, Box<Response>> {
     let current = state.swarm.role().mode();
 
     if mode == NodeMode::Coordinator && current != NodeMode::Coordinator {
@@ -1082,20 +1094,22 @@ pub(super) async fn post_node_role(
             } else {
                 format!("{} ({})", peer.name, peer.hostname)
             };
-            return (
-                StatusCode::CONFLICT,
-                axum::Json(serde_json::json!({
-                    "error": {
-                        "message": format!("{label} is already a coordinator; use force to promote anyway"),
-                        "type": "conflict",
-                        "code": 409,
-                    },
-                    "conflict": "split_brain",
-                    "peer": peer,
-                    "role": role_state_json(&state),
-                })),
-            )
-                .into_response();
+            return Err(Box::new(
+                (
+                    StatusCode::CONFLICT,
+                    axum::Json(serde_json::json!({
+                        "error": {
+                            "message": format!("{label} is already a coordinator; use force to promote anyway"),
+                            "type": "conflict",
+                            "code": 409,
+                        },
+                        "conflict": "split_brain",
+                        "peer": peer,
+                        "role": role_state_json(state),
+                    })),
+                )
+                    .into_response(),
+            ));
         }
     }
 
@@ -1103,23 +1117,25 @@ pub(super) async fn post_node_role(
         let in_flight = state.swarm.vram_broker().in_flight_count(state.swarm.identity()) as usize;
         let active_pipelines = state.pipelines.active_runs();
         if !force && demotion_blocked(in_flight, active_pipelines) {
-            return (
-                StatusCode::CONFLICT,
-                axum::Json(serde_json::json!({
-                    "error": {
-                        "message": format!(
-                            "{in_flight} request(s) and {active_pipelines} pipeline(s) are still active; use force to switch to worker mode"
-                        ),
-                        "type": "conflict",
-                        "code": 409,
-                    },
-                    "conflict": "in_flight",
-                    "in_flight_requests": in_flight,
-                    "active_pipelines": active_pipelines,
-                    "role": role_state_json(&state),
-                })),
-            )
-                .into_response();
+            return Err(Box::new(
+                (
+                    StatusCode::CONFLICT,
+                    axum::Json(serde_json::json!({
+                        "error": {
+                            "message": format!(
+                                "{in_flight} request(s) and {active_pipelines} pipeline(s) are still active; use force to switch to worker mode"
+                            ),
+                            "type": "conflict",
+                            "code": 409,
+                        },
+                        "conflict": "in_flight",
+                        "in_flight_requests": in_flight,
+                        "active_pipelines": active_pipelines,
+                        "role": role_state_json(state),
+                    })),
+                )
+                    .into_response(),
+            ));
         }
     }
 
@@ -1127,10 +1143,10 @@ pub(super) async fn post_node_role(
         // Persist first: if the file cannot be written, the runtime mode stays
         // where it was, so a restart cannot silently disagree with the console.
         if let Err(err) = state.swarm.role().persist(mode) {
-            return api_error(
+            return Err(Box::new(api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("node mode was not changed: {err}"),
-            );
+            )));
         }
         state.swarm.set_role(mode);
         let me = state.swarm.identity();
@@ -1155,7 +1171,196 @@ pub(super) async fn post_node_role(
             });
     }
 
-    axum::Json(role_state_json(&state)).into_response()
+    Ok(role_state_json(state))
+}
+
+/// `POST /api/nodes/{id}/role`: change a peer's role through a signed call.
+pub(super) async fn set_node_role_proxy(
+    State(state): State<GatewayState>,
+    Path(node_id): Path<String>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> Response {
+    let Ok(id) = NodeId::try_from(node_id.as_str()) else {
+        return api_error(StatusCode::BAD_REQUEST, "node id must be 64 hex characters");
+    };
+    if id == state.swarm.identity() {
+        return post_node_role(State(state), axum::Json(body)).await;
+    }
+    let Some(node) = state.swarm.node_info(&id) else {
+        return api_error(StatusCode::NOT_FOUND, format!("unknown peer {id}"));
+    };
+    let Some(addr) = peer_endpoint(&node) else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "peer has no reachable endpoint");
+    };
+    match state
+        .node_client
+        .post_signed_json(addr, "/api/node/role", &body, Duration::from_secs(10))
+        .await
+    {
+        Ok((status, value)) => {
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            (code, axum::Json(value)).into_response()
+        }
+        Err(err) => api_error(StatusCode::BAD_GATEWAY, format!("peer role change failed: {err}")),
+    }
+}
+
+fn peer_endpoint(node: &crate::control::swarm::NodeInfo) -> Option<SocketAddr> {
+    if let Some(endpoint) = node.active_endpoint {
+        return Some(endpoint);
+    }
+    if node.api_port == 0 {
+        return None;
+    }
+    Some(SocketAddr::new(node.address, node.api_port))
+}
+
+/// `POST /api/nodes/{id}/handoff`: drain, demote, promote, then verify.
+pub(super) async fn handoff_node(
+    State(state): State<GatewayState>,
+    Path(node_id): Path<String>,
+    body: Option<axum::Json<serde_json::Value>>,
+) -> Response {
+    let force = body
+        .as_ref()
+        .and_then(|b| b.get("force").and_then(|v| v.as_bool()))
+        .unwrap_or(false);
+    let Ok(target_id) = NodeId::try_from(node_id.as_str()) else {
+        return api_error(StatusCode::BAD_REQUEST, "node id must be 64 hex characters");
+    };
+    let me = state.swarm.identity();
+    let mut steps: Vec<serde_json::Value> = Vec::new();
+    let mut push = |step: &str, status: &str, detail: String| {
+        steps.push(serde_json::json!({"step": step, "status": status, "detail": detail}));
+    };
+    let from = state.swarm.node_info(&me).map(|n| {
+        serde_json::json!({"node_id": me.to_hex(), "name": n.name, "hostname": n.hostname, "tailscale_ip": n.tailscale_ip})
+    });
+    let target = match state.swarm.node_info(&target_id) {
+        Some(node) if target_id != me && node.online => node,
+        Some(_) => {
+            return axum::Json(serde_json::json!({
+                "ok": false, "from": from, "to": null,
+                "steps": [{"step": "select target", "status": "failed", "detail": "target must be another online node"}],
+                "observed": role_state_json(&state),
+            }))
+            .into_response();
+        }
+        None => return api_error(StatusCode::NOT_FOUND, format!("unknown peer {target_id}")),
+    };
+    let Some(addr) = peer_endpoint(&target) else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "target has no reachable endpoint");
+    };
+    let to = serde_json::json!({"node_id": target_id.to_hex(), "name": target.name, "hostname": target.hostname, "tailscale_ip": target.tailscale_ip});
+
+    if !state.swarm.is_coordinator() {
+        push("check source", "failed", "this node is not the coordinator".into());
+        return axum::Json(serde_json::json!({"ok": false, "from": from, "to": to, "steps": steps, "observed": role_state_json(&state)})).into_response();
+    }
+    push("check source", "ok", "this node is the coordinator".into());
+
+    if !state.swarm.execution_ready(&target_id) {
+        push(
+            "check target",
+            "failed",
+            "target must be trusted, connected, healthy, accepting work and not draining".into(),
+        );
+        return axum::Json(serde_json::json!({"ok": false, "from": from, "to": to, "steps": steps, "observed": role_state_json(&state)})).into_response();
+    }
+    push("check target", "ok", format!("{} is trusted and ready to lead", target.name));
+
+    state.swarm.set_draining(me, true);
+    state.router.clear_affinity_for_node(&me);
+    push("drain source", "ok", "new coordinator work is refused; running work may finish".into());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let in_flight = state.swarm.vram_broker().in_flight_count(me);
+        let pipelines = state.pipelines.active_runs();
+        if in_flight == 0 && pipelines == 0 {
+            push("wait for work", "ok", "no active requests or pipelines".into());
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            push("wait for work", "failed", format!("{in_flight} request(s) and {pipelines} pipeline(s) still active after 20s"));
+            state.swarm.set_draining(me, false);
+            return axum::Json(serde_json::json!({"ok": false, "from": from, "to": to, "steps": steps, "observed": role_state_json(&state)})).into_response();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // Promote first. The source stays coordinator until the target proves it
+    // accepted the role, so a failed promotion can never strand the swarm.
+    if let Err(detail) = change_remote_role(&state, addr, "coordinator", force).await {
+        push("promote target", "failed", detail);
+        state.swarm.set_draining(me, false);
+        return axum::Json(serde_json::json!({"ok": false, "from": from, "to": to, "steps": steps, "observed": role_state_json(&state)})).into_response();
+    }
+    push("promote target", "ok", format!("{} accepted the coordinator role", target.name));
+
+    let mut verified = false;
+    let mut last_detail = String::from("target did not report the coordinator role");
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        match state.node_client.status(addr).await {
+            Ok(status) if status.is_coordinator => {
+                verified = true;
+                break;
+            }
+            Ok(_) => last_detail = "target still reports worker".into(),
+            Err(err) => last_detail = format!("could not read target status: {err}"),
+        }
+    }
+    if !verified {
+        push("verify role", "failed", last_detail);
+        match change_remote_role(&state, addr, "worker", true).await {
+            Ok(()) => push("rollback target", "ok", "target was returned to worker".into()),
+            Err(err) => push("rollback target", "failed", format!("target may still be coordinator: {err}")),
+        }
+        state.swarm.set_draining(me, false);
+        return axum::Json(serde_json::json!({"ok": false, "from": from, "to": to, "steps": steps, "observed": role_state_json(&state)})).into_response();
+    }
+    push("verify role", "ok", format!("{} advertises coordinator", target.name));
+
+    if let Err(response) = apply_role_change(&state, NodeMode::Worker, false) {
+        push("demote source", "failed", format!("role was not changed (HTTP {})", response.status()));
+        match change_remote_role(&state, addr, "worker", true).await {
+            Ok(()) => push("rollback target", "ok", "source kept the role; target was returned to worker".into()),
+            Err(err) => push("rollback target", "failed", format!("both nodes may be coordinators; repair manually: {err}")),
+        }
+        state.swarm.set_draining(me, false);
+        return axum::Json(serde_json::json!({"ok": false, "from": from, "to": to, "steps": steps, "observed": role_state_json(&state)})).into_response();
+    }
+    push("demote source", "ok", "this node is now a worker".into());
+
+    state.swarm.set_draining(me, false);
+    push("resume source", "ok", "this node accepts local worker work again".into());
+    axum::Json(serde_json::json!({"ok": true, "from": from, "to": to, "steps": steps, "observed": role_state_json(&state)})).into_response()
+}
+
+async fn change_remote_role(
+    state: &GatewayState,
+    addr: SocketAddr,
+    mode: &str,
+    force: bool,
+) -> Result<(), String> {
+    let body = serde_json::json!({"mode": mode, "force": force});
+    match state
+        .node_client
+        .post_signed_json(addr, "/api/node/role", &body, Duration::from_secs(15))
+        .await
+    {
+        Ok((status, _)) if (200..300).contains(&status) => Ok(()),
+        Ok((status, value)) => {
+            let detail = value
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("target refused the role change");
+            Err(format!("HTTP {status}: {detail}"))
+        }
+        Err(err) => Err(format!("could not reach target: {err}")),
+    }
 }
 
 pub(super) async fn drain_node(
@@ -1946,10 +2151,12 @@ pub(super) async fn pipeline_preflight(
     State(state): State<GatewayState>,
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> Response {
-    let spec = match parse_pipeline_spec(&body) {
+    let mut spec = match parse_pipeline_spec(&body) {
         Ok(s) => s,
         Err(resp) => return *resp,
     };
+    // Approval is operator policy, not a request option.
+    spec.require_approval_for_mutating = true;
     let report = crate::pipeline::run_preflight(&spec, &state.swarm, &state.mcp_router);
     axum::Json(report).into_response()
 }
@@ -2019,10 +2226,12 @@ pub(super) async fn pipeline_run(
     State(state): State<GatewayState>,
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> Response {
-    let spec = match parse_pipeline_spec(&body) {
+    let mut spec = match parse_pipeline_spec(&body) {
         Ok(s) => s,
         Err(resp) => return *resp,
     };
+    // Approval is operator policy, not a request option.
+    spec.require_approval_for_mutating = true;
     let goal = body
         .get("prompt")
         .or_else(|| body.get("goal"))
@@ -2072,4 +2281,230 @@ pub(super) async fn pipeline_events(
             format!("unknown pipeline run '{id}'"),
         ),
     }
+}
+
+/// `POST /api/diagnose` — deterministic, read-only swarm diagnosis.
+///
+/// Accepts only a node id and an optional pipeline run id. It never accepts an
+/// arbitrary network address, never executes a command and never changes state.
+pub(super) async fn diagnose_node(
+    State(state): State<GatewayState>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> Response {
+    use crate::control::diagnose::{
+        AppFacts, DiagnoseInput, GpuFacts, JobFacts, NodeFacts, diagnose,
+    };
+
+    let requested_node = body
+        .get("node_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let me = state.swarm.identity();
+    let id = match requested_node {
+        Some(raw) => match NodeId::try_from(raw) {
+            Ok(id) => id,
+            Err(_) => return api_error(StatusCode::BAD_REQUEST, "node id must be 64 hex characters"),
+        },
+        None => me,
+    };
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let now_s = now_ms / 1000;
+    let self_node = id == me;
+    let info = state.swarm.node_info(&id);
+
+    let mut facts = NodeFacts {
+        node_id: id.to_hex(),
+        name: info.as_ref().map(|n| n.name.clone()).unwrap_or_else(|| "Unknown node".into()),
+        is_self: self_node,
+        known: info.is_some(),
+        trust: if self_node { "trusted".into() } else { "pending".into() },
+        backend_status: "unknown".into(),
+        ..Default::default()
+    };
+
+    if let Some(node) = info.as_ref() {
+        facts.trust = match node.trust {
+            TrustState::Trusted if self_node => "trusted".into(),
+            TrustState::Trusted => "trusted".into(),
+            TrustState::Revoked => "revoked".into(),
+            TrustState::Paired | TrustState::Unknown => "pending".into(),
+        };
+        facts.online = node.online;
+        facts.connection_state = format!("{:?}", node.connection_state).to_lowercase();
+        facts.stale_heartbeat = now_s.saturating_sub(node.last_heartbeat_unix) > 90;
+        facts.heartbeat_age_s = Some(now_s.saturating_sub(node.last_heartbeat_unix));
+        facts.role = if self_node {
+            state.swarm.role().mode().as_str().to_string()
+        } else if node.is_coordinator {
+            "coordinator".into()
+        } else {
+            "worker".into()
+        };
+        facts.draining = node.draining;
+        facts.accepting_workloads = node.accepting_workloads;
+        facts.circuit_open = node.circuit_open;
+        facts.in_flight = state.swarm.vram_broker().in_flight_count(id) as usize;
+        facts.max_concurrency = node.max_concurrency;
+        facts.tailscale_path = node.tailscale_path.clone();
+        facts.lan_address = Some(format!("{}:{}", node.address, node.api_port));
+        facts.last_error = (!node.last_error.is_empty()).then(|| node.last_error.clone());
+        let (total_mb, _used_mb, free_mb) = node.vram_mb();
+        facts.vram_total_mb = (total_mb > 0).then_some(total_mb);
+        facts.vram_free_mb = (total_mb > 0).then_some(free_mb);
+        facts.gpus = node
+            .hardware
+            .as_ref()
+            .map(|hw| {
+                hw.gpus
+                    .iter()
+                    .map(|gpu| {
+                        let total = gpu.vram_total_bytes.map(|b| b / 1024 / 1024);
+                        let free = match (gpu.vram_total_bytes, gpu.vram_used_bytes) {
+                            (Some(t), Some(u)) => Some(t.saturating_sub(u) / 1024 / 1024),
+                            _ => None,
+                        };
+                        GpuFacts {
+                            index: gpu.index,
+                            name: gpu.name.clone(),
+                            vram_total_mb: total,
+                            vram_free_mb: free,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        facts.backend_url = self_node
+            .then(|| state.swarm.config().node.effective_inference_base());
+    } else {
+        facts.connection_state = "unknown".into();
+    }
+
+    if facts.known && facts.trust == "trusted" && !self_node {
+        let addr = std::net::SocketAddr::new(
+            info.as_ref().map(|n| n.address).unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            info.as_ref().map(|n| n.api_port).unwrap_or(0),
+        );
+        let started = std::time::Instant::now();
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(1500),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {
+                facts.reachable = Some(true);
+                facts.reachable_detail = Some(format!(
+                    "TCP connection to {addr} opened in {} ms.",
+                    started.elapsed().as_millis()
+                ));
+                // Ask the trusted peer's own signed status for real backend
+                // health. A TCP-open gateway does not prove the model server.
+                if let Ok(Ok(status)) = tokio::time::timeout(
+                    std::time::Duration::from_millis(2000),
+                    state.node_client.status(addr),
+                )
+                .await
+                    && (status.backend_status == "online" || status.backend_status == "offline")
+                {
+                    facts.backend_status = status.backend_status;
+                }
+            }
+            Ok(Err(err)) => {
+                facts.reachable = Some(false);
+                facts.reachable_detail = Some(format!("TCP connection to {addr} failed: {err}"));
+            }
+            Err(_) => {
+                facts.reachable = Some(false);
+                facts.reachable_detail = Some(format!(
+                    "TCP connection to {addr} timed out after 1.5 s."
+                ));
+            }
+        }
+    } else if self_node {
+        facts.reachable = Some(true);
+        facts.reachable_detail = Some("This node answered the request.".into());
+    }
+
+    if self_node {
+        facts.backend_status = if matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(800),
+                state.lms.server_running(),
+            )
+            .await,
+            Ok(Ok(true))
+        ) {
+            "online".into()
+        } else {
+            "offline".into()
+        };
+    }
+
+    {
+        let registry = state.swarm.registry();
+        let registry = registry.read().unwrap_or_else(|e| e.into_inner());
+        facts.loaded_models = registry.loaded_models_on(&id);
+        facts.available_models = registry
+            .models_on_node(&id)
+            .iter()
+            .map(|m| m.id.clone())
+            .collect();
+    }
+    facts.requested_model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| facts.loaded_models.first().cloned());
+    facts.pipelines_active = state.pipelines.active_runs();
+
+    let mut job = None;
+    if let Some(run_id) = body
+        .get("job_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        job = state.pipelines.get_run(run_id).map(|snap| JobFacts {
+            id: snap.run_id.clone(),
+            kind: "pipeline".into(),
+            status: snap.status.clone(),
+            stage: body
+                .get("stage")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            stop_reason: (snap.status != "running").then(|| snap.name.clone()),
+            selected_node: None,
+            trace_id: body
+                .get("trace_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            approval_pending: false,
+            approval_id: None,
+        });
+    }
+
+    let app = AppFacts {
+        gateway_ok: true,
+        telemetry_stream: "unknown".into(),
+        memory_sync: body
+            .get("memory_sync")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string(),
+        workspace: body
+            .get("workspace")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+    };
+
+    let input = DiagnoseInput { node: facts, job, app };
+    let run_id = uuid::Uuid::new_v4().to_string();
+    axum::Json(diagnose(run_id, now_ms, &input)).into_response()
 }

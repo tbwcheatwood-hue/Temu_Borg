@@ -153,6 +153,12 @@ pub trait LmsAdapter: Send + Sync + 'static {
     /// Return `lms status` parsed output.
     async fn status(&self) -> LmsResult<LmsStatus>;
 
+    /// Probe the inference server itself, not the CLI installation.
+    /// Default implementations use `status()`; the real adapter uses REST.
+    async fn server_running(&self) -> LmsResult<bool> {
+        Ok(self.status().await?.server_running)
+    }
+
     /// List available models via `/v1/models` (or `lms list`).
     async fn list_models(&self) -> LmsResult<Vec<LmsModel>>;
 
@@ -206,6 +212,10 @@ impl Default for MockLmsAdapter {
 impl LmsAdapter for MockLmsAdapter {
     async fn is_installed(&self) -> bool {
         self.installed
+    }
+
+    async fn server_running(&self) -> LmsResult<bool> {
+        Ok(self.installed)
     }
 
     async fn status(&self) -> LmsResult<LmsStatus> {

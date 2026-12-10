@@ -101,6 +101,14 @@ pub(super) async fn node_status_handler(State(state): State<GatewayState>, req: 
             crate::lms::LmsStatus::default()
         }
     };
+    let backend_online = matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(800),
+            state.lms.server_running(),
+        )
+        .await,
+        Ok(Ok(true))
+    );
     let active: std::collections::HashMap<String, u32> = state
         .swarm
         .vram_broker()
@@ -180,6 +188,7 @@ pub(super) async fn node_status_handler(State(state): State<GatewayState>, req: 
         roles: info.as_ref().map(|node| node.roles.clone()).unwrap_or_default(),
         mcp_tools: state.mcp_router.local_tools(),
         is_coordinator: state.swarm.is_coordinator(),
+        backend_status: if backend_online { "online" } else { "offline" }.into(),
     };
     axum::Json(status).into_response()
 }

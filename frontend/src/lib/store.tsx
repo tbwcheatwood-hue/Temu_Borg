@@ -10,11 +10,21 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { fsList, type FsEntry } from "./api";
+import { fsList, fsWorkspace, getAdminKey, type FsEntry } from "./api";
 import { parsePersistedLayout, parsePersistedTheme } from "./topologyHelpers";
 
 export type UiTheme = "copper-slate" | "lavender-olive";
 export type CenterView = "editor" | "topology";
+export type CenterTab = { kind: "files" } | { kind: "chat" } | { kind: "triage" };
+
+export interface DiagnoseRequest {
+  id: string;
+  nodeId?: string;
+  nodeName?: string;
+  jobId?: string;
+  traceId?: string;
+  model?: string;
+}
 
 export interface ToastItem {
   id: string;
@@ -57,6 +67,7 @@ export interface PipelineLaunchRequest {
 
 const THEME_STORAGE_KEY = "lm-swarm.theme";
 const LAYOUT_STORAGE_KEY = "lm-swarm.layout.v1";
+const CENTER_TAB_KEY = "lm-swarm.center-tab.v1";
 
 const DEFAULT_SIDEBAR_WIDTH = 24;
 const DEFAULT_TERMINAL_HEIGHT = 32;
@@ -247,6 +258,18 @@ interface WorkspaceState {
   clearChatAttachment: () => void;
   centerView: CenterView;
   setCenterView: (v: CenterView) => void;
+  /** Center tab strip: open files, chat output, or triage. */
+  centerTab: CenterTab;
+  setCenterTab: (tab: CenterTab) => void;
+  /** Unread chat output arrivals while another center tab is active. */
+  chatUnread: number;
+  markChatUnread: () => void;
+  clearChatUnread: () => void;
+  diagnoseRequest: DiagnoseRequest | null;
+  requestDiagnosis: (target: Omit<DiagnoseRequest, "id">) => void;
+  clearDiagnosisRequest: () => void;
+  /** Focus the pipeline runner on a run id when it can show it. */
+  openPipeline: (runId: string) => void;
   nodeGridVisible: boolean;
   setNodeGridVisible: (v: boolean) => void;
   /** W3C trace waterfall drawer: which trace to show, if any. */
@@ -390,6 +413,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   }, []);
   const clearChatAttachment = useCallback(() => setPendingChatAttachment(null), []);
   const [centerView, setCenterView] = useState<CenterView>("editor");
+  const [centerTab, setCenterTabState] = useState<CenterTab>({ kind: "files" });
+  const [chatUnread, setChatUnread] = useState(0);
+  const [diagnoseRequest, setDiagnoseRequest] = useState<DiagnoseRequest | null>(null);
+  const [workspaceRoot, setWorkspaceRoot] = useState("");
   const [nodeGridVisible, setNodeGridVisible] = useState(true);
   const [traceDrawer, setTraceDrawer] = useState<{ open: boolean; traceId: string | null }>({
     open: false,
@@ -472,6 +499,65 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     return () => window.clearTimeout(timer);
   }, [sidebarWidth, terminalHeight, assistantWidth, sidebarCollapsed, terminalCollapsed, assistantVisible]);
 
+  // Center tab layout is saved per workspace. The workspace path comes from the
+  // same /api/fs/workspace route the explorer uses; a missing admin key keeps a
+  // single local fallback entry.
+  useEffect(() => {
+    if (!getAdminKey()) return;
+    let cancelled = false;
+    fsWorkspace()
+      .then((info) => {
+        if (cancelled) return;
+        setWorkspaceRoot(info.path);
+        try {
+          const raw = localStorage.getItem(CENTER_TAB_KEY);
+          const map = raw ? (JSON.parse(raw) as Record<string, CenterTab>) : {};
+          const saved = map[info.path];
+          if (saved?.kind === "chat" || saved?.kind === "triage" || saved?.kind === "files") {
+            setCenterTabState(saved);
+          }
+        } catch {
+          // ignore a corrupt layout entry
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const setCenterTab = useCallback((tab: CenterTab) => {
+    setCenterTabState(tab);
+    if (tab.kind !== "files") setCenterView("editor");
+    try {
+      const raw = localStorage.getItem(CENTER_TAB_KEY);
+      const map = raw ? (JSON.parse(raw) as Record<string, CenterTab>) : {};
+      map[workspaceRoot || "local"] = tab;
+      localStorage.setItem(CENTER_TAB_KEY, JSON.stringify(map));
+    } catch {
+      // storage may be unavailable
+    }
+  }, [workspaceRoot]);
+
+  const markChatUnread = useCallback(() => setChatUnread((n) => n + 1), []);
+  const clearChatUnread = useCallback(() => setChatUnread(0), []);
+  const requestDiagnosis = useCallback((target: Omit<DiagnoseRequest, "id">) => {
+    setDiagnoseRequest({ ...target, id: crypto.randomUUID() });
+    setCenterView("editor");
+    setAssistantVisible(true);
+  }, []);
+  const clearDiagnosisRequest = useCallback(() => setDiagnoseRequest(null), []);
+  const openPipeline = useCallback((runId: string) => {
+    setActiveActivity("pipelines");
+    setSidebarCollapsed(false);
+    setZenMode(false);
+    try {
+      localStorage.setItem("lm-swarm.pipeline-focus", runId);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   useEffect(() => {
     const timers = toastTimersRef.current;
     return () => {
@@ -499,6 +585,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const openFile = useCallback((path: string) => {
     setCenterView("editor");
+    setCenterTabState({ kind: "files" });
     const existing = openFilesRef.current.find((f) => f.path === path);
     if (existing) {
       setActiveFileId(existing.id);
@@ -521,6 +608,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const openFileAtLine = useCallback(
     (path: string, line: number, column?: number) => {
       setCenterView("editor");
+      setCenterTabState({ kind: "files" });
       const existing = openFilesRef.current.find((f) => f.path === path);
       if (existing && existing.id === activeFileIdRef.current && existing.loaded) {
         const bridge = editorBridgeRef.current;
@@ -980,6 +1068,15 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       clearChatAttachment,
       centerView,
       setCenterView,
+      centerTab,
+      setCenterTab,
+      chatUnread,
+      markChatUnread,
+      clearChatUnread,
+      diagnoseRequest,
+      requestDiagnosis,
+      clearDiagnosisRequest,
+      openPipeline,
       nodeGridVisible,
       setNodeGridVisible,
       traceDrawer,

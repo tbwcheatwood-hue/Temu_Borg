@@ -93,6 +93,7 @@ function asMessages(value: unknown): ChatMessage[] {
       row.telemetry && typeof row.telemetry === "object" ? row.telemetry : undefined;
     const toolCards = Array.isArray(row.toolCards) ? row.toolCards : undefined;
     const isCompactionSummary = row.isCompactionSummary === true ? true : undefined;
+    const diagnosisRunId = typeof row.diagnosisRunId === "string" ? row.diagnosisRunId : undefined;
     return [
       {
         role: row.role,
@@ -104,6 +105,7 @@ function asMessages(value: unknown): ChatMessage[] {
         ...(telemetry ? { telemetry } : {}),
         ...(toolCards?.length ? { toolCards } : {}),
         ...(isCompactionSummary ? { isCompactionSummary } : {}),
+        ...(diagnosisRunId ? { diagnosisRunId } : {}),
       },
     ];
   });
@@ -149,6 +151,8 @@ function fromApi(api: StoredConversationApi): Conversation {
       ? (meta.toolCards as ChatMessage["toolCards"])
       : undefined;
     const isCompactionSummary = meta.compaction_summary === true ? true : undefined;
+    const diagnosisRunId =
+      typeof meta.diagnosisRunId === "string" ? meta.diagnosisRunId : undefined;
     return {
       role: m.role,
       content: m.content,
@@ -159,6 +163,7 @@ function fromApi(api: StoredConversationApi): Conversation {
       ...(telemetry ? { telemetry } : {}),
       ...(toolCards?.length ? { toolCards } : {}),
       ...(isCompactionSummary ? { isCompactionSummary } : {}),
+      ...(diagnosisRunId ? { diagnosisRunId } : {}),
     };
   });
   return {
@@ -190,6 +195,7 @@ function toApi(conv: Conversation, expectedVersion?: number): Omit<StoredConvers
     if (msg.telemetry) metadata.telemetry = msg.telemetry;
     if (msg.toolCards?.length) metadata.toolCards = msg.toolCards;
     if (msg.isCompactionSummary) metadata.compaction_summary = true;
+    if (msg.diagnosisRunId) metadata.diagnosisRunId = msg.diagnosisRunId;
     return {
       role: msg.role,
       content: msg.content,
@@ -250,6 +256,7 @@ function forDisk(store: Store): Store {
         if (message.telemetry) base.telemetry = message.telemetry;
         if (message.toolCards?.length) base.toolCards = message.toolCards;
         if (message.isCompactionSummary) base.isCompactionSummary = true;
+        if (message.diagnosisRunId) base.diagnosisRunId = message.diagnosisRunId;
         return base;
       }),
     })),

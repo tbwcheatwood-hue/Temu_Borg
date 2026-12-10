@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/terminalHelpers.test.ts tests/topologyHelpers.test.ts tests/fabricHelpers.test.ts tests/memorySyncHelpers.test.ts tests/upstreamHelpers.test.ts tests/roleHelpers.test.ts",
+    "test": "node --test tests/terminalHelpers.test.ts tests/topologyHelpers.test.ts tests/fabricHelpers.test.ts tests/memorySyncHelpers.test.ts tests/upstreamHelpers.test.ts tests/roleHelpers.test.ts tests/onboardingHelpers.test.ts tests/handoffHelpers.test.ts tests/diagnoseHelpers.test.ts",
     "preview": "vite preview"
   },
   "dependencies": {
