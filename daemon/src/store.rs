@@ -51,6 +51,113 @@ pub struct PersistedPeer {
     pub last_seen: i64,
 }
 
+/// One workspace memory: the durable row the ledger file mirrors.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryRecord {
+    pub id: String,
+    pub workspace: String,
+    /// `pinned`, `procedural`, `semantic` or `episodic`.
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub tags: Vec<String>,
+    pub pinned: bool,
+    /// SHA-256 of the canonical content, recomputed on every write.
+    pub content_hash: String,
+    /// Hash of the last content the daemon wrote to disk for this row.
+    pub last_synced_hash: Option<String>,
+    pub last_synced_at: Option<i64>,
+    /// `api`, `file`, `distill` or `mcp`.
+    pub sync_source: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl MemoryRecord {
+    pub fn content_hash_hash(parts: &[&str]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        for part in parts {
+            hasher.update(part.as_bytes());
+            hasher.update([0u8]);
+        }
+        hex::encode(hasher.finalize())
+    }
+
+    /// Canonical hash of the fields that live in the markdown body.
+    pub fn compute_content_hash(kind: &str, title: &str, body: &str, tags: &[String]) -> String {
+        Self::content_hash_hash(&[kind, title.trim(), body.trim(), &tags.join(",")])
+    }
+}
+
+/// Per-workspace repo-memory sync settings and last observed state.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MemorySyncConfig {
+    pub workspace: String,
+    pub auto_sync_enabled: bool,
+    pub agents_md_enabled: bool,
+    pub last_synced_at: Option<i64>,
+    pub state: String,
+    pub conflict_count: i64,
+}
+
+impl MemorySyncConfig {
+    pub fn new(workspace: impl Into<String>) -> Self {
+        Self {
+            workspace: workspace.into(),
+            auto_sync_enabled: true,
+            agents_md_enabled: true,
+            last_synced_at: None,
+            state: "uninitialized".into(),
+            conflict_count: 0,
+        }
+    }
+}
+
+const MEMORY_COLUMNS: &str = "id, workspace, kind, title, body, tags, pinned, content_hash, \
+     last_synced_hash, last_synced_at, sync_source, created_at, updated_at";
+
+fn row_to_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
+    let tags: String = row.get(5)?;
+    Ok(MemoryRecord {
+        id: row.get(0)?,
+        workspace: row.get(1)?,
+        kind: row.get(2)?,
+        title: row.get(3)?,
+        body: row.get(4)?,
+        tags: tags
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .collect(),
+        pinned: row.get::<_, i64>(6)? != 0,
+        content_hash: row.get(7)?,
+        last_synced_hash: row.get(8)?,
+        last_synced_at: row.get(9)?,
+        sync_source: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+    })
+}
+
+/// Turn free text into a safe FTS5 query: quoted terms joined by `AND`.
+/// FTS5 interprets `"`, `*`, `(`, `:`, `-` and friends as syntax, so they are
+/// stripped instead of escaping a hostile query into a SQL error.
+pub fn sanitize_fts_query(raw: &str) -> String {
+    let terms: Vec<String> = raw
+        .split_whitespace()
+        .map(|term| {
+            term.chars()
+                .filter(|c| c.is_alphanumeric() || *c == '_')
+                .collect::<String>()
+        })
+        .filter(|term| !term.is_empty())
+        .map(|term| format!("\"{term}\""))
+        .collect();
+    terms.join(" AND ")
+}
+
 /// Per-node operator settings persisted across restarts.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct NodeSettings {
@@ -186,6 +293,60 @@ pub const MIGRATIONS: &[Migration] = &[
                 ON trace_spans(trace_id, start_ms ASC);
             CREATE INDEX IF NOT EXISTS idx_trace_spans_start
                 ON trace_spans(start_ms DESC);
+        ",
+    },
+    Migration {
+        version: 4,
+        name: "workspace_memories_and_repo_sync",
+        sql: "
+            CREATE TABLE IF NOT EXISTS memories (
+                id               TEXT PRIMARY KEY,
+                workspace        TEXT NOT NULL,
+                kind             TEXT NOT NULL,
+                title            TEXT NOT NULL,
+                body             TEXT NOT NULL,
+                tags             TEXT NOT NULL DEFAULT '',
+                pinned           INTEGER NOT NULL DEFAULT 0,
+                content_hash     TEXT NOT NULL,
+                last_synced_hash TEXT,
+                last_synced_at   INTEGER,
+                sync_source      TEXT NOT NULL DEFAULT 'api',
+                created_at       INTEGER NOT NULL,
+                updated_at       INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_memories_workspace_rank
+                ON memories(workspace, pinned DESC, kind, title, id);
+            CREATE INDEX IF NOT EXISTS idx_memories_updated
+                ON memories(updated_at DESC);
+            CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                title, body, tags,
+                content='memories',
+                content_rowid='rowid',
+                tokenize='unicode61'
+            );
+            CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+                INSERT INTO memories_fts(rowid, title, body, tags)
+                VALUES (new.rowid, new.title, new.body, new.tags);
+            END;
+            CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+                INSERT INTO memories_fts(memories_fts, rowid, title, body, tags)
+                VALUES ('delete', old.rowid, old.title, old.body, old.tags);
+            END;
+            CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+                INSERT INTO memories_fts(memories_fts, rowid, title, body, tags)
+                VALUES ('delete', old.rowid, old.title, old.body, old.tags);
+                INSERT INTO memories_fts(rowid, title, body, tags)
+                VALUES (new.rowid, new.title, new.body, new.tags);
+            END;
+            CREATE TABLE IF NOT EXISTS memory_sync_config (
+                workspace         TEXT PRIMARY KEY,
+                auto_sync_enabled INTEGER NOT NULL DEFAULT 1,
+                agents_md_enabled INTEGER NOT NULL DEFAULT 1,
+                last_synced_at    INTEGER,
+                state             TEXT NOT NULL DEFAULT 'uninitialized',
+                conflict_count    INTEGER NOT NULL DEFAULT 0,
+                updated_at        INTEGER NOT NULL
+            );
         ",
     },
 ];
@@ -1194,6 +1355,198 @@ impl Store {
         Ok(CompactOutcome::Compacted(updated))
     }
 
+    // ---- Workspace memories (repo-memory ledger) ----
+
+    pub fn upsert_memory(&self, memory: &MemoryRecord) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO memories
+                 (id, workspace, kind, title, body, tags, pinned, content_hash,
+                  last_synced_hash, last_synced_at, sync_source, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+             ON CONFLICT(id) DO UPDATE SET
+                 workspace        = excluded.workspace,
+                 kind             = excluded.kind,
+                 title            = excluded.title,
+                 body             = excluded.body,
+                 tags             = excluded.tags,
+                 pinned           = excluded.pinned,
+                 content_hash     = excluded.content_hash,
+                 last_synced_hash = excluded.last_synced_hash,
+                 last_synced_at   = excluded.last_synced_at,
+                 sync_source      = excluded.sync_source,
+                 updated_at       = excluded.updated_at",
+            params![
+                memory.id,
+                memory.workspace,
+                memory.kind,
+                memory.title,
+                memory.body,
+                memory.tags.join(","),
+                i64::from(memory.pinned),
+                memory.content_hash,
+                memory.last_synced_hash,
+                memory.last_synced_at,
+                memory.sync_source,
+                memory.created_at,
+                memory.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_memory(&self, id: &str) -> Result<Option<MemoryRecord>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = ?1"
+        ))?;
+        let mut rows = stmt.query_map(params![id], row_to_memory)?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn find_workspace_memory_by_title(
+        &self,
+        workspace: &str,
+        title: &str,
+    ) -> Result<Option<MemoryRecord>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories
+             WHERE workspace = ?1 AND title = ?2 LIMIT 1"
+        ))?;
+        let mut rows = stmt.query_map(params![workspace, title], row_to_memory)?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Pinned first, then `kind`, `title`, `id`, as the ledger codec writes them.
+    pub fn list_workspace_memories(
+        &self,
+        workspace: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<MemoryRecord>, usize)> {
+        let conn = self.conn();
+        let total: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM memories WHERE workspace = ?1",
+            params![workspace],
+            |r| r.get(0),
+        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories
+             WHERE workspace = ?1
+             ORDER BY pinned DESC, kind ASC, title ASC, id ASC
+             LIMIT ?2 OFFSET ?3"
+        ))?;
+        let rows = stmt
+            .query_map(params![workspace, limit as i64, offset as i64], row_to_memory)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok((rows, total as usize))
+    }
+
+    pub fn delete_memory(&self, id: &str) -> Result<bool> {
+        let conn = self.conn();
+        let removed = conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
+        Ok(removed > 0)
+    }
+
+    /// FTS5 lookup scoped to one workspace. An empty query falls back to the
+    /// normal ranked listing instead of matching nothing.
+    pub fn search_workspace_memories(
+        &self,
+        workspace: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<MemoryRecord>> {
+        let match_expr = sanitize_fts_query(query);
+        if match_expr.is_empty() {
+            return Ok(self.list_workspace_memories(workspace, limit, 0)?.0);
+        }
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {} FROM memories m
+             JOIN memories_fts f ON f.rowid = m.rowid
+             WHERE m.workspace = ?1 AND memories_fts MATCH ?2
+             ORDER BY bm25(memories_fts), m.pinned DESC
+             LIMIT ?3",
+            MEMORY_COLUMNS
+                .split(", ")
+                .map(|c| format!("m.{c}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))?;
+        let rows = stmt
+            .query_map(params![workspace, match_expr, limit as i64], row_to_memory)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Record that this exact content now lives on disk, so a later import can
+    /// tell a daemon write from an external edit.
+    pub fn mark_memory_synced(&self, id: &str, hash: &str, at: i64) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE memories SET last_synced_hash = ?2, last_synced_at = ?3 WHERE id = ?1",
+            params![id, hash, at],
+        )?;
+        Ok(())
+    }
+
+    pub fn memory_sync_config(&self, workspace: &str) -> Result<MemorySyncConfig> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT workspace, auto_sync_enabled, agents_md_enabled, last_synced_at,
+                    state, conflict_count
+             FROM memory_sync_config WHERE workspace = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![workspace], |row| {
+            Ok(MemorySyncConfig {
+                workspace: row.get(0)?,
+                auto_sync_enabled: row.get::<_, i64>(1)? != 0,
+                agents_md_enabled: row.get::<_, i64>(2)? != 0,
+                last_synced_at: row.get(3)?,
+                state: row.get(4)?,
+                conflict_count: row.get(5)?,
+            })
+        })?;
+        match rows.next() {
+            Some(row) => Ok(row?),
+            None => Ok(MemorySyncConfig::new(workspace)),
+        }
+    }
+
+    pub fn set_memory_sync_config(&self, config: &MemorySyncConfig) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO memory_sync_config
+                 (workspace, auto_sync_enabled, agents_md_enabled, last_synced_at,
+                  state, conflict_count, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(workspace) DO UPDATE SET
+                 auto_sync_enabled = excluded.auto_sync_enabled,
+                 agents_md_enabled = excluded.agents_md_enabled,
+                 last_synced_at    = excluded.last_synced_at,
+                 state             = excluded.state,
+                 conflict_count    = excluded.conflict_count,
+                 updated_at        = excluded.updated_at",
+            params![
+                config.workspace,
+                i64::from(config.auto_sync_enabled),
+                i64::from(config.agents_md_enabled),
+                config.last_synced_at,
+                config.state,
+                config.conflict_count,
+                Utc::now().timestamp_millis(),
+            ],
+        )?;
+        Ok(())
+    }
+
     // ---- W3C trace spans ----
 
     /// Write one span. A repeated `(trace_id, span_id)` overwrites the earlier row.
@@ -1732,7 +2085,7 @@ mod tests {
             .unwrap();
         }
         let store1 = Store::open(&path).unwrap();
-        assert_eq!(store1.schema_version().unwrap(), 3);
+        assert_eq!(store1.schema_version().unwrap(), MIGRATIONS.len() as i64);
         let name: String = store1
             .conn()
             .query_row("SELECT name FROM nodes WHERE node_id = 'abc'", [], |r| r.get(0))
@@ -1742,12 +2095,76 @@ mod tests {
 
         // Re-opening runs migrations idempotently without errors or duplicate rows.
         let store2 = Store::open(&path).unwrap();
-        assert_eq!(store2.schema_version().unwrap(), 3);
+        assert_eq!(store2.schema_version().unwrap(), MIGRATIONS.len() as i64);
         let mig_count: i64 = store2
             .conn()
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(mig_count, 3);
+        assert_eq!(mig_count, MIGRATIONS.len() as i64);
+    }
+
+    #[test]
+    fn memories_round_trip_rank_fts_and_sync_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("mem.db")).unwrap();
+        let now = Utc::now().timestamp_millis();
+        let rec = |id: &str, kind: &str, title: &str, body: &str, pinned: bool| MemoryRecord {
+            id: id.into(),
+            workspace: "/w".into(),
+            kind: kind.into(),
+            title: title.into(),
+            body: body.into(),
+            tags: vec!["build".into()],
+            pinned,
+            content_hash: MemoryRecord::compute_content_hash(
+                kind,
+                title,
+                body,
+                &["build".to_string()],
+            ),
+            last_synced_hash: None,
+            last_synced_at: None,
+            sync_source: "api".into(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        store
+            .upsert_memory(&rec("b", "semantic", "Zeta", "runs the tests", false))
+            .unwrap();
+        store
+            .upsert_memory(&rec("a", "procedural", "Alpha", "cargo build", true))
+            .unwrap();
+
+        let (rows, total) = store.list_workspace_memories("/w", 10, 0).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(rows.first().map(|m| m.id.as_str()), Some("a"));
+        assert!(rows[0].pinned);
+
+        let hits = store.search_workspace_memories("/w", "cargo", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Alpha");
+        // Hostile FTS syntax is stripped, never a SQL error.
+        assert!(store.search_workspace_memories("/w", "\"*(", 10).is_ok());
+
+        let fresh = store.memory_sync_config("/w").unwrap();
+        assert_eq!(fresh.state, "uninitialized");
+        assert!(fresh.auto_sync_enabled && fresh.agents_md_enabled);
+        let mut saved = fresh.clone();
+        saved.state = "conflict".into();
+        saved.conflict_count = 2;
+        store.set_memory_sync_config(&saved).unwrap();
+        let reloaded = store.memory_sync_config("/w").unwrap();
+        assert_eq!(reloaded.conflict_count, 2);
+        assert_eq!(reloaded.state, "conflict");
+
+        // A delete also drops the FTS row through the trigger.
+        assert!(store.delete_memory("a").unwrap());
+        assert!(!store.delete_memory("a").unwrap());
+        assert!(store
+            .search_workspace_memories("/w", "cargo", 10)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1755,10 +2172,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mig_fail.db");
         let store = Store::open(&path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 3);
+        let baseline = store.schema_version().unwrap();
+        assert_eq!(baseline, MIGRATIONS.len() as i64);
 
         let bad_migrations = [Migration {
-            version: 4,
+            version: baseline + 1,
             name: "broken_migration",
             sql: "CREATE TABLE tmp_should_rollback (id INTEGER PRIMARY KEY); INVALID SQL SYNTAX HERE;",
         }];
@@ -1766,7 +2184,7 @@ mod tests {
             let mut conn = store.conn();
             assert!(apply_migrations(&mut conn, &bad_migrations).is_err());
         }
-        assert_eq!(store.schema_version().unwrap(), 3);
+        assert_eq!(store.schema_version().unwrap(), baseline);
         let table_exists: i64 = store
             .conn()
             .query_row(

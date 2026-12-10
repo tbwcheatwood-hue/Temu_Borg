@@ -40,6 +40,7 @@ use tower_http::trace::TraceLayer;
 pub mod assimilate;
 pub mod conversations;
 pub mod mcp_tasks;
+pub mod memory;
 pub mod traces;
 pub mod inference;
 pub mod node_api;
@@ -161,6 +162,8 @@ pub struct GatewayState {
     pub mcp_tasks: Arc<crate::mcp::tasks::TaskRegistry>,
     /// On-demand `llama.cpp` RPC assimilation cluster.
     pub assimilate: Arc<crate::control::assimilate::AssimilateManager>,
+    /// Workspace memories in SQLite plus the `.temu-borg/memory.md` ledger sync.
+    pub repo_memory: Arc<crate::repo_memory::hub::RepoMemoryHub>,
 }
 
 /// Resolved caller identity, stamped onto the request by middleware.
@@ -381,6 +384,20 @@ pub fn app(state: GatewayState) -> AxumRouter {
             get(nodes::get_mcp_lockdown).post(nodes::set_mcp_lockdown),
         )
         .route("/api/nodes/{node_id}/triage", post(nodes::triage_node))
+        .route(
+            "/api/memories",
+            get(memory::list_memories).post(memory::create_memory),
+        )
+        .route("/api/memories/sync", post(memory::run_sync))
+        .route("/api/memories/sync/status", get(memory::sync_status))
+        .route(
+            "/api/memories/sync/config",
+            axum::routing::patch(memory::set_sync_config),
+        )
+        .route(
+            "/api/memories/{id}",
+            axum::routing::patch(memory::update_memory).delete(memory::delete_memory),
+        )
         .route("/api/traces", get(traces::list_traces))
         .route("/api/traces/slow", get(traces::slow_traces))
         .route("/api/traces/{trace_id}", get(traces::get_trace))
@@ -1424,6 +1441,10 @@ mod tests {
             mcp_router.tail_hub(),
         );
         let state = GatewayState {
+            repo_memory: crate::repo_memory::hub::RepoMemoryHub::new(
+                Arc::clone(&store),
+                Arc::new(mcp_router.lockdown_handle()),
+            ),
             prefix_cache,
             latency,
             traces: trace_store,

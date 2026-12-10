@@ -24,6 +24,7 @@ pub mod orchestrator;
 pub mod pipeline;
 pub mod process;
 pub mod registry;
+pub mod repo_memory;
 pub mod store;
 pub mod telemetry;
 pub mod trace;
@@ -323,6 +324,14 @@ pub async fn run(config: Config) -> Result<()> {
         mcp_router.tail_hub(),
     );
     let assimilate_handle = Arc::clone(&assimilate);
+    // Repo memory: one sync engine and one file watcher per open workspace.
+    // The engine shares the MCP lockdown switch, so engaging the lockdown stops
+    // file writes immediately.
+    let repo_memory = crate::repo_memory::hub::RepoMemoryHub::new(
+        Arc::clone(&store),
+        Arc::new(mcp_router.lockdown_handle()),
+    );
+    repo_memory.ensure_watcher(ide_handle.root().as_path());
     let state = GatewayState {
         swarm: Arc::clone(&swarm),
         router: Arc::clone(&data_router),
@@ -376,6 +385,7 @@ pub async fn run(config: Config) -> Result<()> {
         catalog: catalog_cache,
         mcp_tasks: Arc::clone(&mcp_tasks),
         assimilate,
+        repo_memory,
     };
 
     // The router and the MCP host read the shared prefix cache and the cached
@@ -383,6 +393,21 @@ pub async fn run(config: Config) -> Result<()> {
     // instances serve every handler.
     state.router.set_prefix_cache(Arc::clone(&state.prefix_cache));
     state.mcp_router.set_catalog(Arc::clone(&state.catalog));
+    // The `memory_sync` MCP tool syncs the active workspace and announces each
+    // run on the swarm tail.
+    {
+        let ide = state.ide_workspace.clone();
+        state.tools.attach_repo_memory(
+            Arc::clone(&state.repo_memory),
+            Arc::new(move || ide.root()),
+            Some(Arc::new(crate::data::gateway::memory::SyncEventSink::new(
+                state.mcp_router.tail_hub(),
+                Arc::clone(&state.traces),
+                state.swarm.config().node.name.clone(),
+                state.swarm.identity().to_hex(),
+            ))),
+        );
+    }
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     crate::ide::fs::spawn_watcher(ide_handle, shutdown_rx.clone());

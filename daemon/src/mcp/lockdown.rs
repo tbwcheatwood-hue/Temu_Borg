@@ -14,17 +14,17 @@ pub const LOCKDOWN_STATUS: &str = "lockdown";
 /// HTTP status used when a call is refused by an engaged lockdown.
 pub const LOCKDOWN_EXIT_CODE: i32 = 423;
 
-/// Thread-safe switch. Cheap to clone by reference and safe to read from any
-/// task or thread.
-#[derive(Debug, Default)]
+/// Thread-safe switch. A clone shares the same flag, so any subsystem that
+/// keeps a handle sees the operator's toggle immediately.
+#[derive(Debug, Clone, Default)]
 pub struct McpLockdown {
-    engaged: AtomicBool,
+    engaged: std::sync::Arc<AtomicBool>,
 }
 
 impl McpLockdown {
     pub fn new() -> Self {
         Self {
-            engaged: AtomicBool::new(false),
+            engaged: std::sync::Arc::new(AtomicBool::new(false)),
         }
     }
 

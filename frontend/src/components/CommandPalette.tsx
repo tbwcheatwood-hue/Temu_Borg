@@ -3,6 +3,7 @@ import { useCommandPalette, useWorkspace } from "../lib/store";
 import {
   assimilateStatus,
   discoverTailscalePeers,
+  fsWorkspace,
   getAdminKey,
   listNodes,
   listSlowTraces,
@@ -14,6 +15,8 @@ import {
   type NodeInfo,
   type TraceSummary,
 } from "../lib/api";
+import { syncMemories } from "../lib/memoryApi";
+import { memoryErrorMessage } from "../lib/memorySyncHelpers";
 
 interface PaletteItem {
   id: string;
@@ -73,6 +76,10 @@ export function CommandPalette() {
     openTrace,
     recentTraceIds,
     setAssimilateOpen,
+    openMemoryDrawer,
+    memoryWorkspace,
+    setMemoryWorkspace,
+    bumpMemoryRefresh,
   } = useWorkspace();
   const { commandPaletteOpen, setCommandPaletteOpen } = useCommandPalette();
 
@@ -210,6 +217,47 @@ export function CommandPalette() {
         hint: "llama.cpp RPC",
         keywords: "assimilate rpc cluster pooled vram borg pool workers",
         run: () => setAssimilateOpen(true),
+      },
+      {
+        id: "memory:sync-workspace",
+        category: "Memory",
+        label: "Sync Workspace Memory (AGENTS.md / .temu-borg/memory.md)",
+        hint: "export + import",
+        keywords: "sync memory agents ledger repo markdown handoff",
+        run: async () => {
+          openMemoryDrawer();
+          try {
+            let workspace = memoryWorkspace;
+            if (!workspace) {
+              const info = await fsWorkspace();
+              workspace = info.path;
+              setMemoryWorkspace(info.path);
+            }
+            const report = await syncMemories({ workspace, direction: "both" });
+            pushToast({
+              tone: report.conflicts > 0 ? "warning" : "success",
+              title: report.skipped ? "Workspace memory sync skipped" : "Workspace memory synced",
+              detail: report.skipped
+                ? (report.reason ?? "nothing to do")
+                : `${report.exported} exported · ${report.imported} imported · ${report.conflicts} conflict(s)`,
+            });
+            bumpMemoryRefresh();
+          } catch (err) {
+            pushToast({
+              tone: "danger",
+              title: "Workspace memory sync failed",
+              detail: memoryErrorMessage(err),
+            });
+          }
+        },
+      },
+      {
+        id: "memory:open-inspector",
+        category: "Memory",
+        label: "Open Memory Inspector",
+        hint: memoryWorkspace ?? "workspace ledger",
+        keywords: "memory inspector drawer ledger repo agents",
+        run: () => openMemoryDrawer(),
       },
       {
         id: "terminal:open-tail",
@@ -400,6 +448,10 @@ export function CommandPalette() {
     recentTraceIds,
     openTrace,
     setAssimilateOpen,
+    openMemoryDrawer,
+    memoryWorkspace,
+    setMemoryWorkspace,
+    bumpMemoryRefresh,
     openFiles,
     workspaceFiles,
     terminalTabsSnapshot,

@@ -29,6 +29,7 @@
 - [VRAM Thrash Guard, Sticky KV-Cache Affinity & Node Drain](#vram-thrash-guard-sticky-kv-cache-affinity--node-drain)
 - [Smart Routing, Tailnet Identity, NIC Telemetry & Fault Triage](#smart-routing-tailnet-identity-nic-telemetry--fault-triage)
 - [Prefix KV Routing, MCP 2026-07-28, Trace Waterfall, Thermal Guard & RPC Assimilation](#prefix-kv-routing-mcp-2026-07-28-trace-waterfall-thermal-guard--rpc-assimilation)
+- [Bidirectional Repo Memory Sync (`AGENTS.md` + `.temu-borg/memory.md`)](#bidirectional-repo-memory-sync-agentsmd--temu-borgmemorymd)
 - [Distributed MCP Tool Execution Across Nodes](#distributed-mcp-tool-execution-across-nodes)
 - [Multi-Agent Pipeline Executor](#multi-agent-pipeline-executor)
 - [Multi-Protocol LAN Discovery & Link Quality Monitoring](#multi-protocol-lan-discovery--link-quality-monitoring)
@@ -202,11 +203,25 @@ Multi-node LLM swarms fail in practice when routers ping-pong cold model loads o
 
 ---
 
+## Bidirectional Repo Memory Sync (`AGENTS.md` + `.temu-borg/memory.md`)
+
+Workspace memories live in SQLite (WAL + FTS5) and mirror into the files other agents already read. The sync runs both ways and is hash based.
+
+- **Ledger (`<workspace>/.temu-borg/memory.md`)**: every memory for the workspace, grouped under `## Pinned`, `## Procedural`, `## Semantic` and `## Episodic`, ordered by pin, kind, title and id. Each entry is a machine-readable comment (`id`, `kind`, `pinned`, `tags`, a 16-char SHA-256 prefix), then `### <title>`, then the body, so Cursor, Cline, Freebuff and a human can read and edit it.
+- **Managed digest (`AGENTS.md`)**: only the bytes between `<!-- temu-borg:memory:start -->` and `<!-- temu-borg:memory:end -->` are written — pinned rules, the highest-ranked procedural and semantic rules, and one pointer to the ledger. Text outside the markers stays byte-identical. A file without markers gets the block appended after a blank line. One unmatched or a duplicated marker is refused with `409 memory_sync_malformed_markers`, never a corrupted file.
+- **Hash reconciliation ([`sync.rs`](daemon/src/repo_memory/sync.rs))**: each row keeps `content_hash` and `last_synced_hash`. A file edit to a row SQLite did not touch is imported. An untagged `### <title>` is adopted as a new memory (`sync_source: file`) and re-exported with an id. A true conflict keeps the SQLite row active, appends both versions with timestamps to `.temu-borg/memory.conflicts.md`, and reports `conflict` until the next file-writing sync.
+- **Watcher and self-write guard ([`watcher.rs`](daemon/src/repo_memory/watcher.rs))**: `notify` watches `.temu-borg` with a 400 ms debounce. Every daemon write records its SHA-256, so its own writes never loop back. Writes are atomic (sibling temp file, then rename), LF-normalized, and CRLF input is accepted.
+- **Path jail ([`jail.rs`](daemon/src/repo_memory/jail.rs))**: the workspace is canonicalized and both files must resolve inside it. A symlink that escapes the root returns `403 memory_sync_outside_workspace` and writes nothing.
+- **Lockdown**: `export` and `both` return `423 memory_sync_locked` while the read-only MCP lockdown is engaged. A background export skips with `skipped: true` instead of failing.
+- **Console**: `Ctrl+Shift+P` / `Alt+K` → **Sync Workspace Memory** (or **Open Memory Inspector**) opens the drawer with the status pill, relative last sync, Sync Now, the Auto-Sync and `AGENTS.md` toggles, a conflict banner that names the log path, FTS-backed search, and inline create, pin and delete.
+
+---
+
 ## Distributed MCP Tool Execution Across Nodes
 
 ![Distributed MCP Tool Execution Architecture across Tailscale Nodes](docs/images/distributed-mcp-mesh.png)
 
-Every `lm-swarm` daemon can host local stdio or HTTP MCP servers (`[[tools.mcp]]`) alongside built-in workspace-jailed tools (`list_dir`, `read_file`, `write_file`, `edit_file`, `run_command`, `qr_generate`):
+Every `lm-swarm` daemon can host local stdio or HTTP MCP servers (`[[tools.mcp]]`) alongside built-in workspace-jailed tools (`list_dir`, `read_file`, `write_file`, `edit_file`, `run_command`, `qr_generate`) and `memory_sync`, which flushes or pulls repo memory for a workspace (`mutating`, so it needs a single-use `approval_id` and is refused under lockdown):
 
 - **Worker MCP Host Endpoints**:
   - `GET /api/mcp/tools` — advertises local tool names, JSON input schemas, server origin, OS, node roles, and inferred/configured permission tiers (`read_only` | `mutating` | `restricted`).
@@ -467,6 +482,8 @@ Full schema details live in [`docs/API.md`](docs/API.md).
 | **Auto Routing** | `/v1/chat/completions` with `"model": "auto"` | `POST` | gateway / signed node | Pre-flight tier (`light` / `standard` / `heavy`) with automatic model and node selection |
 | **Fault Triage** | `/api/nodes/{id}/triage` | `POST` | admin key | Pack the node's telemetry ring and ask a healthy warm peer for a hypothesis and one diagnostic command |
 | **Traces** | `/api/traces`, `/api/traces/slow`, `/api/traces/{trace_id}` | `GET` | admin key | Recent W3C traces, slow traces (>= 1.5 s), and the span tree with relative `start_ms` |
+| **Memories** | `/api/memories`, `/api/memories/{id}` | `GET` / `POST` / `PATCH` / `DELETE` | admin key | List (`q` uses FTS5), create, update and delete one workspace memory |
+| **Repo Memory Sync** | `/api/memories/sync/status`, `/api/memories/sync`, `/api/memories/sync/config` | `GET` / `POST` / `PATCH` | admin key | Sync state, manual `export`/`import`/`both` with counts (`423` under lockdown, `409` for malformed `AGENTS.md` markers), and per-workspace toggles |
 | **MCP Async Tasks** | `/api/mcp/tasks`, `/api/mcp/tasks/{id}`, `/api/mcp/tasks/{id}/stream` | `GET` / `POST` / `DELETE` / `SSE` | admin key | Create (with an optional single-use `approval_id`), read, stream, and cancel a daemon-managed long MCP call; `DELETE` kills the task's process groups at once |
 | **MCP Catalog Cache** | `/api/mcp/cache/invalidate` | `POST` | admin key | Drop cached `tools/list` catalogs by `scope` (`worker` / `external`) or all |
 | **RPC Assimilation** | `/api/swarm/assimilate`, `/api/swarm/assimilate/status`, `/api/swarm/assimilate/release` | `GET` / `POST` | admin key | Start a pooled RPC cluster (409 with per-check refusal), read its state, release it |
@@ -495,10 +512,10 @@ Full schema details live in [`docs/API.md`](docs/API.md).
 # Strict lint across daemon & integration tests
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run all 486 Rust tests (464 unit + 17 network_resilience + 4 qr + 1 shutdown)
+# Run all 535 Rust tests (513 unit + 17 network_resilience + 4 qr + 1 shutdown)
 cargo test --workspace
 
-# Frontend TypeScript check, unit tests (27 tests), and production Vite build
+# Frontend TypeScript check, unit tests (32 tests), and production Vite build
 cd frontend && ./node_modules/.bin/tsc --noEmit && npm test && npm run build
 ```
 
@@ -525,6 +542,7 @@ Temu_Borg/
 │       ├── discovery/              # interfaces.rs, beacon.rs, mdns.rs, tailscale.rs
 │       ├── link/                   # multipath.rs, probe.rs, quality.rs
 │       ├── mcp/                    # mod.rs (stdio/HTTP client), distributed.rs (host + approval broker)
+│       ├── repo_memory/            # memory ledger codec, AGENTS.md digest, sync engine, watcher, hub
 │       ├── pipeline/               # schema.rs, yaml.rs, preflight.rs, executor.rs
 │       ├── tools/                  # builtin.rs, ide_loop.rs, repo_map.rs, sandbox.rs, agent.rs
 │       ├── orchestrator/           # DAG planner, GPU admission, judges, breakers
@@ -532,7 +550,7 @@ Temu_Borg/
 ├── frontend/
 │   ├── src/
 │   │   ├── components/             # SwarmTopologyView, TerminalPanel, NodeManagement, PipelineRunner, CommandPalette, TactileSwitch, ToastStack
-│   │   └── lib/                    # api.ts, store.tsx, terminalHelpers.ts, topologyHelpers.ts
+│   │   └── lib/                    # api.ts, memoryApi.ts, store.tsx, terminalHelpers.ts, topologyHelpers.ts
 │   └── tests/                      # terminalHelpers.test.ts, topologyHelpers.test.ts
 ├── services/
 │   ├── install.sh                  # Linux (systemd user/system) & macOS installer

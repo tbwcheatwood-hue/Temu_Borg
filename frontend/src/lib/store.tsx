@@ -260,6 +260,15 @@ interface WorkspaceState {
   noteTrace: (traceId: string) => void;
   assimilateOpen: boolean;
   setAssimilateOpen: (v: boolean) => void;
+  /** Repo-memory inspector: the drawer and the workspace it mirrors. */
+  memoryDrawer: { open: boolean };
+  openMemoryDrawer: () => void;
+  closeMemoryDrawer: () => void;
+  memoryWorkspace: string | null;
+  setMemoryWorkspace: (path: string | null) => void;
+  /** Bumped after an out-of-drawer sync so the inspector reloads its list. */
+  memoryRefreshToken: number;
+  bumpMemoryRefresh: () => void;
 }
 
 const Context = createContext<WorkspaceState | null>(null);
@@ -388,6 +397,26 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   });
   const [recentTraceIds, setRecentTraceIds] = useState<string[]>([]);
   const [assimilateOpen, setAssimilateOpen] = useState(false);
+  const [memoryDrawer, setMemoryDrawer] = useState<{ open: boolean }>({ open: false });
+  const [memoryWorkspace, setMemoryWorkspaceState] = useState<string | null>(null);
+
+  const openMemoryDrawer = useCallback(() => {
+    setMemoryDrawer({ open: true });
+    // The two right-side drawers share the same slot, so only one stays open.
+    setTraceDrawer((prev) => (prev.open ? { ...prev, open: false } : prev));
+  }, []);
+
+  const closeMemoryDrawer = useCallback(() => {
+    setMemoryDrawer({ open: false });
+  }, []);
+
+  const setMemoryWorkspace = useCallback((path: string | null) => {
+    const clean = path?.trim();
+    setMemoryWorkspaceState(clean ? clean : null);
+  }, []);
+
+  const [memoryRefreshToken, setMemoryRefreshToken] = useState(0);
+  const bumpMemoryRefresh = useCallback(() => setMemoryRefreshToken((n) => n + 1), []);
 
   const noteTrace = useCallback((traceId: string) => {
     const clean = traceId.trim();
@@ -961,6 +990,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       noteTrace,
       assimilateOpen,
       setAssimilateOpen,
+      memoryDrawer,
+      openMemoryDrawer,
+      closeMemoryDrawer,
+      memoryWorkspace,
+      setMemoryWorkspace,
+      memoryRefreshToken,
+      bumpMemoryRefresh,
     }),
     [
       openFiles,
@@ -1043,6 +1079,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       recentTraceIds,
       noteTrace,
       assimilateOpen,
+      memoryDrawer,
+      openMemoryDrawer,
+      closeMemoryDrawer,
+      memoryWorkspace,
+      setMemoryWorkspace,
+      memoryRefreshToken,
+      bumpMemoryRefresh,
     ],
   );
 

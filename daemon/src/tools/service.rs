@@ -13,6 +13,8 @@ use super::schema;
 use crate::capabilities;
 use crate::config::ToolsConfig;
 use crate::mcp::{McpHost, McpLaunch};
+use crate::repo_memory::hub::RepoMemoryHub;
+use crate::repo_memory::{SyncDirection, SyncError, SyncReport};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -36,6 +38,28 @@ pub struct Limits {
 
 pub type RegistryHook = Arc<dyn Fn(&str, bool) + Send + Sync>;
 
+/// One-line summary of a sync run, shared by the REST route and the tool.
+pub fn sync_detail(report: &SyncReport) -> String {
+    format!(
+        "exported {} imported {} updated {} conflicts {}",
+        report.exported, report.imported, report.updated, report.conflicts
+    )
+}
+/// Supplies the daemon's active workspace when a tool call omits one.
+pub type WorkspaceProvider = Arc<dyn Fn() -> PathBuf + Send + Sync>;
+
+/// Where a finished repo-memory sync is announced (swarm tail + trace span).
+pub trait MemorySyncEvents: Send + Sync {
+    /// `report` carries the real counts; `detail` is a one-line summary.
+    fn published(&self, report: &SyncReport, direction: SyncDirection, detail: &str);
+}
+
+struct MemorySyncRuntime {
+    hub: Arc<RepoMemoryHub>,
+    workspace: WorkspaceProvider,
+    events: Option<Arc<dyn MemorySyncEvents>>,
+}
+
 pub struct ToolService {
     registry: ToolRegistry,
     policy: SandboxPolicy,
@@ -45,6 +69,7 @@ pub struct ToolService {
     config: ToolsConfig,
     executors: RwLock<HashMap<String, Exec>>,
     registry_hook: RwLock<Option<RegistryHook>>,
+    memory_sync: RwLock<Option<MemorySyncRuntime>>,
 }
 
 impl ToolService {
@@ -81,6 +106,7 @@ impl ToolService {
             config: config.clone(),
             executors: RwLock::new(HashMap::new()),
             registry_hook: RwLock::new(None),
+            memory_sync: RwLock::new(None),
         };
         for kind in [
             Builtin::ListDir,
@@ -92,6 +118,7 @@ impl ToolService {
             Builtin::DeleteFile,
             Builtin::RunCommand,
             Builtin::Qr,
+            Builtin::MemorySync,
         ] {
             service.install_builtin(kind);
         }
@@ -250,6 +277,30 @@ impl ToolService {
             .collect()
     }
 
+    /// Attach the repo-memory hub, the active-workspace lookup and the
+    /// telemetry sink. Until this runs, `memory_sync` reports that it is not
+    /// attached instead of touching files.
+    pub fn attach_repo_memory(
+        &self,
+        hub: Arc<RepoMemoryHub>,
+        workspace: WorkspaceProvider,
+        events: Option<Arc<dyn MemorySyncEvents>>,
+    ) {
+        *self.memory_sync.write().unwrap() = Some(MemorySyncRuntime {
+            hub,
+            workspace,
+            events,
+        });
+    }
+
+    pub fn repo_memory(&self) -> Option<Arc<RepoMemoryHub>> {
+        self.memory_sync
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|runtime| Arc::clone(&runtime.hub))
+    }
+
     pub fn set_registry_hook(&self, hook: RegistryHook) {
         *self.registry_hook.write().unwrap() = Some(hook);
     }
@@ -282,11 +333,101 @@ impl ToolService {
         {
             return ToolResult { id: call.id.clone(), name: call.name.clone(), ok: false, output: error };
         }
+        if matches!(exec, Exec::Builtin(Builtin::MemorySync)) {
+            return self.run_memory_sync(call).await;
+        }
         match exec {
             Exec::Builtin(kind) => super::builtin::run(kind, &call.id, &call.arguments, policy).await,
             Exec::Mcp { server, tool } => match self.mcp.call_with_timeout(&server, &tool, call.arguments.clone(), mcp_timeout).await {
                 Ok(output) => ToolResult { id: call.id.clone(), name: call.name.clone(), ok: true, output },
                 Err(output) => ToolResult { id: call.id.clone(), name: call.name.clone(), ok: false, output },
+            },
+        }
+    }
+
+    /// `memory_sync`: real export/import through the hub, off the async worker
+    /// threads because SQLite and file writes are blocking work.
+    async fn run_memory_sync(&self, call: &ToolCall) -> ToolResult {
+        let (hub, workspace_provider, events) = {
+            let guard = self.memory_sync.read().unwrap();
+            match guard.as_ref() {
+                Some(runtime) => (
+                    Arc::clone(&runtime.hub),
+                    Arc::clone(&runtime.workspace),
+                    runtime.events.as_ref().map(Arc::clone),
+                ),
+                None => {
+                    return ToolResult {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        ok: false,
+                        output: "repo memory is not attached to this node".into(),
+                    };
+                }
+            }
+        };
+        let args = call.arguments.clone();
+        let direction = match args.get("direction").and_then(|v| v.as_str()) {
+            Some(raw) => match SyncDirection::parse(raw) {
+                Some(direction) => direction,
+                None => {
+                    return ToolResult {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        ok: false,
+                        output: format!("argument `direction` must be export, import or both (got {raw})"),
+                    };
+                }
+            },
+            None => SyncDirection::Both,
+        };
+        let include_agents_md = args.get("include_agents_md").and_then(|v| v.as_bool());
+        let workspace = args
+            .get("workspace")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| workspace_provider());
+        let hub_for_task = Arc::clone(&hub);
+        let workspace_for_task = workspace.clone();
+        let joined = tokio::task::spawn_blocking(move || {
+            if direction.writes_files() && hub_for_task.engine().is_locked() {
+                return Err(SyncError::Locked);
+            }
+            hub_for_task.sync(&workspace_for_task, direction, include_agents_md)
+        })
+        .await;
+        match joined {
+            Ok(Ok(report)) => {
+                let detail = sync_detail(&report);
+                if let Some(events) = events.as_ref() {
+                    events.published(&report, direction, &detail);
+                }
+                ToolResult {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    ok: true,
+                    output: serde_json::to_string(&report).unwrap_or_else(|_| detail.clone()),
+                }
+            }
+            Ok(Err(error)) => {
+                let detail = format!("{}: {}", error.code(), error.message());
+                if let Some(events) = events.as_ref() {
+                    events.published(&SyncReport::default(), direction, &detail);
+                }
+                ToolResult {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    ok: false,
+                    output: detail,
+                }
+            }
+            Err(join_error) => ToolResult {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                ok: false,
+                output: format!("repo memory sync task failed: {join_error}"),
             },
         }
     }
@@ -361,5 +502,136 @@ mod tests {
         assert!(result.output.contains("operator API"), "{}", result.output);
         let listed = service.execute_named("list_dir", serde_json::json!({"path": "."})).await.unwrap();
         assert!(listed.ok, "{}", listed.output);
+    }
+
+    fn memory_record(workspace: &str) -> crate::store::MemoryRecord {
+        let created = 1_790_000_000_000i64;
+        crate::store::MemoryRecord {
+            id: "mem_service_test".into(),
+            workspace: workspace.into(),
+            kind: "procedural".into(),
+            title: "Build".into(),
+            body: "cargo test before every commit".into(),
+            tags: vec!["build".into()],
+            pinned: false,
+            content_hash: crate::store::MemoryRecord::compute_content_hash(
+                "procedural",
+                "Build",
+                "cargo test before every commit",
+                &["build".to_string()],
+            ),
+            last_synced_hash: None,
+            last_synced_at: None,
+            sync_source: "api".into(),
+            created_at: created,
+            updated_at: created,
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_sync_writes_a_real_ledger_and_refuses_under_lockdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("repo");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut config = ToolsConfig {
+            workspace: Some(workspace.display().to_string()),
+            ..ToolsConfig::default()
+        };
+        config.mcp.clear();
+        let service = ToolService::bootstrap(&config, dir.path()).await;
+
+        let store = Arc::new(
+            crate::store::Store::open(&dir.path().join("mem.db")).expect("store"),
+        );
+        let lockdown = Arc::new(crate::mcp::lockdown::McpLockdown::new());
+        let hub = crate::repo_memory::hub::RepoMemoryHub::new(
+            Arc::clone(&store),
+            Arc::clone(&lockdown),
+        );
+        let ws_key = workspace.to_string_lossy().into_owned();
+        store.upsert_memory(&memory_record(&ws_key)).expect("insert");
+        let provider_root = workspace.clone();
+        service.attach_repo_memory(
+            hub,
+            Arc::new(move || provider_root.clone()),
+            None,
+        );
+
+        assert!(service
+            .list()
+            .iter()
+            .any(|tool| tool.name == crate::repo_memory::SYNC_TOOL_NAME));
+        let tier = crate::mcp::distributed::infer_permission_tier(
+            crate::repo_memory::SYNC_TOOL_NAME,
+            service.tool_safety(crate::repo_memory::SYNC_TOOL_NAME),
+            None,
+        );
+        assert_eq!(tier, crate::mcp::distributed::PermissionTier::Mutating);
+
+        let exported = service
+            .execute_with_timeout(
+                crate::repo_memory::SYNC_TOOL_NAME,
+                serde_json::json!({"direction": "export"}),
+                Duration::from_secs(30),
+            )
+            .await;
+        assert!(exported.ok, "{}", exported.output);
+        let report: crate::repo_memory::SyncReport =
+            serde_json::from_str(&exported.output).expect("report json");
+        assert_eq!(report.exported, 1);
+        let ledger = workspace.join(".temu-borg/memory.md");
+        let text = std::fs::read_to_string(&ledger).expect("ledger written");
+        assert!(text.contains("### Build"), "{text}");
+        assert!(text.contains("cargo test before every commit"));
+
+        lockdown.set(true);
+        let blocked = service
+            .execute_with_timeout(
+                crate::repo_memory::SYNC_TOOL_NAME,
+                serde_json::json!({"direction": "both"}),
+                Duration::from_secs(30),
+            )
+            .await;
+        assert!(!blocked.ok);
+        assert!(blocked.output.contains("memory_sync_locked"), "{}", blocked.output);
+
+        let import_only = service
+            .execute_with_timeout(
+                crate::repo_memory::SYNC_TOOL_NAME,
+                serde_json::json!({"direction": "import"}),
+                Duration::from_secs(30),
+            )
+            .await;
+        assert!(import_only.ok, "{}", import_only.output);
+
+        let operator = service
+            .execute_named(crate::repo_memory::SYNC_TOOL_NAME, serde_json::json!({}))
+            .await
+            .expect("named call");
+        assert!(!operator.ok);
+        assert!(operator.output.contains("operator API"));
+    }
+
+    #[tokio::test]
+    async fn memory_sync_without_a_hub_reports_it_instead_of_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut config = ToolsConfig {
+            workspace: Some(workspace.display().to_string()),
+            ..ToolsConfig::default()
+        };
+        config.mcp.clear();
+        let service = ToolService::bootstrap(&config, dir.path()).await;
+        let result = service
+            .execute_with_timeout(
+                crate::repo_memory::SYNC_TOOL_NAME,
+                serde_json::json!({}),
+                Duration::from_secs(10),
+            )
+            .await;
+        assert!(!result.ok);
+        assert!(result.output.contains("not attached"), "{}", result.output);
+        assert!(!workspace.join(".temu-borg").exists());
     }
 }

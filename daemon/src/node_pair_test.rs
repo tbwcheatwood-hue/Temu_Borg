@@ -165,6 +165,10 @@ async fn serve_node(
         mcp_router.tail_hub(),
     );
     let state = crate::data::GatewayState {
+        repo_memory: crate::repo_memory::hub::RepoMemoryHub::new(
+            Arc::clone(&store),
+            Arc::new(mcp_router.lockdown_handle()),
+        ),
         prefix_cache,
         latency,
         traces: trace_store,
