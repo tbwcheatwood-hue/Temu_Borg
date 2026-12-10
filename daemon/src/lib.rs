@@ -22,9 +22,11 @@ pub mod lms;
 pub mod mcp;
 pub mod orchestrator;
 pub mod pipeline;
+pub mod process;
 pub mod registry;
 pub mod store;
 pub mod telemetry;
+pub mod trace;
 pub mod tools;
 
 #[cfg(test)]
@@ -293,6 +295,34 @@ pub async fn run(config: Config) -> Result<()> {
     // telemetry window that fault triage packs on demand.
     let whois_cache = Arc::new(crate::identity_whois::WhoisCache::from_defaults());
     let triage_registry = Arc::new(crate::control::triage::TriageRegistry::new());
+    // Cross-session prefix cache + live TTFT/TPOT feedback (router boost),
+    // the bounded W3C span store, the MCP catalog cache and the async task
+    // registry, and the on-demand RPC assimilation cluster.
+    let prefix_cache = Arc::new(crate::data::prefix_cache::PrefixCache::from_config(
+        &config.prefix_cache,
+    ));
+    let latency = Arc::new(crate::data::prefix_cache::LatencyTracker::from_config(
+        &config.prefix_cache,
+    ));
+    let trace_store = Arc::new(crate::trace::TraceStore::new(
+        Arc::clone(&store),
+        &config.traces,
+    ));
+    let catalog_cache = Arc::new(crate::mcp::catalog::CatalogCache::new(Duration::from_secs(
+        config.tools.catalog_ttl_secs,
+    )));
+    let mcp_tasks = Arc::new(crate::mcp::tasks::TaskRegistry::new(
+        config.tools.max_async_tasks,
+        Duration::from_secs(config.tools.async_task_timeout_secs),
+    ));
+    let assimilate = crate::control::assimilate::AssimilateManager::new(
+        Arc::clone(&swarm),
+        llama_bins.clone(),
+        config.assimilate.clone(),
+        config.llama.clone(),
+        mcp_router.tail_hub(),
+    );
+    let assimilate_handle = Arc::clone(&assimilate);
     let state = GatewayState {
         swarm: Arc::clone(&swarm),
         router: Arc::clone(&data_router),
@@ -317,7 +347,7 @@ pub async fn run(config: Config) -> Result<()> {
         beacon: Arc::clone(&beacon_factory),
         llama: Arc::new(crate::data::gateway::LlamaRuntime::new(
             config.llama.enabled,
-            llama_bins,
+            llama_bins.clone(),
             config.llama.listen_port,
             draft,
             config
@@ -340,13 +370,59 @@ pub async fn run(config: Config) -> Result<()> {
         compacting_conversations: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         whois: whois_cache,
         triage: Arc::clone(&triage_registry),
+        prefix_cache,
+        latency,
+        traces: Arc::clone(&trace_store),
+        catalog: catalog_cache,
+        mcp_tasks: Arc::clone(&mcp_tasks),
+        assimilate,
     };
+
+    // The router and the MCP host read the shared prefix cache and the cached
+    // tool catalogs. Both are attached after state assembly, so the same
+    // instances serve every handler.
+    state.router.set_prefix_cache(Arc::clone(&state.prefix_cache));
+    state.mcp_router.set_catalog(Arc::clone(&state.catalog));
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     crate::ide::fs::spawn_watcher(ide_handle, shutdown_rx.clone());
 
     // --- Discovery (UDP broadcast + multicast + IPv6 supervisor) ---
     let mut background: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
+    // Bounded telemetry housekeeping: prune old spans, expire async tasks and
+    // release an idle assimilation cluster.
+    {
+        let trace_store = Arc::clone(&trace_store);
+        let tasks = Arc::clone(&mcp_tasks);
+        let cluster = Arc::clone(&assimilate_handle);
+        let mut housekeeping_shutdown = shutdown_rx.clone();
+        background.push(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    biased;
+                    result = housekeeping_shutdown.changed() => {
+                        if result.is_err() || *housekeeping_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        if let Err(e) = trace_store.prune().await {
+                            warn!(error = %e, "could not prune trace spans");
+                        }
+                        for expired in tasks.sweep_timeouts() {
+                            // A task past its deadline owns no live work.
+                            crate::tools::sandbox::kill_task_groups(&expired.task_id);
+                        }
+                        cluster.tick().await;
+                    }
+                }
+            }
+        }));
+        background.push(assimilate_handle.spawn_supervisor());
+    }
     let probe_timeout = Duration::from_millis(config.discovery.probe_timeout_ms);
     let subnet_filter =
         SubnetFilter::from_config(&config.discovery).context("building discovery subnet filter")?;
@@ -776,6 +852,7 @@ pub async fn run(config: Config) -> Result<()> {
     if let Err(e) = serve_result {
         error!(error = %e, "gateway server failed");
     }
+    assimilate_handle.shutdown().await;
     let _ = shutdown_tx.send(true);
     for mut task in background {
         tokio::select! {

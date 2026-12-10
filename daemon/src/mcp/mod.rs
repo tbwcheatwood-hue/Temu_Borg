@@ -4,9 +4,14 @@
 //! Content-Length framed JSON-RPC. HTTP servers speak JSON-RPC over POST.
 //! Discovered tools are registered with the tool service under `mcp_<server>_<tool>`.
 
+pub mod catalog;
 pub mod distributed;
 pub mod lockdown;
+pub mod tasks;
 
+use crate::mcp::lockdown::{LockdownRejection, McpLockdown};
+use crate::tools::registry::ToolSafety;
+use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -16,6 +21,83 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
+
+/// Protocol revision this client advertises on every Streamable HTTP request.
+/// Older peers keep working: the daemon falls back to body parsing when the
+/// `Mcp-*` headers are absent.
+pub const MCP_PROTOCOL_VERSION: &str = "2026-07-28";
+
+/// Routing metadata carried by the streamable HTTP transport headers.
+///
+/// Reading these before the body lets the daemon enforce the read-only
+/// lockdown and route a call without allocating or deserializing JSON.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpHeaderRouting {
+    /// `Mcp-Method`, e.g. `tools/call`.
+    pub method: Option<String>,
+    /// `Mcp-Name`, the tool name for `tools/call`.
+    pub name: Option<String>,
+    /// `Mcp-Protocol-Version` when the peer sent one.
+    pub protocol_version: Option<String>,
+}
+
+impl McpHeaderRouting {
+    /// True when the headers say this request executes a tool.
+    pub fn is_tool_call(&self) -> bool {
+        self.method
+            .as_deref()
+            .is_some_and(|method| method.eq_ignore_ascii_case("tools/call"))
+    }
+}
+
+/// Parse the `Mcp-*` request headers. Absent or blank values stay `None` so a
+/// header-less request falls back to body parsing.
+fn header_value(headers: &HeaderMap, name: &'static str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+pub fn header_routing(headers: &HeaderMap) -> McpHeaderRouting {
+    McpHeaderRouting {
+        method: header_value(headers, "mcp-method"),
+        name: header_value(headers, "mcp-name"),
+        protocol_version: header_value(headers, "mcp-protocol-version"),
+    }
+}
+
+/// Enforce the read-only lockdown from the transport headers, before the
+/// JSON-RPC body is read.
+///
+/// Only `tools/call` can change state, so every other method passes. A
+/// `tools/call` that does not name its tool is refused: the tier cannot be
+/// proven read-only, so the switch fails closed.
+///
+/// `None` means either the switch is off or the request carries no routing
+/// headers; the body-parsing path then decides.
+pub fn locked_by_headers(switch: &McpLockdown, headers: &HeaderMap) -> Option<LockdownRejection> {
+    if !switch.is_engaged() {
+        return None;
+    }
+    let routing = header_routing(headers);
+    if !routing.is_tool_call() {
+        return None;
+    }
+    let name = routing.name.as_deref().unwrap_or_default().trim();
+    let tier = if name.is_empty() {
+        crate::mcp::distributed::PermissionTier::Restricted
+    } else {
+        crate::mcp::distributed::infer_permission_tier(name, ToolSafety::ReadOnly, None)
+    };
+    if !crate::mcp::lockdown::blocks(tier) {
+        return None;
+    }
+    let label = if name.is_empty() { "(unnamed tool)" } else { name };
+    Some(crate::mcp::lockdown::rejection(label, tier))
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct McpServer {
@@ -401,7 +483,15 @@ impl HttpSession {
             .post(&self.url)
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
-            .json(&body);
+            .header("mcp-protocol-version", MCP_PROTOCOL_VERSION)
+            .header("mcp-method", method);
+        // `Mcp-Name` is what a server-side lockdown reads before the body.
+        if method.eq_ignore_ascii_case("tools/call")
+            && let Some(name) = params.get("name").and_then(|value| value.as_str())
+        {
+            request = request.header("mcp-name", name);
+        }
+        let mut request = request.json(&body);
         if let Some(session) = self.session.lock().unwrap().clone() {
             request = request.header("mcp-session-id", session);
         }
@@ -486,7 +576,7 @@ impl McpSession for HttpSession {
 
 fn init_params() -> Value {
     json!({
-        "protocolVersion": "2024-11-05",
+        "protocolVersion": MCP_PROTOCOL_VERSION,
         "capabilities": {},
         "clientInfo": {"name": "temu-borg", "version": "0.1.0"}
     })
@@ -721,6 +811,65 @@ mod tests {
             .find_map(|line| line.strip_prefix("rchar:"))
             .and_then(|value| value.trim().parse().ok())
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn header_routing_reads_the_transport_headers_in_any_case() {
+        let mut headers = HeaderMap::new();
+        headers.insert("Mcp-Method", "tools/call".parse().unwrap());
+        headers.insert("mcp-name", "  read_file  ".parse().unwrap());
+        headers.insert("MCP-PROTOCOL-VERSION", MCP_PROTOCOL_VERSION.parse().unwrap());
+        let routing = header_routing(&headers);
+        assert_eq!(routing.method.as_deref(), Some("tools/call"));
+        assert_eq!(routing.name.as_deref(), Some("read_file"));
+        assert_eq!(routing.protocol_version.as_deref(), Some(MCP_PROTOCOL_VERSION));
+        assert!(routing.is_tool_call());
+
+        // A blank header is the same as a missing one.
+        let mut blank = HeaderMap::new();
+        blank.insert("mcp-name", "   ".parse().unwrap());
+        assert_eq!(header_routing(&blank), McpHeaderRouting::default());
+        assert!(!header_routing(&blank).is_tool_call());
+    }
+
+    #[test]
+    fn header_lockdown_blocks_a_mutating_tool_and_allows_a_read_only_one() {
+        let mut headers = HeaderMap::new();
+        headers.insert("mcp-method", "tools/call".parse().unwrap());
+        headers.insert("mcp-name", "write_file".parse().unwrap());
+        let switch = McpLockdown::new();
+
+        // The switch is off, so nothing is refused.
+        assert!(locked_by_headers(&switch, &headers).is_none());
+
+        switch.set(true);
+        let rejection = locked_by_headers(&switch, &headers).expect("mutating tool is blocked");
+        assert_eq!(rejection.exit_code, 423);
+        assert!(rejection.message.contains("write_file"), "{rejection:?}");
+        assert!(rejection.message.contains("mutating"), "{rejection:?}");
+
+        // A read-only tool keeps running under the switch.
+        headers.insert("mcp-name", "read_file".parse().unwrap());
+        assert!(locked_by_headers(&switch, &headers).is_none());
+
+        // Listing tools is not an execution.
+        headers.insert("mcp-method", "tools/list".parse().unwrap());
+        headers.insert("mcp-name", "write_file".parse().unwrap());
+        assert!(locked_by_headers(&switch, &headers).is_none());
+
+        // No routing headers: the body path decides, not this check.
+        assert!(locked_by_headers(&switch, &HeaderMap::new()).is_none());
+    }
+
+    #[test]
+    fn a_tools_call_without_a_name_fails_closed_under_lockdown() {
+        let mut headers = HeaderMap::new();
+        headers.insert("mcp-method", "tools/call".parse().unwrap());
+        let switch = McpLockdown::new();
+        switch.set(true);
+        let rejection = locked_by_headers(&switch, &headers).expect("unnamed call is refused");
+        assert_eq!(rejection.exit_code, 423);
+        assert!(rejection.message.contains("(unnamed tool)"), "{rejection:?}");
     }
 
     #[tokio::test]

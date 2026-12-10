@@ -22,6 +22,146 @@ pub struct SandboxPolicy {
     pub allow_host_shell: bool,
 }
 
+// --- Async MCP task ownership ---------------------------------------------
+//
+// One async MCP task can start more than one command. The owner id travels
+// with the future, so deleting the task can kill every process group it
+// started, immediately, without threading a token through the tool layer.
+
+tokio::task_local! {
+    /// Async MCP task id that owns the command groups started in this future.
+    pub static TASK_OWNER: String;
+}
+
+type TaskGroups = std::collections::HashMap<String, Vec<i32>>;
+
+fn task_groups() -> &'static std::sync::Mutex<TaskGroups> {
+    static GROUPS: std::sync::OnceLock<std::sync::Mutex<TaskGroups>> = std::sync::OnceLock::new();
+    GROUPS.get_or_init(|| std::sync::Mutex::new(TaskGroups::new()))
+}
+
+fn lock_groups() -> std::sync::MutexGuard<'static, TaskGroups> {
+    task_groups()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Registration for one command group. Unregisters itself when dropped.
+struct GroupRegistration {
+    owner: String,
+    pgid: i32,
+}
+
+impl Drop for GroupRegistration {
+    fn drop(&mut self) {
+        let mut groups = lock_groups();
+        if let Some(list) = groups.get_mut(&self.owner) {
+            list.retain(|group| *group != self.pgid);
+            if list.is_empty() {
+                groups.remove(&self.owner);
+            }
+        }
+    }
+}
+
+fn register_group(owner: impl Into<String>, pgid: i32) -> GroupRegistration {
+    let owner = owner.into();
+    lock_groups()
+        .entry(owner.clone())
+        .or_default()
+        .push(pgid);
+    GroupRegistration { owner, pgid }
+}
+
+/// Register this command group under the async task that owns the current
+/// future. Outside a task scope, nothing is registered.
+fn register_for_current_task(pid: Option<u32>) -> Option<GroupRegistration> {
+    let owner = TASK_OWNER.try_with(|id| id.clone()).ok()?;
+    let pgid = i32::try_from(pid?).ok()?;
+    Some(register_group(owner, pgid))
+}
+
+/// Kill every process group owned by one async MCP task, immediately.
+/// Returns how many groups were signalled.
+///
+/// A tool that ran on a peer has no local group, so it reports 0; the peer
+/// still enforces its own timeout.
+pub fn kill_task_groups(task_id: &str) -> usize {
+    let groups = lock_groups().remove(task_id).unwrap_or_default();
+    let mut killed = 0;
+    for pgid in groups {
+        #[cfg(unix)]
+        {
+            // SAFETY: the group was created with `process_group(0)`, so its id
+            // can never be the daemon's own group.
+            if unsafe { libc::kill(-pgid, libc::SIGKILL) } == 0 {
+                killed += 1;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if crate::process::force_terminate(pgid as u32) {
+                killed += 1;
+            }
+        }
+    }
+    killed
+}
+
+#[cfg(test)]
+mod task_group_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn spawn_sleep() -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("30");
+        cmd.process_group(0);
+        cmd.spawn().expect("spawning sleep")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_task_groups_kills_a_registered_group_immediately() {
+        let mut child = spawn_sleep();
+        let pid = child.id() as i32;
+        let registration = register_group("task-kill", pid);
+        assert_eq!(kill_task_groups("task-kill"), 1);
+        let status = child.wait().expect("reaping sleep");
+        assert!(
+            !status.success(),
+            "SIGKILL to the group must terminate the command"
+        );
+        drop(registration);
+    }
+
+    #[test]
+    fn kill_task_groups_is_zero_for_an_unknown_task() {
+        assert_eq!(kill_task_groups("no-such-task"), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_task_scope_owns_the_group_it_registers() {
+        let mut child = spawn_sleep();
+        let pid = child.id();
+        TASK_OWNER
+            .scope("task-scope".to_string(), async move {
+                let _registration = register_for_current_task(Some(pid));
+                assert_eq!(kill_task_groups("task-scope"), 1);
+            })
+            .await;
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn outside_a_task_scope_nothing_is_registered() {
+        assert!(register_for_current_task(Some(4242)).is_none());
+        assert_eq!(kill_task_groups("4242"), 0);
+    }
+}
+
 pub fn resolve(root: &Path, user_path: &str) -> Result<PathBuf, String> {
     if user_path.chars().any(|c| c == '\0' || c == '\n' || c == '\r') {
         return Err("path contains a control character".into());
@@ -311,6 +451,9 @@ pub async fn run_command(policy: &SandboxPolicy, command: &str) -> Result<String
     cmd.process_group(0);
     let mut child = cmd.spawn().map_err(|e| format!("failed to start command: {e}"))?;
     let child_pid = child.id();
+    // Owned by the async MCP task (if any) so `DELETE /api/mcp/tasks/{id}`
+    // reaches this group at once.
+    let _task_group = register_for_current_task(child_pid);
 
     struct ProcessGroupKillGuard {
         #[cfg(unix)]
@@ -466,6 +609,7 @@ pub async fn run_command_json(
     cmd.process_group(0);
     let mut child = cmd.spawn().map_err(|e| format!("failed to start command: {e}"))?;
     let child_pid = child.id();
+    let _task_group = register_for_current_task(child_pid);
     struct JsonKillGuard {
         #[cfg(unix)]
         pgid: Option<i32>,

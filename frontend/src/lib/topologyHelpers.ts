@@ -27,6 +27,10 @@ export interface TopologyNodeLike {
   in_flight_requests?: number;
   tailscale_path?: string | null;
   rtt_ms?: number | null;
+  /** Live mean time to first SSE delta for this node. */
+  ewma_ttft_ms?: number | null;
+  /** Live mean inter-token decode latency for this node. */
+  ewma_tpot_ms?: number | null;
   link_quality?: {
     rtt_ms?: number | null;
   } | null;
@@ -49,6 +53,7 @@ export interface TopologyTailEventLike {
   status: string;
   latency_ms?: number | null;
   message?: string | null;
+  trace_id?: string | null;
 }
 
 export interface TopologyEdge {
@@ -76,6 +81,8 @@ export interface TopologyPulse {
   approvalRequired: boolean;
   createdAt: number;
   expiresAt: number;
+  /** W3C trace id behind this hop, when the daemon emitted one. */
+  traceId?: string;
 }
 
 export interface StorageLike {
@@ -479,6 +486,7 @@ export function mapTailEventToPulse(
     approvalRequired,
     createdAt: nowMs,
     expiresAt: nowMs + ttl,
+    traceId: event.trace_id ?? undefined,
   };
 }
 
@@ -602,4 +610,165 @@ export function evaluateQuadPoint(
     x: u * u * from.x + 2 * u * clamped * ctrl.x + clamped * clamped * to.x,
     y: u * u * from.y + 2 * u * clamped * ctrl.y + clamped * clamped * to.y,
   };
+}
+
+// --- Thermal / power badges ------------------------------------------------
+
+export type ThermalBadgeLevel = "ok" | "hot" | "throttled";
+
+export interface ThermalGpuLike {
+  temperature_c?: number | null;
+  power_watts?: number | null;
+  power_limit_watts?: number | null;
+  thermally_throttled?: boolean;
+  power_capped?: boolean;
+  throttle_reasons?: string[];
+}
+
+/** House limit for the soft "hot" badge. The router penalty config is separate. */
+export const THERMAL_HOT_C = 85;
+
+/** `throttled` beats `hot`: a driver throttle flag is a measurement, not a guess. */
+export function thermalBadgeLevel(gpu: ThermalGpuLike | null | undefined): ThermalBadgeLevel {
+  if (!gpu) return "ok";
+  if (gpu.thermally_throttled) return "throttled";
+  const temp = typeof gpu.temperature_c === "number" ? gpu.temperature_c : null;
+  if (temp !== null && Number.isFinite(temp) && temp >= THERMAL_HOT_C) return "hot";
+  return "ok";
+}
+
+/** Short card label. Unknown temperature reads as `OK`, never as a made-up number. */
+export function thermalBadgeLabel(gpu: ThermalGpuLike | null | undefined): string {
+  const level = thermalBadgeLevel(gpu);
+  if (level === "throttled") return "THROTTLE";
+  const temp = typeof gpu?.temperature_c === "number" ? gpu?.temperature_c : null;
+  if (level === "hot" && temp !== null) return `HOT ${Math.round(temp)}°C`;
+  return "OK";
+}
+
+/** `212/350 W` when both numbers exist, `212 W` when only draw exists, else em dash. */
+export function formatWatts(gpu: ThermalGpuLike | null | undefined): string {
+  const draw = finiteNonNegative(gpu?.power_watts);
+  const limit = finiteNonNegative(gpu?.power_limit_watts);
+  if (draw === null) return "—";
+  if (limit === null || limit === 0) return `${Math.round(draw)} W`;
+  return `${Math.round(draw)}/${Math.round(limit)} W`;
+}
+
+/** Pooled RPC VRAM label: `24.0 GB`, or an em dash when nothing is pooled. */
+export function pooledVramLabel(bytes: number | null | undefined): string {
+  const value = finiteNonNegative(bytes);
+  if (value === null || value === 0) return "—";
+  return `${(value / 1024 ** 3).toFixed(1)} GB`;
+}
+
+/** `18ms`, `1.24s`, or an em dash when the value is not a real measurement. */
+export function formatSpanMs(ms: number | null | undefined): string {
+  const value = finiteNonNegative(ms);
+  if (value === null) return "—";
+  if (value >= 1000) return `${(value / 1000).toFixed(2)}s`;
+  if (value >= 1) return `${Math.round(value)}ms`;
+  return "<1ms";
+}
+
+/** Compact TTFT/TPOT readout; null when the daemon has measured neither. */
+export function latencyBadge(
+  ttftMs: number | null | undefined,
+  tpotMs: number | null | undefined,
+): string | null {
+  const ttft = finiteNonNegative(ttftMs);
+  const tpot = finiteNonNegative(tpotMs);
+  if (ttft === null && tpot === null) return null;
+  const parts: string[] = [];
+  if (ttft !== null) parts.push(`TTFT ${Math.round(ttft)}ms`);
+  if (tpot !== null) parts.push(`TPOT ${Math.round(tpot)}ms`);
+  return parts.join(" · ");
+}
+
+export type TraceStatusTone = "ok" | "warn" | "error" | "muted";
+
+export function traceStatusTone(status: string | null | undefined): TraceStatusTone {
+  const value = (status ?? "").trim().toLowerCase();
+  if (value === "ok" || value === "completed" || value === "success") return "ok";
+  if (value === "error" || value === "failed" || value === "failure") return "error";
+  if (
+    value === "cancelled" ||
+    value === "canceled" ||
+    value === "timeout" ||
+    value === "running" ||
+    value === "pending" ||
+    value === "degraded"
+  ) {
+    return "warn";
+  }
+  return "muted";
+}
+
+// --- Trace waterfall geometry ---------------------------------------------
+
+export interface WaterfallSpanLike {
+  span_id: string;
+  parent_span_id: string | null;
+  start_ms: number;
+  duration_ms: number;
+}
+
+export interface WaterfallRow<T extends WaterfallSpanLike> {
+  span: T;
+  /** Offset from the trace start, 0..100. */
+  leftPercent: number;
+  /** Bar width, 0.4..100. Never zero, so a 0ms span stays visible. */
+  widthPercent: number;
+  /** Nesting level: 0 for roots, +1 per parent hop. */
+  depth: number;
+}
+
+const MIN_WATERFALL_WIDTH_PERCENT = 0.4;
+const MAX_WATERFALL_DEPTH = 12;
+
+export function waterfallRows<T extends WaterfallSpanLike>(
+  spans: readonly T[],
+): WaterfallRow<T>[] {
+  if (spans.length === 0) return [];
+  const byId = new Map(spans.map((span) => [span.span_id, span] as const));
+
+  const totalMs = spans.reduce((max, span) => {
+    const start = Number.isFinite(span.start_ms) ? Math.max(0, span.start_ms) : 0;
+    const duration = Number.isFinite(span.duration_ms) ? Math.max(0, span.duration_ms) : 0;
+    return Math.max(max, start + duration);
+  }, 0);
+
+  const depthOf = (span: T): number => {
+    let depth = 0;
+    let parent = span.parent_span_id;
+    const seen = new Set<string>([span.span_id]);
+    while (parent && depth < MAX_WATERFALL_DEPTH && !seen.has(parent)) {
+      seen.add(parent);
+      const next = byId.get(parent);
+      if (!next) break;
+      depth += 1;
+      parent = next.parent_span_id;
+    }
+    return depth;
+  };
+
+  return spans.map((span) => {
+    const start = Number.isFinite(span.start_ms) ? Math.max(0, span.start_ms) : 0;
+    const duration = Number.isFinite(span.duration_ms) ? Math.max(0, span.duration_ms) : 0;
+    // A span that starts at the trace end still needs one visible bar, so the
+    // offset stops one minimum width short of the right edge.
+    const rawLeft = totalMs > 0 ? (start / totalMs) * 100 : 0;
+    const leftPercent = Math.min(
+      100 - MIN_WATERFALL_WIDTH_PERCENT,
+      Math.max(0, rawLeft),
+    );
+    const rawWidth = totalMs > 0 ? (duration / totalMs) * 100 : 100;
+    const widthPercent = Math.min(100 - leftPercent, Math.max(MIN_WATERFALL_WIDTH_PERCENT, rawWidth));
+    return {
+      span,
+      leftPercent: Math.round(leftPercent * 100) / 100,
+      widthPercent: Math.round(widthPercent * 100) / 100,
+      depth: depthOf(span),
+    };
+  });
 }

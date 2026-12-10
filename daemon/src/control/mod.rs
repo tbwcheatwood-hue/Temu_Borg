@@ -1,5 +1,6 @@
 //! Control plane: swarm registration, health, roles, scheduling.
 
+pub mod assimilate;
 pub mod heartbeat_monitor;
 pub mod scheduler;
 pub mod swarm;

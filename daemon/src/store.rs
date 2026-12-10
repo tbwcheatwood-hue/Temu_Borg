@@ -5,6 +5,7 @@
 
 use crate::config::SchedulingProfile;
 use crate::identity::{NodeId, TrustState};
+use crate::trace::{SpanRecord, TraceSummary};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection};
@@ -161,6 +162,30 @@ pub const MIGRATIONS: &[Migration] = &[
             );
             CREATE UNIQUE INDEX IF NOT EXISTS idx_conv_messages_order
                 ON conversation_messages(conversation_id, seq);
+        ",
+    },
+    Migration {
+        version: 3,
+        name: "w3c_trace_spans",
+        sql: "
+            CREATE TABLE IF NOT EXISTS trace_spans (
+                trace_id        TEXT NOT NULL,
+                span_id         TEXT NOT NULL,
+                parent_span_id  TEXT,
+                name            TEXT NOT NULL,
+                node_id         TEXT,
+                caller_identity TEXT,
+                status          TEXT NOT NULL,
+                start_ms        INTEGER NOT NULL,
+                duration_ms     INTEGER NOT NULL DEFAULT 0,
+                attributes_json TEXT,
+                created_at      INTEGER NOT NULL,
+                PRIMARY KEY (trace_id, span_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_trace_spans_trace_start
+                ON trace_spans(trace_id, start_ms ASC);
+            CREATE INDEX IF NOT EXISTS idx_trace_spans_start
+                ON trace_spans(start_ms DESC);
         ",
     },
 ];
@@ -1168,6 +1193,208 @@ impl Store {
         tx.commit()?;
         Ok(CompactOutcome::Compacted(updated))
     }
+
+    // ---- W3C trace spans ----
+
+    /// Write one span. A repeated `(trace_id, span_id)` overwrites the earlier row.
+    pub fn insert_span(&self, span: &SpanRecord) -> Result<()> {
+        let attributes_json = span.attributes.as_ref().map(|v| v.to_string());
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO trace_spans
+                 (trace_id, span_id, parent_span_id, name, node_id, caller_identity,
+                  status, start_ms, duration_ms, attributes_json, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+             ON CONFLICT(trace_id, span_id) DO UPDATE SET
+                 parent_span_id  = excluded.parent_span_id,
+                 name            = excluded.name,
+                 node_id         = excluded.node_id,
+                 caller_identity = excluded.caller_identity,
+                 status          = excluded.status,
+                 start_ms        = excluded.start_ms,
+                 duration_ms     = excluded.duration_ms,
+                 attributes_json = excluded.attributes_json",
+            params![
+                span.trace_id,
+                span.span_id,
+                span.parent_span_id,
+                span.name,
+                span.node_id,
+                span.caller_identity,
+                span.status,
+                span.start_ms,
+                span.duration_ms,
+                attributes_json,
+                Utc::now().timestamp_millis(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Newest traces first, one summary row per trace, plus the unpaged total.
+    pub fn list_trace_summaries(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<TraceSummary>, usize)> {
+        let conn = self.conn();
+        let total: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT trace_id) FROM trace_spans",
+            [],
+            |r| r.get(0),
+        )?;
+        let mut stmt = conn.prepare(
+            "SELECT g.trace_id,
+                    g.started,
+                    g.ended - g.started AS duration_ms,
+                    g.span_count,
+                    COALESCE(r.name, '') AS root_name,
+                    COALESCE(r.status, 'ok') AS root_status,
+                    r.node_id,
+                    r.caller_identity,
+                    (SELECT COUNT(*) FROM trace_spans e
+                      WHERE e.trace_id = g.trace_id AND e.status = 'error') AS errors
+             FROM (
+                 SELECT trace_id,
+                        MIN(start_ms) AS started,
+                        MAX(start_ms + duration_ms) AS ended,
+                        COUNT(*) AS span_count
+                 FROM trace_spans
+                 GROUP BY trace_id
+             ) g
+             LEFT JOIN trace_spans r
+                    ON r.trace_id = g.trace_id
+                   AND r.span_id = (
+                       SELECT p.span_id FROM trace_spans p
+                       WHERE p.trace_id = g.trace_id AND p.parent_span_id IS NULL
+                       ORDER BY p.start_ms ASC LIMIT 1
+                   )
+             ORDER BY g.started DESC
+             LIMIT ?1 OFFSET ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                i64::try_from(limit).unwrap_or(i64::MAX),
+                i64::try_from(offset).unwrap_or(i64::MAX)
+            ],
+            |r| {
+                let errors: i64 = r.get(8)?;
+                let root_status: String = r.get(5)?;
+                Ok(TraceSummary {
+                    trace_id: r.get(0)?,
+                    root_name: r.get(4)?,
+                    started_at_ms: r.get(1)?,
+                    duration_ms: r.get::<_, i64>(2)?.max(0),
+                    span_count: usize::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
+                    status: if errors > 0 {
+                        "error".to_string()
+                    } else if root_status.is_empty() {
+                        "ok".to_string()
+                    } else {
+                        root_status
+                    },
+                    node_id: r.get(6)?,
+                    caller_identity: r.get(7)?,
+                })
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok((out, usize::try_from(total).unwrap_or(0)))
+    }
+
+    /// Every span of one trace, ordered by start time.
+    pub fn list_spans(&self, trace_id: &str) -> Result<Vec<SpanRecord>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT trace_id, span_id, parent_span_id, name, node_id, caller_identity,
+                    status, start_ms, duration_ms, attributes_json
+             FROM trace_spans
+             WHERE trace_id = ?1
+             ORDER BY start_ms ASC, span_id ASC",
+        )?;
+        let rows = stmt.query_map(params![trace_id], |r| {
+            Ok(SpanRecord {
+                trace_id: r.get(0)?,
+                span_id: r.get(1)?,
+                parent_span_id: r.get(2)?,
+                name: r.get(3)?,
+                node_id: r.get(4)?,
+                caller_identity: r.get(5)?,
+                status: r.get(6)?,
+                start_ms: r.get(7)?,
+                duration_ms: r.get(8)?,
+                attributes: r
+                    .get::<_, Option<String>>(9)?
+                    .and_then(|s| serde_json::from_str(&s).ok()),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Drop the oldest traces past `max_traces` and every trace whose newest
+    /// span is older than `cutoff_ms`. Returns the number of traces removed.
+    pub fn prune_traces(&self, max_traces: usize, cutoff_ms: i64) -> Result<usize> {
+        let conn = self.conn();
+        let mut removed = 0usize;
+
+        if max_traces != usize::MAX {
+            let distinct: i64 = conn.query_row(
+                "SELECT COUNT(DISTINCT trace_id) FROM trace_spans",
+                [],
+                |r| r.get(0),
+            )?;
+            let keep = i64::try_from(max_traces).unwrap_or(i64::MAX);
+            if distinct > keep {
+                removed += usize::try_from(distinct - keep).unwrap_or(0);
+                conn.execute(
+                    "DELETE FROM trace_spans WHERE trace_id IN (
+                         SELECT trace_id FROM (
+                             SELECT trace_id, MAX(start_ms) AS last
+                             FROM trace_spans
+                             GROUP BY trace_id
+                             ORDER BY last DESC
+                             LIMIT -1 OFFSET ?1
+                         )
+                     )",
+                    params![keep],
+                )?;
+            }
+        }
+
+        let expired: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM (
+                 SELECT trace_id, MAX(start_ms) AS last
+                 FROM trace_spans
+                 GROUP BY trace_id
+                 HAVING last < ?1
+             )",
+            params![cutoff_ms],
+            |r| r.get(0),
+        )?;
+        if expired > 0 {
+            removed += usize::try_from(expired).unwrap_or(0);
+            conn.execute(
+                "DELETE FROM trace_spans WHERE trace_id IN (
+                     SELECT trace_id FROM (
+                         SELECT trace_id, MAX(start_ms) AS last
+                         FROM trace_spans
+                         GROUP BY trace_id
+                     )
+                     WHERE last < ?1
+                 )",
+                params![cutoff_ms],
+            )?;
+        }
+
+        Ok(removed)
+    }
 }
 
 fn load_conversation_messages(conn: &Connection, id: &str) -> Result<Vec<StoredMessage>> {
@@ -1505,7 +1732,7 @@ mod tests {
             .unwrap();
         }
         let store1 = Store::open(&path).unwrap();
-        assert_eq!(store1.schema_version().unwrap(), 2);
+        assert_eq!(store1.schema_version().unwrap(), 3);
         let name: String = store1
             .conn()
             .query_row("SELECT name FROM nodes WHERE node_id = 'abc'", [], |r| r.get(0))
@@ -1515,12 +1742,12 @@ mod tests {
 
         // Re-opening runs migrations idempotently without errors or duplicate rows.
         let store2 = Store::open(&path).unwrap();
-        assert_eq!(store2.schema_version().unwrap(), 2);
+        assert_eq!(store2.schema_version().unwrap(), 3);
         let mig_count: i64 = store2
             .conn()
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(mig_count, 2);
+        assert_eq!(mig_count, 3);
     }
 
     #[test]
@@ -1528,10 +1755,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mig_fail.db");
         let store = Store::open(&path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(store.schema_version().unwrap(), 3);
 
         let bad_migrations = [Migration {
-            version: 3,
+            version: 4,
             name: "broken_migration",
             sql: "CREATE TABLE tmp_should_rollback (id INTEGER PRIMARY KEY); INVALID SQL SYNTAX HERE;",
         }];
@@ -1539,7 +1766,7 @@ mod tests {
             let mut conn = store.conn();
             assert!(apply_migrations(&mut conn, &bad_migrations).is_err());
         }
-        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(store.schema_version().unwrap(), 3);
         let table_exists: i64 = store
             .conn()
             .query_row(

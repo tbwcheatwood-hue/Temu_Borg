@@ -58,6 +58,19 @@ pub struct GpuInfo {
     pub power_limit_watts: Option<f32>,
     #[serde(default)]
     pub driver: Option<String>,
+    /// True when the driver reports an active thermal slowdown (`hw_thermal_slowdown`
+    /// / `sw_thermal_slowdown`) or the card sits at/over the configured hot limit.
+    #[serde(default)]
+    pub thermally_throttled: bool,
+    /// True when the card is pinned at its power limit and clocks back.
+    #[serde(default)]
+    pub power_capped: bool,
+    /// Machine-readable reasons, e.g. `["sw_power_cap", "hw_thermal_slowdown"]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub throttle_reasons: Vec<String>,
+    /// Where the thermal/power numbers came from: `nvml`, `nvidia-smi`, `sysfs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

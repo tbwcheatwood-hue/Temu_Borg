@@ -160,7 +160,44 @@ async fn spawn_test_node(
         Arc::clone(&node_client),
         Arc::clone(&mcp_router),
     ));
+    let prefix_cache = Arc::new(lm_swarm_daemon::data::prefix_cache::PrefixCache::new(
+        16,
+        Duration::from_secs(60),
+    ));
+    let latency = Arc::new(lm_swarm_daemon::data::prefix_cache::LatencyTracker::new(
+        0.3,
+    ));
+    let trace_store = Arc::new(lm_swarm_daemon::trace::TraceStore::new(
+        Arc::new(
+            lm_swarm_daemon::store::Store::open(&data_dir.join("test-traces.db"))
+                .expect("opening test trace store"),
+        ),
+        &lm_swarm_daemon::config::TraceConfig::default(),
+    ));
+    let catalog = Arc::new(lm_swarm_daemon::mcp::catalog::CatalogCache::new(
+        Duration::from_secs(60),
+    ));
+    let test_tasks = Arc::new(lm_swarm_daemon::mcp::tasks::TaskRegistry::new(
+        8,
+        Duration::from_secs(30),
+    ));
+    let assimilate = lm_swarm_daemon::control::assimilate::AssimilateManager::new(
+        Arc::clone(&swarm),
+        LlamaBins {
+            server: None,
+            rpc: None,
+        },
+        lm_swarm_daemon::config::AssimilateConfig::default(),
+        lm_swarm_daemon::config::LlamaConfig::default(),
+        mcp_router.tail_hub(),
+    );
     let state = GatewayState {
+        prefix_cache,
+        latency,
+        traces: trace_store,
+        catalog,
+        mcp_tasks: test_tasks,
+        assimilate,
         router,
         proxy,
         node_client,
@@ -1392,6 +1429,7 @@ async fn test_14_data_plane_connect_failover_and_no_duplicate_on_http_error() {
         affinity_hit: false,
         warm: true,
         link_penalty: None,
+        prefix_cache_hit: false,
     };
     let req = serde_json::json!({
         "model": "test-model",
@@ -1439,6 +1477,7 @@ async fn test_14_data_plane_connect_failover_and_no_duplicate_on_http_error() {
         affinity_hit: false,
         warm: true,
         link_penalty: None,
+        prefix_cache_hit: false,
     };
     let err = proxy
         .chat_completion_reporting(&target_http_err, &req, swarm.as_ref())
@@ -1742,6 +1781,7 @@ async fn pre_token_failover_retries_before_any_byte_and_stops_after() {
         affinity_hit: false,
         warm: true,
         link_penalty: None,
+        prefix_cache_hit: false,
     };
     let missed = proxy
         .stream_chat_completion(&target_of(dropped), &req)

@@ -196,6 +196,7 @@ export function AssistantPanel() {
     clearChatAttachment,
     noteAgentTouch,
     clearAgentTouched,
+    openTrace,
   } = useWorkspace();
   const [apiKey] = useState(getApiKey);
   const [models, setModels] = useState<ModelInfo[]>([]);
@@ -1339,6 +1340,19 @@ export function AssistantPanel() {
                     }}
                   />
                   <TelemetryFooter telemetry={message.telemetry} />
+                  {message.telemetry?.traceId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const id = message.telemetry?.traceId;
+                        if (id) openTrace(id);
+                      }}
+                      className="mt-1 px-1.5 py-0.5 text-[10px] border border-border rounded text-muted hover:text-accent"
+                      title="Open the W3C trace waterfall for this turn"
+                    >
+                      Trace
+                    </button>
+                  )}
                 </>
               )}
               {qrNames(message.content).map((name) => (

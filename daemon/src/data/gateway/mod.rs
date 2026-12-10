@@ -37,7 +37,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tower_http::trace::TraceLayer;
 
+pub mod assimilate;
 pub mod conversations;
+pub mod mcp_tasks;
+pub mod traces;
 pub mod inference;
 pub mod node_api;
 pub mod nodes;
@@ -47,6 +50,30 @@ mod orch_http;
 pub use inference::ensure_loaded;
 
 /// Error shape used for every API under `/api` except `/v1`.
+/// Streamable-HTTP MCP lockdown: read `Mcp-Method` / `Mcp-Name` from the
+/// transport headers and refuse a blocked tier before the JSON-RPC body is
+/// deserialized. A request without those headers falls through to the body
+/// check inside `SwarmToolRouter`.
+async fn enforce_mcp_headers(
+    State(state): State<GatewayState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Some(rejection) = crate::mcp::locked_by_headers(state.mcp_router.lockdown(), request.headers()) {
+        return (
+            StatusCode::LOCKED,
+            axum::Json(serde_json::json!({
+                "ok": false,
+                "status": rejection.status,
+                "exit_code": rejection.exit_code,
+                "output": rejection.message,
+            })),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
 pub fn api_error(status: StatusCode, message: impl Into<String>) -> Response {
     (
         status,
@@ -122,6 +149,18 @@ pub struct GatewayState {
     pub whois: Arc<crate::identity_whois::WhoisCache>,
     /// Bounded per-node telemetry ring buffers used by fault triage.
     pub triage: Arc<crate::control::triage::TriageRegistry>,
+    /// Cross-session prefix-hash KV cache, used as a router boost.
+    pub prefix_cache: Arc<crate::data::prefix_cache::PrefixCache>,
+    /// Live EWMA TTFT/TPOT per `(node, model)`.
+    pub latency: Arc<crate::data::prefix_cache::LatencyTracker>,
+    /// W3C trace span store.
+    pub traces: Arc<crate::trace::TraceStore>,
+    /// Cached MCP `tools/list` catalogs that honor `ttlMs`.
+    pub catalog: Arc<crate::mcp::catalog::CatalogCache>,
+    /// Daemon-managed async MCP tasks.
+    pub mcp_tasks: Arc<crate::mcp::tasks::TaskRegistry>,
+    /// On-demand `llama.cpp` RPC assimilation cluster.
+    pub assimilate: Arc<crate::control::assimilate::AssimilateManager>,
 }
 
 /// Resolved caller identity, stamped onto the request by middleware.
@@ -342,6 +381,32 @@ pub fn app(state: GatewayState) -> AxumRouter {
             get(nodes::get_mcp_lockdown).post(nodes::set_mcp_lockdown),
         )
         .route("/api/nodes/{node_id}/triage", post(nodes::triage_node))
+        .route("/api/traces", get(traces::list_traces))
+        .route("/api/traces/slow", get(traces::slow_traces))
+        .route("/api/traces/{trace_id}", get(traces::get_trace))
+        .route(
+            "/api/mcp/tasks",
+            get(mcp_tasks::list_tasks).post(mcp_tasks::create_task),
+        )
+        .route(
+            "/api/mcp/tasks/{task_id}",
+            get(mcp_tasks::get_task).delete(mcp_tasks::cancel_task),
+        )
+        .route("/api/mcp/tasks/{task_id}/stream", get(mcp_tasks::task_stream))
+        .route("/api/mcp/cache/invalidate", post(mcp_tasks::invalidate_catalog))
+        .route("/api/swarm/assimilate", post(assimilate::start_assimilate))
+        .route(
+            "/api/swarm/assimilate/status",
+            get(assimilate::assimilate_status),
+        )
+        .route(
+            "/api/swarm/assimilate/release",
+            post(assimilate::release_assimilate),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            enforce_mcp_headers,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_admin_key,
@@ -439,6 +504,10 @@ pub fn app(state: GatewayState) -> AxumRouter {
         .route("/api/node/drain", post(nodes::drain_self))
         .route("/api/mcp/tools", get(nodes::list_local_mcp_tools))
         .route("/api/mcp/execute", post(nodes::execute_local_mcp_tool))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            enforce_mcp_headers,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_worker_or_key,
@@ -1325,7 +1394,42 @@ mod tests {
             Arc::clone(&node_client),
             Arc::clone(&mcp_router),
         ));
+        let prefix_cache = Arc::new(crate::data::prefix_cache::PrefixCache::new(
+            16,
+            Duration::from_secs(60),
+        ));
+        let latency = Arc::new(crate::data::prefix_cache::LatencyTracker::new(0.3));
+        let trace_store = Arc::new(crate::trace::TraceStore::new(
+            Arc::new(
+                crate::store::Store::open(&dir.path().join("test-traces.db"))
+                    .expect("opening test trace store"),
+            ),
+            &crate::config::TraceConfig::default(),
+        ));
+        let catalog = Arc::new(crate::mcp::catalog::CatalogCache::new(Duration::from_secs(
+            60,
+        )));
+        let test_tasks = Arc::new(crate::mcp::tasks::TaskRegistry::new(
+            8,
+            Duration::from_secs(30),
+        ));
+        let assimilate = crate::control::assimilate::AssimilateManager::new(
+            Arc::clone(&swarm),
+            LlamaBins {
+                server: None,
+                rpc: None,
+            },
+            crate::config::AssimilateConfig::default(),
+            crate::config::LlamaConfig::default(),
+            mcp_router.tail_hub(),
+        );
         let state = GatewayState {
+            prefix_cache,
+            latency,
+            traces: trace_store,
+            catalog,
+            mcp_tasks: test_tasks,
+            assimilate,
             swarm,
             router,
             proxy,
