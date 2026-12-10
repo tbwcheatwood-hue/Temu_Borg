@@ -2,6 +2,8 @@
 
 pub mod common;
 pub mod nic;
+pub mod nvml;
+pub mod thermal;
 pub mod traits;
 
 pub use common::CommonHardwareAdapter;

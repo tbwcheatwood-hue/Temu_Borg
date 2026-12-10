@@ -75,9 +75,17 @@ impl HardwareAdapter for CommonHardwareAdapter {
 }
 
 /// Best-effort GPU probe. Returns empty vec when no vendor tooling is available.
+///
+/// NVML is tried first because it reports thermal/power throttle flags
+/// natively. `nvidia-smi` supplies the fields NVML does not expose here (VRAM,
+/// utilization, fan, driver), so the two are merged per GPU index. A host
+/// without the NVML library keeps the `nvidia-smi` path unchanged.
 fn probe_gpus() -> Vec<GpuInfo> {
     #[allow(unused_mut)]
-    let mut out = probe_nvidia_smi();
+    let mut out = match nvml_gpus() {
+        Some(gpus) => gpus,
+        None => probe_nvidia_smi(),
+    };
     #[cfg(target_os = "windows")]
     merge_unnamed(&mut out, probe_windows_cim());
     #[cfg(target_os = "macos")]
@@ -87,12 +95,43 @@ fn probe_gpus() -> Vec<GpuInfo> {
     out
 }
 
+/// NVML readings mapped onto [`GpuInfo`], with `nvidia-smi` filling the
+/// non-thermal columns. `None` means "no NVML here; use the `nvidia-smi` path".
+fn nvml_gpus() -> Option<Vec<GpuInfo>> {
+    let readings = crate::hardware::nvml::probe_nvml().ok()?;
+    if readings.is_empty() {
+        return None;
+    }
+    let smi = probe_nvidia_smi();
+    Some(
+        readings
+            .iter()
+            .map(|reading| {
+                let mut info = crate::hardware::nvml::normalize_to_gpu_info(reading, reading.index);
+                if let Some(smi) = smi.iter().find(|gpu| gpu.index == reading.index) {
+                    info.vram_used_bytes = info.vram_used_bytes.or(smi.vram_used_bytes);
+                    info.vram_total_bytes = info.vram_total_bytes.or(smi.vram_total_bytes);
+                    info.utilization_percent = info.utilization_percent.or(smi.utilization_percent);
+                    info.fan_speed_percent = info.fan_speed_percent.or(smi.fan_speed_percent);
+                    info.uuid = info.uuid.clone().or_else(|| smi.uuid.clone());
+                    info.driver = info.driver.clone().or_else(|| smi.driver.clone());
+                    if info.name.is_none() {
+                        info.name = smi.name.clone();
+                    }
+                }
+                info
+            })
+            .collect(),
+    )
+}
+
+
 /// `nvidia-smi` is the VRAM source on Windows and Linux. A missing driver tool
 /// is an empty list, not an error.
 fn probe_nvidia_smi() -> Vec<GpuInfo> {
     let Ok(output) = std::process::Command::new("nvidia-smi")
         .args([
-            "--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu,temperature.gpu,fan.speed,power.draw,power.limit,driver_version",
+            "--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu,temperature.gpu,fan.speed,power.draw,power.limit,driver_version,clocks_throttle_reasons.active",
             "--format=csv,noheader,nounits",
         ])
         .output()
@@ -199,6 +238,7 @@ fn gpus_from_cim_json(text: &str) -> Vec<GpuInfo> {
                     GpuVendor::Intel | GpuVendor::Apple => Some("unified".into()),
                     GpuVendor::Unknown => None,
                 },
+                thermal_source: Some("cim".into()),
                 ..GpuInfo::default()
             })
         })
@@ -273,7 +313,7 @@ fn parse_nvidia_smi_line(line: &str, fallback_index: u32) -> Option<GpuInfo> {
     }
     let index = parts[0].parse::<u32>().unwrap_or(fallback_index);
     let extended = parts.get(1).is_some_and(|value| value.starts_with("GPU-"));
-    let (uuid, name, used, total, util, temp, fan, power, limit, driver) = if extended {
+    let (uuid, name, used, total, util, temp, fan, power, limit, driver, throttle) = if extended {
         if parts.len() < 7 {
             return None;
         }
@@ -288,6 +328,7 @@ fn parse_nvidia_smi_line(line: &str, fallback_index: u32) -> Option<GpuInfo> {
             parts.get(8).copied(),
             parts.get(9).copied(),
             parts.get(10).copied(),
+            parts.get(11).copied(),
         )
     } else {
         (
@@ -301,8 +342,11 @@ fn parse_nvidia_smi_line(line: &str, fallback_index: u32) -> Option<GpuInfo> {
             None,
             None,
             None,
+            None,
         )
     };
+    let (throttle_reasons, thermally_throttled, power_capped) =
+        crate::hardware::nvml::decode_throttle_text(throttle.unwrap_or(""));
     Some(GpuInfo {
         index,
         vendor: GpuVendor::Nvidia,
@@ -319,6 +363,10 @@ fn parse_nvidia_smi_line(line: &str, fallback_index: u32) -> Option<GpuInfo> {
         driver: driver
             .map(str::to_string)
             .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("n/a")),
+        thermal_source: Some("nvidia-smi".into()),
+        thermally_throttled,
+        power_capped,
+        throttle_reasons,
     })
 }
 

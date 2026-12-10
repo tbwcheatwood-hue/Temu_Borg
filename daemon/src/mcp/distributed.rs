@@ -442,6 +442,8 @@ pub struct SwarmToolRouter {
     lockdown: crate::mcp::lockdown::McpLockdown,
     /// Per-server circuit breaker, so a dead external MCP server fails fast.
     breakers: RwLock<HashMap<String, ServerBreaker>>,
+    /// Cached `tools/list` catalogs that honor `ttlMs`. Absent until attached.
+    catalog: RwLock<Option<Arc<crate::mcp::catalog::CatalogCache>>>,
 }
 
 impl SwarmToolRouter {
@@ -459,7 +461,13 @@ impl SwarmToolRouter {
             tail_hub: Arc::new(crate::ide::tail::SwarmTailHub::new()),
             lockdown: crate::mcp::lockdown::McpLockdown::new(),
             breakers: RwLock::new(HashMap::new()),
+            catalog: RwLock::new(None),
         }
+    }
+
+    /// Attach the shared catalog cache. Without it, catalogs are not cached.
+    pub fn set_catalog(&self, cache: Arc<crate::mcp::catalog::CatalogCache>) {
+        *self.catalog.write().unwrap() = Some(cache);
     }
 
     pub fn tail_hub(&self) -> Arc<crate::ide::tail::SwarmTailHub> {
@@ -627,12 +635,24 @@ impl SwarmToolRouter {
                 t.roles = n.roles.clone();
             }
         }
+        if let Some(cache) = self.catalog.read().unwrap().clone() {
+            let key = crate::mcp::catalog::CatalogCache::key_for_worker(&node_hex);
+            cache.put(&key, tools.clone(), &crate::mcp::catalog::CatalogHints::default());
+        }
         self.remote_catalog.write().unwrap().insert(node_id, tools);
     }
 
     pub fn tools_for_node(&self, node_id: &NodeId) -> Vec<AdvertisedMcpTool> {
         if *node_id == self.swarm.identity() {
             return self.local_tools();
+        }
+        if let Some(cache) = self.catalog.read().unwrap().clone() {
+            let key = crate::mcp::catalog::CatalogCache::key_for_worker(&node_id.to_hex());
+            if let Some(cached) = cache.get(&key)
+                && !cached.is_empty()
+            {
+                return cached.as_ref().clone();
+            }
         }
         if let Some(list) = self.remote_catalog.read().unwrap().get(node_id).cloned()
             && !list.is_empty()

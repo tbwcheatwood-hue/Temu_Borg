@@ -441,6 +441,7 @@ mod tests {
             affinity_hit: false,
             warm: true,
             link_penalty: None,
+            prefix_cache_hit: false,
         };
         let got = proxy
             .embeddings(
@@ -605,6 +606,7 @@ mod tests {
             affinity_hit: false,
             warm: true,
             link_penalty: None,
+            prefix_cache_hit: false,
         }
     }
 }

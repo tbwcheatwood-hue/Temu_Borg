@@ -98,7 +98,11 @@ pub(super) async fn list_nodes(State(state): State<GatewayState>) -> Response {
         .swarm
         .all_nodes()
         .iter()
-        .map(|n| node_json(&state.swarm, Some(&state.mcp_router), n))
+        .map(|n| {
+            let mut value = node_json(&state.swarm, Some(&state.mcp_router), n);
+            attach_latency(&state, n, &mut value);
+            value
+        })
         .collect();
     axum::Json(serde_json::json!({ "nodes": nodes })).into_response()
 }
@@ -112,10 +116,52 @@ pub(super) async fn get_node(
     };
     match state.swarm.node_info(&id) {
         Some(node) => {
-            axum::Json(node_json(&state.swarm, Some(&state.mcp_router), &node)).into_response()
+            axum::Json(node_json_with_latency(&state, &node)).into_response()
         }
         None => api_error(StatusCode::NOT_FOUND, format!("unknown peer {id}")),
     }
+}
+
+/// Worst-case live TTFT/TPOT across the node's models, when one was measured.
+fn attach_latency(
+    state: &GatewayState,
+    node: &crate::control::NodeInfo,
+    value: &mut serde_json::Value,
+) {
+    let models: Vec<String> = {
+        let registry = state.swarm.registry();
+        let registry = registry.read().unwrap();
+        registry
+            .models_on_node(&node.node_id)
+            .iter()
+            .map(|model| model.id.clone())
+            .collect()
+    };
+    let mut ttft: Option<f64> = None;
+    let mut tpot: Option<f64> = None;
+    for model in &models {
+        let snapshot = state.latency.snapshot(node.node_id, model);
+        if let Some(value) = snapshot.ttft_ms {
+            ttft = Some(ttft.map_or(value, |current: f64| current.max(value)));
+        }
+        if let Some(value) = snapshot.tpot_ms {
+            tpot = Some(tpot.map_or(value, |current: f64| current.max(value)));
+        }
+    }
+    if let Some(object) = value.as_object_mut() {
+        object.insert("ewma_ttft_ms".into(), serde_json::json!(ttft));
+        object.insert("ewma_tpot_ms".into(), serde_json::json!(tpot));
+    }
+}
+
+/// One node payload plus its live latency snapshot.
+fn node_json_with_latency(
+    state: &GatewayState,
+    node: &crate::control::NodeInfo,
+) -> serde_json::Value {
+    let mut value = node_json(&state.swarm, Some(&state.mcp_router), node);
+    attach_latency(state, node, &mut value);
+    value
 }
 
 fn node_json(
@@ -603,7 +649,7 @@ pub(super) async fn add_node(
     }
     let _ = state.swarm.store().add_manual_peer(address);
     match state.swarm.node_info(&peer.node_id) {
-        Some(n) => axum::Json(node_json(&state.swarm, Some(&state.mcp_router), &n)).into_response(),
+        Some(n) => axum::Json(node_json_with_latency(&state, &n)).into_response(),
         None => api_error(
             StatusCode::FORBIDDEN,
             "peer was not registered; it may be revoked",
@@ -844,7 +890,7 @@ fn unknown_peer(node_id: &str) -> Response {
 fn node_response(state: &GatewayState, id: NodeId) -> Response {
     match state.swarm.node_info(&id) {
         Some(node) => {
-            axum::Json(node_json(&state.swarm, Some(&state.mcp_router), &node)).into_response()
+            axum::Json(node_json_with_latency(state, &node)).into_response()
         }
         None => api_error(StatusCode::NOT_FOUND, format!("unknown peer {id}")),
     }
@@ -1184,6 +1230,7 @@ async fn run_single_node_probe(
         affinity_hit: false,
         warm: true,
         link_penalty: None,
+        prefix_cache_hit: false,
     };
 
     let req = serde_json::json!({
@@ -1631,10 +1678,17 @@ pub(super) fn audit_mcp_call(
 }
 
 pub(super) async fn mcp_dispatch(
+    headers: axum::http::HeaderMap,
     caller: Option<axum::Extension<super::CallerWhois>>,
     State(state): State<GatewayState>,
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> Response {
+    let span_started = std::time::Instant::now();
+    let trace = crate::trace::TraceContext::from_header(
+        headers
+            .get("traceparent")
+            .and_then(|value| value.to_str().ok()),
+    );
     let tool = body
         .get("tool")
         .and_then(|v| v.as_str())
@@ -1661,6 +1715,20 @@ pub(super) async fn mcp_dispatch(
         .mcp_router
         .dispatch(&tool, args, os_hint, role_hint, approval_id, timeout_ms)
         .await;
+    crate::trace::record_async(
+        std::sync::Arc::clone(&state.traces),
+        trace,
+        crate::trace::SPAN_MCP_EXEC,
+        span_started,
+        res.ok,
+        serde_json::json!({
+            "tool": res.tool,
+            "status": res.status,
+            "exit_code": res.exit_code,
+            "latency_ms": res.latency_ms,
+        }),
+        Some(res.node_id.clone()),
+    );
     audit_mcp_call(&state, &res, caller.as_ref().map(|c| c.0.0.label.clone()));
     let status = if res.ok {
         StatusCode::OK

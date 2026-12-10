@@ -45,6 +45,34 @@ pub(super) async fn list_models(
 // Inference
 // ---------------------------------------------------------------------------
 
+/// Fire-and-forget span write. A span never blocks and never fails a request.
+fn record_span(
+    state: &GatewayState,
+    ctx: crate::trace::TraceContext,
+    name: &'static str,
+    started: std::time::Instant,
+    ok: bool,
+    attributes: serde_json::Value,
+    node: Option<String>,
+) {
+    let mut span = crate::trace::SpanRecord::new(
+        &ctx,
+        name,
+        started,
+        crate::trace::span_status(ok),
+    )
+    .with_attributes(attributes);
+    if let Some(node) = node {
+        span = span.with_node(node);
+    }
+    let traces = std::sync::Arc::clone(&state.traces);
+    tokio::spawn(async move {
+        if let Err(error) = traces.record(span).await {
+            tracing::debug!(error = %error, "could not record trace span");
+        }
+    });
+}
+
 pub(super) async fn chat_completions(
     headers: axum::http::HeaderMap,
     caller: Option<axum::Extension<super::CallerWhois>>,
@@ -72,7 +100,13 @@ pub(super) async fn chat_completions(
     }
     let affinity_key = extract_affinity_key(&headers, &mut req);
     let caller_label = caller.map(|c| c.0.0.label.clone());
-    match chat_completions_inner(&state, &mut req, affinity_key, caller_label).await {
+    // W3C `traceparent` from the caller, or a fresh compliant root.
+    let trace = crate::trace::TraceContext::from_header(
+        headers
+            .get("traceparent")
+            .and_then(|value| value.to_str().ok()),
+    );
+    match chat_completions_inner(&state, &mut req, affinity_key, caller_label, trace).await {
         Ok(response) => response,
         Err(response) => response,
     }
@@ -206,6 +240,7 @@ async fn chat_completions_local_only(
         affinity_hit: false,
         warm: true,
         link_penalty: None,
+        prefix_cache_hit: false,
     };
     if let Err(resp) = ensure_loaded(state, &target, &model).await {
         drop(guard);
@@ -250,7 +285,10 @@ async fn chat_completions_inner(
     req: &mut serde_json::Value,
     affinity_key: Option<String>,
     caller_label: Option<String>,
+    trace: crate::trace::TraceContext,
 ) -> Result<Response, Response> {
+    let trace_hex = trace.hex_trace_id().to_string();
+    let request_started = std::time::Instant::now();
     // Resolve `swarm/<role>` aliases and `model: "auto"`, then require a model
     // the swarm actually has. An explicit model id is never rewritten.
     let requested = req
@@ -294,6 +332,45 @@ async fn chat_completions_inner(
     let is_stream = req.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
     req["model"] = serde_json::json!(model);
 
+    if let Some(preflight) = auto_tier.as_ref() {
+        record_span(
+            state,
+            trace.child(),
+            crate::trace::SPAN_AUTO_CLASSIFY,
+            request_started,
+            true,
+            serde_json::json!({
+                "tier": preflight.tier.as_str(),
+                "estimated_tokens": preflight.estimated_tokens,
+                "model": model,
+            }),
+            None,
+        );
+    }
+    let prefix_cfg = state.swarm.config().prefix_cache.clone();
+    let prefix_hash = if prefix_cfg.enabled {
+        crate::data::prefix_cache::canonical_prefix_hash(req, prefix_cfg.prefix_bytes)
+    } else {
+        None
+    };
+    {
+        let started = std::time::Instant::now();
+        let hit = prefix_hash.and_then(|hash| state.prefix_cache.lookup(hash));
+        record_span(
+            state,
+            trace.child(),
+            crate::trace::SPAN_PREFIX_LOOKUP,
+            started,
+            true,
+            serde_json::json!({
+                "hit": hit.is_some(),
+                "node_id": hit.as_ref().map(|entry| entry.node_id.to_hex()),
+                "model": hit.as_ref().map(|entry| entry.model.clone()),
+            }),
+            None,
+        );
+    }
+
     if let Some(plan) = state.llama.plan_for(&model, &state.swarm) {
         return llama_chat(state, &plan, req, is_stream).await;
     }
@@ -321,6 +398,7 @@ async fn chat_completions_inner(
             heavy_context,
             exclude_nodes: exclude_nodes.clone(),
             interactive: is_stream,
+            prefix_hash,
             ..Default::default()
         };
         let routed = state
@@ -353,6 +431,9 @@ async fn chat_completions_inner(
             exclude_nodes.push(target.node_id);
             last_err_resp = Some(err_resp);
             continue;
+        }
+        if let Some(hash) = prefix_hash {
+            state.prefix_cache.remember(hash, target.node_id, &model);
         }
 
         tracing::info!(
@@ -425,6 +506,7 @@ async fn chat_completions_inner(
                     tier: tier_label.clone(),
                     caller_identity: caller_label.clone(),
                     link_penalty: target.link_penalty.clone(),
+                    ..Default::default()
                 });
         }
 
@@ -455,6 +537,12 @@ async fn chat_completions_inner(
                 tier: tier_label.clone(),
                 caller_identity: caller_label.clone(),
                 link_penalty: target.link_penalty.clone(),
+                trace_id: Some(trace_hex.clone()),
+                span_id: Some(trace.span_id.clone()),
+                prefix_cache_hit: Some(target.prefix_cache_hit),
+                ewma_ttft_ms: state.latency.snapshot(target.node_id, &model).ttft_ms,
+                ewma_tpot_ms: state.latency.snapshot(target.node_id, &model).tpot_ms,
+                ..Default::default()
             });
 
         if is_stream {
@@ -476,9 +564,81 @@ async fn chat_completions_inner(
             };
             match stream_res {
                 Ok(body) => {
+                    if target.via_gateway {
+                        record_span(
+                            state,
+                            trace.child(),
+                            crate::trace::SPAN_TAILSCALE_PROXY,
+                            dispatch_started,
+                            true,
+                            serde_json::json!({
+                                "node_id": node_hex,
+                                "stream": true,
+                            }),
+                            Some(node_hex.clone()),
+                        );
+                    }
                     state.swarm.record_recovery(target.node_id);
+                    // Live TTFT/TPOT: observe real SSE deltas, not the
+                    // connection phase. Spans land when the stream finishes.
+                    let timing = std::sync::Arc::new(std::sync::Mutex::new(
+                        crate::data::prefix_cache::StreamTiming::new(),
+                    ));
+                    let latency = std::sync::Arc::clone(&state.latency);
+                    let traces = std::sync::Arc::clone(&state.traces);
+                    let timing_node = target.node_id;
+                    let timing_model = model.clone();
+                    let timing_trace = trace.clone();
+                    let timing_started = dispatch_started;
                     let stream = body.into_data_stream().map(move |item| {
                         let _guard = &guard;
+                        if let Ok(bytes) = &item {
+                            let text = String::from_utf8_lossy(bytes);
+                            let mut timing = timing
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            let before = timing.deltas();
+                            timing.observe(&text);
+                            if before == 0
+                                && timing.deltas() > 0
+                                && let Some(ttft) = timing.ttft_ms(timing_started)
+                            {
+                                latency.record_ttft(timing_node, &timing_model, ttft);
+                                let span = crate::trace::SpanRecord::new(
+                                    &timing_trace.child(),
+                                    crate::trace::SPAN_LLM_TTFT,
+                                    timing_started,
+                                    "ok",
+                                )
+                                .with_node(timing_node.to_hex())
+                                .with_attributes(serde_json::json!({ "ttft_ms": ttft }));
+                                let traces = std::sync::Arc::clone(&traces);
+                                tokio::spawn(async move {
+                                    let _ = traces.record(span).await;
+                                });
+                            }
+                            if text.contains("[DONE]") {
+                                let tpot = timing.tpot_ms();
+                                if let Some(tpot) = tpot {
+                                    latency.record_tpot(timing_node, &timing_model, tpot);
+                                }
+                                let span = crate::trace::SpanRecord::new(
+                                    &timing_trace.child(),
+                                    crate::trace::SPAN_LLM_DECODE,
+                                    timing_started,
+                                    "ok",
+                                )
+                                .with_node(timing_node.to_hex())
+                                .with_attributes(serde_json::json!({
+                                    "deltas": timing.deltas(),
+                                    "tpot_ms": tpot,
+                                }));
+                                let traces = std::sync::Arc::clone(&traces);
+                                tokio::spawn(async move {
+                                    let _ = traces.record(span).await;
+                                });
+                            }
+                        }
                         item
                     });
                     return Ok(Response::builder()
@@ -486,6 +646,7 @@ async fn chat_completions_inner(
                         .header(header::CONTENT_TYPE, "text/event-stream")
                         .header(header::CACHE_CONTROL, "no-cache")
                         .header("x-accel-buffering", "no")
+                        .header("x-swarm-trace-id", trace_hex.clone())
                         .header("x-swarm-node-id", node_hex)
                         .header("x-swarm-node-name", node_name)
                         .header("x-swarm-affinity-hit", aff_flag)
@@ -521,6 +682,7 @@ async fn chat_completions_inner(
                             tier: tier_label.clone(),
                             caller_identity: caller_label.clone(),
                             link_penalty: target.link_penalty.clone(),
+                            ..Default::default()
                         });
                     failed_prev_node = Some((node_hex, node_name));
                     drop(guard);
@@ -551,6 +713,21 @@ async fn chat_completions_inner(
             match chat_res {
                 Ok(value) => {
                     let done_ms = dispatch_started.elapsed().as_millis() as u64;
+                    if target.via_gateway {
+                        record_span(
+                            state,
+                            trace.child(),
+                            crate::trace::SPAN_TAILSCALE_PROXY,
+                            dispatch_started,
+                            true,
+                            serde_json::json!({
+                                "node_id": node_hex,
+                                "stream": false,
+                                "latency_ms": done_ms,
+                            }),
+                            Some(node_hex.clone()),
+                        );
+                    }
                     state
                         .mcp_router
                         .tail_hub()
@@ -577,11 +754,20 @@ async fn chat_completions_inner(
                             tier: tier_label.clone(),
                             caller_identity: caller_label.clone(),
                             link_penalty: target.link_penalty.clone(),
+                            trace_id: Some(trace_hex.clone()),
+                            span_id: Some(trace.span_id.clone()),
+                            prefix_cache_hit: Some(target.prefix_cache_hit),
+                            ewma_ttft_ms: state.latency.snapshot(target.node_id, &model).ttft_ms,
+                            ewma_tpot_ms: state.latency.snapshot(target.node_id, &model).tpot_ms,
+                            ..Default::default()
                         });
                     state.swarm.record_recovery(target.node_id);
                     let mut resp = axum::Json(value).into_response();
                     if let Ok(hv) = header::HeaderValue::from_str(&node_hex) {
                         resp.headers_mut().insert("x-swarm-node-id", hv);
+                    }
+                    if let Ok(hv) = header::HeaderValue::from_str(&trace_hex) {
+                        resp.headers_mut().insert("x-swarm-trace-id", hv);
                     }
                     if let Ok(hv) = header::HeaderValue::from_str(&node_name) {
                         resp.headers_mut().insert("x-swarm-node-name", hv);
@@ -624,6 +810,7 @@ async fn chat_completions_inner(
                             tier: tier_label.clone(),
                             caller_identity: caller_label.clone(),
                             link_penalty: target.link_penalty.clone(),
+                            ..Default::default()
                         });
                     failed_prev_node = Some((node_hex, node_name));
                     state.swarm.record_failure(target.node_id);
@@ -684,6 +871,7 @@ async fn llama_chat(
         affinity_hit: false,
         warm: true,
         link_penalty: None,
+        prefix_cache_hit: false,
     };
     if is_stream {
         let body = state
@@ -798,6 +986,7 @@ pub(super) async fn embeddings(
             affinity_hit: false,
             warm: true,
             link_penalty: None,
+            prefix_cache_hit: false,
         };
         if let Err(response) = ensure_loaded(&state, &target, &model).await {
             return response;
@@ -837,6 +1026,7 @@ pub(super) async fn embeddings(
             affinity_hit: false,
             warm: true,
             link_penalty: None,
+            prefix_cache_hit: false,
         };
         return match state.proxy.embeddings(&target, &req).await {
             Ok(value) => axum::Json(value).into_response(),

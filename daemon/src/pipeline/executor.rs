@@ -222,6 +222,17 @@ struct PipelineRunRecord {
     last_stage_node: std::sync::Mutex<Option<String>>,
 }
 
+/// Stable 32-hex trace id for one pipeline run.
+fn pipeline_trace_id(run_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(run_id.as_bytes());
+    hex::encode(&digest[..16])
+}
+
+fn pipeline_span_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..16].to_string()
+}
+
 pub struct PipelineExecutor {
     swarm: Arc<SwarmControl>,
     router: Arc<Router>,
@@ -340,7 +351,101 @@ impl PipelineExecutor {
         node_id_hex.chars().take(8).collect()
     }
 
+    /// Pipeline spans share one trace id derived from the run id, so every
+    /// stage of a run lands in the same waterfall.
+    fn record_event_span(&self, event: &PipelineEvent) {
+        let (name, run_id, stage_id, node_id, ok, attributes, latency_ms) = match event {
+            PipelineEvent::StageAssigned {
+                run_id,
+                stage_id,
+                role,
+                node_id,
+                model,
+                iteration,
+                ..
+            } => (
+                crate::trace::SPAN_PIPELINE_STAGE,
+                run_id.as_str(),
+                stage_id.as_str(),
+                node_id.as_str(),
+                true,
+                serde_json::json!({
+                    "role": role,
+                    "model": model,
+                    "iteration": iteration,
+                }),
+                0u64,
+            ),
+            PipelineEvent::LoopRetry {
+                run_id,
+                to_stage_id,
+                iteration,
+                max_iterations,
+                reason,
+                ..
+            } => (
+                crate::trace::SPAN_CRITIC_LOOP,
+                run_id.as_str(),
+                to_stage_id.as_str(),
+                "",
+                true,
+                serde_json::json!({
+                    "iteration": iteration,
+                    "max_iterations": max_iterations,
+                    "reason": reason,
+                }),
+                0u64,
+            ),
+            PipelineEvent::ToolCallResult {
+                run_id,
+                stage_id,
+                tool,
+                target_node_id,
+                ok,
+                latency_ms,
+                ..
+            } => (
+                crate::trace::SPAN_MCP_EXEC,
+                run_id.as_str(),
+                stage_id.as_str(),
+                target_node_id.as_str(),
+                *ok,
+                serde_json::json!({ "tool": tool, "pipeline": true }),
+                *latency_ms,
+            ),
+            _ => return,
+        };
+        let trace_id = pipeline_trace_id(run_id);
+        let span_id = pipeline_span_id();
+        let ctx = crate::trace::TraceContext {
+            trace_id,
+            span_id,
+            parent_span_id: None,
+        };
+        let started = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(latency_ms))
+            .unwrap_or_else(std::time::Instant::now);
+        let traces = std::sync::Arc::new(crate::trace::TraceStore::new(
+            self.swarm.store(),
+            &crate::config::TraceConfig::default(),
+        ));
+        let mut attributes = attributes;
+        if let Some(object) = attributes.as_object_mut() {
+            object.insert("stage_id".into(), serde_json::json!(stage_id));
+        }
+        crate::trace::record_async(
+            traces,
+            ctx,
+            name,
+            started,
+            ok,
+            attributes,
+            (!node_id.is_empty()).then(|| node_id.to_string()),
+        );
+    }
+
     fn emit(&self, record: &PipelineRunRecord, event: PipelineEvent) {
+        self.record_event_span(&event);
         {
             let mut snap = record.snapshot.write().unwrap();
             let is_token = matches!(event, PipelineEvent::TokenChunk { .. });
@@ -1771,6 +1876,7 @@ mod tests {
             affinity_hit: false,
             warm: true,
             link_penalty: None,
+            prefix_cache_hit: false,
         };
 
         let (tx, mut rx) = mpsc::unbounded_channel();

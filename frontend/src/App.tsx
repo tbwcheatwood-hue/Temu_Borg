@@ -15,6 +15,8 @@ import { TelemetryHeader } from "./components/TelemetryHeader";
 import { CommandPalette } from "./components/CommandPalette";
 import { QuickOpen } from "./components/QuickOpen";
 import { ToastStack } from "./components/ToastStack";
+import { TraceWaterfallDrawer } from "./components/TraceWaterfallDrawer";
+import { AssimilateModal } from "./components/AssimilateModal";
 
 const SIDEBAR_MIN = 15;
 const SIDEBAR_MAX = 50;
@@ -144,6 +146,10 @@ export default function App() {
     setActiveActivity,
     centerView,
     requestExplorerSearch,
+    openTrace,
+    closeTrace,
+    traceDrawer,
+    recentTraceIds,
   } = useWorkspace();
   const { commandPaletteOpen, setCommandPaletteOpen } = useCommandPalette();
 
@@ -185,6 +191,15 @@ export default function App() {
         requestExplorerSearch();
         return;
       }
+      if (e.altKey && !e.ctrlKey && !e.metaKey && key === "t") {
+        e.preventDefault();
+        if (traceDrawer.open) {
+          closeTrace();
+        } else if (recentTraceIds[0]) {
+          openTrace(recentTraceIds[0]);
+        }
+        return;
+      }
       if (commandPaletteOpen) return;
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && key === "z") {
         e.preventDefault();
@@ -214,6 +229,10 @@ export default function App() {
     terminalCollapsed,
     setTerminalCollapsed,
     toggleZenMode,
+    traceDrawer.open,
+    closeTrace,
+    openTrace,
+    recentTraceIds,
   ]);
 
   const [keyFlags, setKeyFlags] = useState(() => ({
@@ -418,6 +437,8 @@ export default function App() {
         </div>
       </footer>
 
+      <TraceWaterfallDrawer />
+      <AssimilateModal />
       <CommandPalette />
       <QuickOpen />
       <ToastStack />

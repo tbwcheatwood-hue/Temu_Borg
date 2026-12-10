@@ -24,6 +24,7 @@ interface StageState {
   affinity_hit: boolean;
   failover: boolean;
   iteration: number;
+  trace_id?: string | null;
   startedAt: number;
   finishedAt?: number;
   approxTokens: number;
@@ -51,6 +52,7 @@ export function PipelineRunner() {
     pushToast,
     pipelineLaunchRequest,
     clearPipelineLaunch,
+    openTrace,
   } = useWorkspace();
 
   const [preset, setPreset] = useState<PipelineSpec | null>(null);
@@ -220,6 +222,7 @@ export function PipelineRunner() {
               affinity_hit: Boolean(ev.affinity_hit),
               failover: existing?.failover ?? false,
               iteration: ev.iteration ?? 1,
+              trace_id: ev.trace_id ?? existing?.trace_id ?? null,
               startedAt: now,
               approxTokens: 0,
               output: "",
@@ -723,6 +726,18 @@ export function PipelineRunner() {
                   <span className="px-1 py-0 text-[9px] border border-warning/45 bg-warning/10 text-warning rounded">
                     FAILOVER
                   </span>
+                )}
+                {s.trace_id && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (s.trace_id) openTrace(s.trace_id);
+                    }}
+                    className="px-1 py-0 text-[9px] border border-border rounded text-muted hover:text-accent"
+                    title="Open the trace waterfall for this stage"
+                  >
+                    Trace
+                  </button>
                 )}
                 <span className="ml-auto text-[10px] text-muted metric-num">
                   Iter {s.iteration} · {elapsedSec.toFixed(1)}s · {tps} tok/s

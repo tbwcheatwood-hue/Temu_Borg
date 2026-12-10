@@ -109,6 +109,12 @@ export interface ThermalGpu {
   utilization_percent?: number | null;
   vram_total_bytes?: number | null;
   vram_used_bytes?: number | null;
+  power_watts?: number | null;
+  power_limit_watts?: number | null;
+  thermally_throttled?: boolean;
+  power_capped?: boolean;
+  throttle_reasons?: string[];
+  thermal_source?: string | null;
 }
 
 export interface Thermal {
@@ -184,6 +190,12 @@ export interface NodeGpu {
   vram_used_bytes?: number | null;
   utilization_percent?: number | null;
   temperature_c?: number | null;
+  power_watts?: number | null;
+  power_limit_watts?: number | null;
+  thermally_throttled?: boolean;
+  power_capped?: boolean;
+  throttle_reasons?: string[];
+  thermal_source?: string | null;
 }
 
 export interface McpToolInfo {
@@ -225,6 +237,10 @@ export interface NodeInfo {
   mcp_tools?: McpToolInfo[];
   in_flight_requests?: number;
   max_concurrency?: number;
+  /** Live mean time to first SSE delta on this node, from the daemon EWMA tracker. */
+  ewma_ttft_ms?: number | null;
+  /** Live mean inter-token decode latency on this node. */
+  ewma_tpot_ms?: number | null;
   circuit_open?: boolean;
   consecutive_failures?: number;
   active_endpoint?: string | null;
@@ -460,6 +476,8 @@ export interface ResponseTelemetry {
   toolDurationMs?: number | null;
   agentCount?: number | null;
   final?: boolean;
+  /** W3C trace id of the request that produced this turn, when the daemon returned one. */
+  traceId?: string | null;
 }
 
 export interface ChatMessage {
@@ -1096,6 +1114,14 @@ export interface SwarmTailEvent {
   stdout?: string | null;
   stderr?: string | null;
   message?: string | null;
+  /** W3C trace id of the request behind this event. */
+  trace_id?: string | null;
+  span_id?: string | null;
+  /** True when the request hit a cross-session prefix-cache entry. */
+  prefix_cache_hit?: boolean | null;
+  ewma_ttft_ms?: number | null;
+  ewma_tpot_ms?: number | null;
+  thermal_penalty?: string | null;
 }
 
 export async function streamSwarmTail(
@@ -1184,6 +1210,7 @@ export async function chatCompletion(
 
   const nodeId = res.headers.get("x-swarm-node-id");
   const nodeName = res.headers.get("x-swarm-node-name");
+  const traceId = res.headers.get("x-swarm-trace-id");
   let ttftMs: number | null = null;
   let tokensGenerated: number | null = null;
 
@@ -1204,6 +1231,7 @@ export async function chatCompletion(
       ttftMs,
       totalDurationMs,
       final,
+      traceId,
     });
   };
 
@@ -1520,6 +1548,7 @@ export interface PipelineEventPayload {
     model: string;
     output: string;
   } | null;
+  trace_id?: string | null;
   error?: string | null;
 }
 
@@ -1546,6 +1575,233 @@ export async function preflightPipeline(
       pipelineAuthKind(),
     )
   ).json();
+}
+
+export interface TraceSummary {
+  trace_id: string;
+  root_name: string;
+  started_at_ms: number;
+  duration_ms: number;
+  span_count: number;
+  status: string;
+  node_id: string | null;
+  caller_identity: string | null;
+}
+
+/** One span of a stored trace. `start_ms` is relative to the trace start. */
+export interface TraceSpan {
+  trace_id: string;
+  span_id: string;
+  parent_span_id: string | null;
+  name: string;
+  node_id: string | null;
+  caller_identity: string | null;
+  status: string;
+  start_ms: number;
+  duration_ms: number;
+  attributes?: unknown;
+}
+
+export interface TraceListResponse {
+  traces: TraceSummary[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface TraceQuery {
+  limit?: number;
+  offset?: number;
+  node_id?: string;
+  status?: string;
+}
+
+function traceQueryString(params: TraceQuery): string {
+  const search = new URLSearchParams();
+  if (params.limit != null) search.set("limit", String(params.limit));
+  if (params.offset != null) search.set("offset", String(params.offset));
+  if (params.node_id) search.set("node_id", params.node_id);
+  if (params.status) search.set("status", params.status);
+  const qs = search.toString();
+  return qs ? `?${qs}` : "";
+}
+
+export async function listTraces(params: TraceQuery = {}): Promise<TraceListResponse> {
+  return (await request(`/api/traces${traceQueryString(params)}`, {}, "admin")).json();
+}
+
+export async function listSlowTraces(limit = 20): Promise<TraceListResponse> {
+  const qs = new URLSearchParams({ limit: String(limit) });
+  return (await request(`/api/traces/slow?${qs.toString()}`, {}, "admin")).json();
+}
+
+export async function getTrace(traceId: string): Promise<{ trace_id: string; spans: TraceSpan[] }> {
+  return (
+    await request(`/api/traces/${encodeURIComponent(traceId)}`, {}, "admin")
+  ).json();
+}
+
+export type AssimilateState = "idle" | "draining" | "launching_rpc" | "active" | "releasing";
+
+export interface AssimilateWorkerStatus {
+  node_id: string;
+  name: string;
+  rpc_addr: string | null;
+  launched: boolean;
+  error: string | null;
+}
+
+export interface AssimilateStatus {
+  state: AssimilateState;
+  model: string | null;
+  coordinator_node_id: string | null;
+  pooled_vram_bytes: number;
+  free_vram_bytes: number;
+  started_at_ms: number | null;
+  idle_deadline_ms: number | null;
+  workers: AssimilateWorkerStatus[];
+  model_ready: boolean;
+}
+
+export interface AssimilateCheck {
+  check: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface AssimilateRefusalBody {
+  refused: true;
+  reason: string;
+  checks: AssimilateCheck[];
+}
+
+/** A pre-flight refusal. `checks` lists every gate and why it failed. */
+export class AssimilateRefusedError extends ApiError {
+  checks: AssimilateCheck[];
+  constructor(message: string, checks: AssimilateCheck[]) {
+    super(409, message, "assimilate_refused");
+    this.checks = checks;
+  }
+}
+
+export interface AssimilateRequest {
+  model: string;
+  model_path?: string | null;
+  workers: string[];
+  idle_timeout_secs?: number | null;
+}
+
+export async function assimilateStatus(): Promise<AssimilateStatus> {
+  const body = await (await request("/api/swarm/assimilate/status", {}, "admin")).json();
+  return body.status as AssimilateStatus;
+}
+
+export async function startAssimilate(req: AssimilateRequest): Promise<AssimilateStatus> {
+  const res = await fetch(`${API_BASE}/api/swarm/assimilate`, {
+    method: "POST",
+    headers: withAuth("admin", { "Content-Type": "application/json" }),
+    body: JSON.stringify(req),
+  });
+  const text = await res.text().catch(() => "");
+  let body: unknown = null;
+  try {
+    body = text ? JSON.parse(text) : null;
+  } catch {
+    body = null;
+  }
+  if (res.status === 409) {
+    const refusal = body as AssimilateRefusalBody | null;
+    throw new AssimilateRefusedError(
+      refusal?.reason ?? "Assimilation refused by pre-flight checks",
+      refusal?.checks ?? [],
+    );
+  }
+  if (!res.ok) {
+    const message =
+      (body as { error?: { message?: string } } | null)?.error?.message ??
+      text ??
+      `HTTP ${res.status}`;
+    throw new ApiError(res.status, message || `HTTP ${res.status}`);
+  }
+  return (body as { status: AssimilateStatus }).status;
+}
+
+export async function releaseAssimilate(): Promise<AssimilateStatus> {
+  const body = await (
+    await request("/api/swarm/assimilate/release", { method: "POST" }, "admin")
+  ).json();
+  return body.status as AssimilateStatus;
+}
+
+export type McpTaskState = "queued" | "running" | "completed" | "failed" | "cancelled";
+
+export interface McpTaskSnapshot {
+  task_id: string;
+  tool: string;
+  node_id: string;
+  state: McpTaskState;
+  created_at_ms: number;
+  started_at_ms: number | null;
+  finished_at_ms: number | null;
+  exit_code: number | null;
+  stdout: string;
+  stderr: string;
+  progress: number | null;
+  error: string | null;
+}
+
+export async function listMcpTasks(): Promise<McpTaskSnapshot[]> {
+  const body = await (await request("/api/mcp/tasks", {}, "admin")).json();
+  return (body.tasks ?? []) as McpTaskSnapshot[];
+}
+
+export async function getMcpTask(taskId: string): Promise<McpTaskSnapshot> {
+  return (
+    await request(`/api/mcp/tasks/${encodeURIComponent(taskId)}`, {}, "admin")
+  ).json();
+}
+
+export async function cancelMcpTask(
+  taskId: string,
+): Promise<{ cancelled: boolean; task: McpTaskSnapshot }> {
+  return (
+    await request(`/api/mcp/tasks/${encodeURIComponent(taskId)}`, { method: "DELETE" }, "admin")
+  ).json();
+}
+
+export async function runMcpTask(req: {
+  tool: string;
+  args: unknown;
+  node_id?: string | null;
+  timeout_ms?: number | null;
+}): Promise<McpTaskSnapshot> {
+  const body = await (
+    await request(
+      "/api/mcp/tasks",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(req),
+      },
+      "admin",
+    )
+  ).json();
+  return body.task as McpTaskSnapshot;
+}
+
+export async function invalidateMcpCatalog(scope?: string | null): Promise<number> {
+  const body = await (
+    await request(
+      "/api/mcp/cache/invalidate",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scope: scope ?? null }),
+      },
+      "admin",
+    )
+  ).json();
+  return Number(body.invalidated ?? 0);
 }
 
 export async function runPipelineStream(

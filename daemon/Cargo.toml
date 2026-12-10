@@ -49,6 +49,8 @@ rand = "0.8"
 
 # Hardware telemetry
 sysinfo = "0.33"
+# Optional dynamic NVML load. Absent driver library degrades to nvidia-smi/sysfs.
+libloading = "0.8"
 
 # Structured logging
 tracing = "0.1"

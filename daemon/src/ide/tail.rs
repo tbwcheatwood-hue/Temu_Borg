@@ -58,6 +58,24 @@ pub struct SwarmTailEvent {
     /// Why the winning node lost link points, e.g. `relay link,rtt 220ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_penalty: Option<String>,
+    /// W3C trace id (`00-<32 hex>-<16 hex>-01`) of the request that produced this event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+    /// Span id of the emitting stage, so the console can link event -> waterfall row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span_id: Option<String>,
+    /// True when the request hit a cross-session prefix-cache entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_cache_hit: Option<bool>,
+    /// Live mean time to first SSE delta on `(node, model)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ewma_ttft_ms: Option<f64>,
+    /// Live mean inter-token decode latency on `(node, model)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ewma_tpot_ms: Option<f64>,
+    /// Thermal/power penalty that applied to the winning node, with its reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_penalty: Option<String>,
 }
 
 pub struct SwarmTailHub {

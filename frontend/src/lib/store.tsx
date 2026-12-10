@@ -249,6 +249,15 @@ interface WorkspaceState {
   setCenterView: (v: CenterView) => void;
   nodeGridVisible: boolean;
   setNodeGridVisible: (v: boolean) => void;
+  /** W3C trace waterfall drawer: which trace to show, if any. */
+  traceDrawer: { open: boolean; traceId: string | null };
+  openTrace: (traceId: string) => void;
+  closeTrace: () => void;
+  /** Recent trace ids so the palette can reopen one without a fresh run. */
+  recentTraceIds: string[];
+  noteTrace: (traceId: string) => void;
+  assimilateOpen: boolean;
+  setAssimilateOpen: (v: boolean) => void;
 }
 
 const Context = createContext<WorkspaceState | null>(null);
@@ -371,6 +380,32 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const clearChatAttachment = useCallback(() => setPendingChatAttachment(null), []);
   const [centerView, setCenterView] = useState<CenterView>("editor");
   const [nodeGridVisible, setNodeGridVisible] = useState(true);
+  const [traceDrawer, setTraceDrawer] = useState<{ open: boolean; traceId: string | null }>({
+    open: false,
+    traceId: null,
+  });
+  const [recentTraceIds, setRecentTraceIds] = useState<string[]>([]);
+  const [assimilateOpen, setAssimilateOpen] = useState(false);
+
+  const noteTrace = useCallback((traceId: string) => {
+    const clean = traceId.trim();
+    if (!clean) return;
+    setRecentTraceIds((prev) => [clean, ...prev.filter((id) => id !== clean)].slice(0, 20));
+  }, []);
+
+  const openTrace = useCallback(
+    (traceId: string) => {
+      const clean = traceId.trim();
+      if (!clean) return;
+      noteTrace(clean);
+      setTraceDrawer({ open: true, traceId: clean });
+    },
+    [noteTrace],
+  );
+
+  const closeTrace = useCallback(() => {
+    setTraceDrawer((prev) => ({ ...prev, open: false }));
+  }, []);
   const [pendingEditorJump, setPendingEditorJump] = useState<PendingEditorJump | null>(null);
   const [pendingAssistantDraft, setPendingAssistantDraft] = useState<AssistantDraftDispatch | null>(null);
 
@@ -912,6 +947,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setCenterView,
       nodeGridVisible,
       setNodeGridVisible,
+      traceDrawer,
+      openTrace,
+      closeTrace,
+      recentTraceIds,
+      noteTrace,
+      assimilateOpen,
+      setAssimilateOpen,
     }),
     [
       openFiles,
@@ -987,6 +1029,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       pendingChatAttachment,
       centerView,
       nodeGridVisible,
+      traceDrawer,
+      openTrace,
+      closeTrace,
+      recentTraceIds,
+      noteTrace,
+      assimilateOpen,
     ],
   );
 

@@ -1,13 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useCommandPalette, useWorkspace } from "../lib/store";
 import {
+  assimilateStatus,
   discoverTailscalePeers,
   getAdminKey,
   listNodes,
+  listSlowTraces,
+  releaseAssimilate,
   testMultiNodeFanout,
   toggleNodeDrain,
   updateNodeSettings,
+  type AssimilateStatus,
   type NodeInfo,
+  type TraceSummary,
 } from "../lib/api";
 
 interface PaletteItem {
@@ -65,12 +70,17 @@ export function CommandPalette() {
     centerView,
     setCenterView,
     pushToast,
+    openTrace,
+    recentTraceIds,
+    setAssimilateOpen,
   } = useWorkspace();
   const { commandPaletteOpen, setCommandPaletteOpen } = useCommandPalette();
 
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [nodes, setNodes] = useState<NodeInfo[]>([]);
+  const [slowTraces, setSlowTraces] = useState<TraceSummary[]>([]);
+  const [assimilateState, setAssimilateState] = useState<AssimilateStatus["state"]>("idle");
   const [runningAction, setRunningAction] = useState(false);
 
   const modalRef = useRef<HTMLDivElement>(null);
@@ -87,6 +97,12 @@ export function CommandPalette() {
       void listNodes()
         .then((list) => setNodes(list))
         .catch(() => setNodes([]));
+      void listSlowTraces(10)
+        .then((res) => setSlowTraces(res.traces))
+        .catch(() => setSlowTraces([]));
+      void assimilateStatus()
+        .then((s) => setAssimilateState(s.state))
+        .catch(() => setAssimilateState("idle"));
     }
     const raf = requestAnimationFrame(() => inputRef.current?.focus());
     return () => {
@@ -167,6 +183,33 @@ export function CommandPalette() {
         run: () => {
           requestPipelineLaunch({});
         },
+      },
+      {
+        id: "trace:open-last",
+        category: "Trace",
+        label: "Open Trace Waterfall",
+        hint: recentTraceIds[0] ? recentTraceIds[0].slice(0, 12) : "no trace yet",
+        keywords: "trace waterfall span gantt latency timing",
+        run: () => {
+          const id = recentTraceIds[0];
+          if (!id) {
+            pushToast({
+              tone: "info",
+              title: "No trace yet",
+              detail: "Run a chat turn or a pipeline first.",
+            });
+            return;
+          }
+          openTrace(id);
+        },
+      },
+      {
+        id: "assimilate:open",
+        category: "Swarm",
+        label: "Assimilate Cluster…",
+        hint: "llama.cpp RPC",
+        keywords: "assimilate rpc cluster pooled vram borg pool workers",
+        run: () => setAssimilateOpen(true),
       },
       {
         id: "terminal:open-tail",
@@ -299,6 +342,32 @@ export function CommandPalette() {
       });
     }
 
+    if (assimilateState === "active") {
+      list.push({
+        id: "assimilate:release",
+        category: "Swarm",
+        label: "Release RPC Cluster",
+        hint: "worker rpc-servers + llama-server",
+        keywords: "release stop teardown rpc cluster assimilate",
+        run: async () => {
+          const next = await releaseAssimilate();
+          setAssimilateState(next.state);
+          pushToast({ tone: "info", title: "RPC cluster released" });
+        },
+      });
+    }
+
+    for (const trace of slowTraces) {
+      list.push({
+        id: `trace-slow:${trace.trace_id}`,
+        category: "Trace",
+        label: `Open Slow Trace: ${trace.root_name || trace.trace_id.slice(0, 8)}`,
+        hint: `${trace.trace_id.slice(0, 12)} · ${trace.duration_ms}ms · ${trace.span_count} spans`,
+        keywords: `trace slow latency ${trace.trace_id} ${trace.root_name}`,
+        run: () => openTrace(trace.trace_id),
+      });
+    }
+
     const seenPaths = new Set<string>();
     for (const f of openFiles) {
       seenPaths.add(f.path);
@@ -326,6 +395,11 @@ export function CommandPalette() {
     return list;
   }, [
     nodes,
+    slowTraces,
+    assimilateState,
+    recentTraceIds,
+    openTrace,
+    setAssimilateOpen,
     openFiles,
     workspaceFiles,
     terminalTabsSnapshot,

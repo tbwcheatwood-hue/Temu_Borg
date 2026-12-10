@@ -31,6 +31,185 @@ pub struct Config {
     /// inference/data plane; gated by the admin key like the operator API.
     #[serde(default)]
     pub ide: IdeConfig,
+    /// Cross-session prefix-hash KV routing and live TTFT/TPOT feedback.
+    #[serde(default)]
+    pub prefix_cache: PrefixCacheConfig,
+    /// W3C trace waterfall persistence.
+    #[serde(default)]
+    pub traces: TraceConfig,
+    /// Thermal and power aware routing penalties.
+    #[serde(default)]
+    pub thermal: ThermalRoutingConfig,
+    /// On-demand `llama.cpp` RPC assimilation.
+    #[serde(default)]
+    pub assimilate: AssimilateConfig,
+}
+
+fn cfg_true() -> bool {
+    true
+}
+
+/// Cross-session prefix-cache routing (deterministic prompt-head hash -> node).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrefixCacheConfig {
+    #[serde(default = "cfg_true")]
+    pub enabled: bool,
+    #[serde(default = "cfg_prefix_entries")]
+    pub max_entries: usize,
+    /// Bytes of the canonical request head that are hashed.
+    #[serde(default = "cfg_prefix_bytes")]
+    pub prefix_bytes: usize,
+    /// Score points added to a node that already holds this KV prefix.
+    #[serde(default = "cfg_prefix_boost")]
+    pub affinity_boost: f64,
+    #[serde(default = "cfg_prefix_ttl")]
+    pub ttl_secs: u64,
+    /// EWMA weight for TTFT/TPOT samples (`0 < alpha <= 1`).
+    #[serde(default = "cfg_ewma_alpha")]
+    pub ewma_alpha: f64,
+}
+
+fn cfg_prefix_entries() -> usize {
+    4096
+}
+fn cfg_prefix_bytes() -> usize {
+    2048
+}
+fn cfg_prefix_boost() -> f64 {
+    12.0
+}
+fn cfg_prefix_ttl() -> u64 {
+    1800
+}
+fn cfg_ewma_alpha() -> f64 {
+    0.3
+}
+
+impl Default for PrefixCacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_entries: cfg_prefix_entries(),
+            prefix_bytes: cfg_prefix_bytes(),
+            affinity_boost: cfg_prefix_boost(),
+            ttl_secs: cfg_prefix_ttl(),
+            ewma_alpha: cfg_ewma_alpha(),
+        }
+    }
+}
+
+/// W3C trace waterfall store bounds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraceConfig {
+    #[serde(default = "cfg_true")]
+    pub enabled: bool,
+    /// Oldest traces are pruned once this many exist.
+    #[serde(default = "cfg_max_traces")]
+    pub max_traces: usize,
+    #[serde(default = "cfg_trace_ttl_hours")]
+    pub ttl_hours: u64,
+}
+
+fn cfg_max_traces() -> usize {
+    1000
+}
+fn cfg_trace_ttl_hours() -> u64 {
+    24
+}
+
+impl Default for TraceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_traces: cfg_max_traces(),
+            ttl_hours: cfg_trace_ttl_hours(),
+        }
+    }
+}
+
+/// Thermal/power router weighting.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThermalRoutingConfig {
+    #[serde(default = "cfg_true")]
+    pub enabled: bool,
+    /// Points removed from a GPU that reports an active throttle.
+    #[serde(default = "cfg_thermal_penalty")]
+    pub throttle_penalty: f64,
+    /// Points removed from a card that is pinned at its power limit.
+    #[serde(default = "cfg_power_penalty")]
+    pub power_cap_penalty: f64,
+    /// Temperature where the soft penalty starts to grow.
+    #[serde(default = "cfg_hot_c")]
+    pub hot_temperature_c: f32,
+    #[serde(default = "cfg_hot_slope")]
+    pub hot_penalty_per_degree: f64,
+}
+
+fn cfg_thermal_penalty() -> f64 {
+    40.0
+}
+fn cfg_power_penalty() -> f64 {
+    15.0
+}
+fn cfg_hot_c() -> f32 {
+    85.0
+}
+fn cfg_hot_slope() -> f64 {
+    1.5
+}
+
+impl Default for ThermalRoutingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            throttle_penalty: cfg_thermal_penalty(),
+            power_cap_penalty: cfg_power_penalty(),
+            hot_temperature_c: cfg_hot_c(),
+            hot_penalty_per_degree: cfg_hot_slope(),
+        }
+    }
+}
+
+/// On-demand `llama.cpp` RPC assimilation (Borg mode).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssimilateConfig {
+    #[serde(default = "cfg_true")]
+    pub enabled: bool,
+    /// Release the cluster after this long with no in-flight request.
+    #[serde(default = "cfg_assimilate_idle")]
+    pub idle_timeout_secs: u64,
+    /// First `rpc-server` port on a worker; consecutive workers step up by one.
+    #[serde(default = "cfg_assimilate_rpc_port")]
+    pub rpc_port: u16,
+    #[serde(default = "cfg_assimilate_launch_grace")]
+    pub launch_grace_secs: u64,
+    #[serde(default = "cfg_assimilate_release_grace")]
+    pub release_grace_secs: u64,
+}
+
+fn cfg_assimilate_idle() -> u64 {
+    900
+}
+fn cfg_assimilate_rpc_port() -> u16 {
+    50052
+}
+fn cfg_assimilate_launch_grace() -> u64 {
+    60
+}
+fn cfg_assimilate_release_grace() -> u64 {
+    10
+}
+
+impl Default for AssimilateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            idle_timeout_secs: cfg_assimilate_idle(),
+            rpc_port: cfg_assimilate_rpc_port(),
+            launch_grace_secs: cfg_assimilate_launch_grace(),
+            release_grace_secs: cfg_assimilate_release_grace(),
+        }
+    }
 }
 
 /// Sandboxed tools, assisted tool calling, and MCP servers.
@@ -82,6 +261,26 @@ pub struct ToolsConfig {
     pub openai_base: Option<String>,
     #[serde(default)]
     pub mcp: Vec<McpServerConfig>,
+    /// Fallback `ttlMs` for a cached MCP `tools/list` catalog that does not
+    /// advertise its own cache hints.
+    #[serde(default = "default_catalog_ttl_secs")]
+    pub catalog_ttl_secs: u64,
+    /// Hard ceiling for one daemon-managed async MCP task.
+    #[serde(default = "default_async_task_timeout")]
+    pub async_task_timeout_secs: u64,
+    /// Async tasks kept in memory before the oldest finished one is evicted.
+    #[serde(default = "default_max_async_tasks")]
+    pub max_async_tasks: usize,
+}
+
+fn default_catalog_ttl_secs() -> u64 {
+    300
+}
+fn default_async_task_timeout() -> u64 {
+    900
+}
+fn default_max_async_tasks() -> usize {
+    32
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -178,6 +377,9 @@ impl Default for ToolsConfig {
             ollama_base: default_ollama_base(),
             openai_base: None,
             mcp: Vec::new(),
+            catalog_ttl_secs: default_catalog_ttl_secs(),
+            async_task_timeout_secs: default_async_task_timeout(),
+            max_async_tasks: default_max_async_tasks(),
         }
     }
 }
@@ -826,6 +1028,10 @@ impl Default for Config {
             tools: ToolsConfig::default(),
             orchestrator: OrchestratorConfig::default(),
             ide: IdeConfig::default(),
+            prefix_cache: PrefixCacheConfig::default(),
+            traces: TraceConfig::default(),
+            thermal: ThermalRoutingConfig::default(),
+            assimilate: AssimilateConfig::default(),
         }
     }
 }

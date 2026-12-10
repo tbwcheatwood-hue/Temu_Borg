@@ -4,6 +4,7 @@ pub mod agent;
 pub mod gateway;
 pub mod limit;
 pub mod orchestrate;
+pub mod prefix_cache;
 pub mod preflight;
 pub mod routing;
 pub mod streaming;

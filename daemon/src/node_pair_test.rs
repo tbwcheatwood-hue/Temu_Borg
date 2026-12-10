@@ -135,7 +135,42 @@ async fn serve_node(
         Arc::clone(&node_client),
         Arc::clone(&mcp_router),
     ));
+    let prefix_cache = Arc::new(crate::data::prefix_cache::PrefixCache::new(
+        16,
+        Duration::from_secs(60),
+    ));
+    let latency = Arc::new(crate::data::prefix_cache::LatencyTracker::new(0.3));
+    let trace_store = Arc::new(crate::trace::TraceStore::new(
+        Arc::new(
+            crate::store::Store::open(&data_dir.join("test-traces.db"))
+                .expect("opening test trace store"),
+        ),
+        &crate::config::TraceConfig::default(),
+    ));
+    let catalog = Arc::new(crate::mcp::catalog::CatalogCache::new(Duration::from_secs(
+        60,
+    )));
+    let test_tasks = Arc::new(crate::mcp::tasks::TaskRegistry::new(
+        8,
+        Duration::from_secs(30),
+    ));
+    let assimilate = crate::control::assimilate::AssimilateManager::new(
+        Arc::clone(&swarm),
+        LlamaBins {
+            server: None,
+            rpc: None,
+        },
+        crate::config::AssimilateConfig::default(),
+        crate::config::LlamaConfig::default(),
+        mcp_router.tail_hub(),
+    );
     let state = crate::data::GatewayState {
+        prefix_cache,
+        latency,
+        traces: trace_store,
+        catalog,
+        mcp_tasks: test_tasks,
+        assimilate,
         router,
         proxy,
         node_client,

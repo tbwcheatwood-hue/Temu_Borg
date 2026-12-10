@@ -1,12 +1,16 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  assimilateStatus,
   getAdminKey,
   listNodes,
+  releaseAssimilate,
   requestNodeTriage,
   streamSwarmTail,
   testNodeInference,
   toggleNodeDrain,
   updateNodeSettings,
+  type AssimilateStatus,
+  type NodeGpu,
   type NodeInfo,
   type NodeProbeResult,
   type SwarmTailEvent,
@@ -22,6 +26,8 @@ import {
   evaluateQuadPoint,
   findCoordinatorId,
   formatNicRate,
+  formatWatts,
+  latencyBadge,
   isFinitePos,
   isLocalNicBottleneck,
   loadNodePositions,
@@ -29,6 +35,9 @@ import {
   mapTailEventToPulse,
   nicLoadLevel,
   nicTooltip,
+  pooledVramLabel,
+  thermalBadgeLabel,
+  thermalBadgeLevel,
   NODE_CARD_HEIGHT,
   NODE_CARD_WIDTH,
   pruneExpiredPulses,
@@ -44,6 +53,22 @@ import {
 import { TactileSwitch } from "./TactileSwitch";
 
 const THRASH_GUARD_MB = 1536;
+
+/// The card reports the hottest card: a throttle flag on any GPU costs the node points.
+function hottestGpu(gpus: NodeGpu[] | undefined): NodeGpu | undefined {
+  if (!gpus || gpus.length === 0) return undefined;
+  return gpus.reduce((best, gpu) => {
+    if (gpu.thermally_throttled && !best.thermally_throttled) return gpu;
+    if (best.thermally_throttled && !gpu.thermally_throttled) return best;
+    return (gpu.temperature_c ?? -1) > (best.temperature_c ?? -1) ? gpu : best;
+  });
+}
+
+function thermalPillClass(level: ReturnType<typeof thermalBadgeLevel>): string {
+  if (level === "throttled") return "border-destructive/60 text-destructive";
+  if (level === "hot") return "border-warning/60 text-warning";
+  return "border-success/50 text-success";
+}
 const VRAM_SEGMENTS = 20;
 const HOP_TICKER_LIMIT = 10;
 
@@ -365,6 +390,11 @@ const TopologyNodeCard = memo(function TopologyNodeCard({
   const pinnedModels = node.pinned_models ?? [];
   const tsIp = node.tailscale_ip || node.tailscale_ips?.[0] || node.address;
   const osLabel = (node.os || "linux").toLowerCase();
+  const thermalGpu = hottestGpu(node.gpus);
+  const thermalLevel = thermalBadgeLevel(thermalGpu);
+  const thermalText = thermalBadgeLabel(thermalGpu);
+  const watts = formatWatts(thermalGpu);
+  const latency = latencyBadge(node.ewma_ttft_ms, node.ewma_tpot_ms);
 
   return (
     <div
@@ -483,6 +513,30 @@ const TopologyNodeCard = memo(function TopologyNodeCard({
         )}
       </div>
 
+      {/* Thermal / power: a driver throttle flag is a measurement, never a guess */}
+      {(thermalGpu || latency) && (
+        <div className="mt-1.5 flex items-center justify-between gap-1 text-[10px] metric-num">
+          <span className="inline-flex items-center gap-1 min-w-0">
+            <span className="uppercase tracking-wider text-muted shrink-0">GPU</span>
+            {thermalGpu && (
+              <>
+                <span
+                  className={`pill px-1 py-0 text-[9px] shrink-0 ${thermalPillClass(thermalLevel)}`}
+                  title={
+                    (thermalGpu.throttle_reasons ?? []).join(", ") ||
+                    (thermalGpu.thermal_source ? `source ${thermalGpu.thermal_source}` : "no throttle reported")
+                  }
+                >
+                  {thermalText}
+                </span>
+                <span className="text-muted truncate">{watts}</span>
+              </>
+            )}
+          </span>
+          {latency && <span className="shrink-0 text-muted truncate">{latency}</span>}
+        </div>
+      )}
+
       {/* NIC saturation: local LAN load, separate from the WireGuard path */}
       {node.nic && (
         <div className={`mt-1.5 ${relayPath ? "opacity-60" : ""}`}>
@@ -537,10 +591,12 @@ const TrafficLegendAndTicker = memo(function TrafficLegendAndTicker({
   filter,
   setFilter,
   hops,
+  onOpenTrace,
 }: {
   filter: TrafficFilter;
   setFilter: (f: TrafficFilter) => void;
   hops: TopologyPulse[];
+  onOpenTrace: (traceId: string) => void;
 }) {
   return (
     <div className="absolute bottom-3 left-3 z-20 w-80 max-w-[calc(100%-1.5rem)] rounded-lg border border-border bg-panel/92 backdrop-blur p-2.5 shadow-xl text-[11px]">
@@ -587,28 +643,37 @@ const TrafficLegendAndTicker = memo(function TrafficLegendAndTicker({
             Listening on /api/swarm/tail for real cross-node hops...
           </li>
         ) : (
-          hops.map((hop) => (
-            <li
-              key={hop.id}
-              className="flex items-center justify-between gap-2 text-[10px] metric-num"
-            >
-              <span className="inline-flex items-center gap-1.5 min-w-0">
-                <span
-                  className="px-1 rounded text-[9px] font-semibold shrink-0"
-                  style={{
-                    color: colorVarForTraffic(hop.trafficType, hop.approvalRequired),
-                    background: "rgb(var(--recessed-rgb))",
+                      hops.map((hop) => (
+              <li key={hop.id}>
+                <button
+                  type="button"
+                  disabled={!hop.traceId}
+                  onClick={() => {
+                    if (hop.traceId) onOpenTrace(hop.traceId);
                   }}
+                  title={hop.traceId ? "Open the trace waterfall for this hop" : "This hop has no trace id"}
+                  className={`w-full flex items-center justify-between gap-2 text-[10px] metric-num text-left rounded px-1 py-0.5 ${
+                    hop.traceId ? "hover:bg-elevated/70 hover:text-accent" : "cursor-default"
+                  }`}
                 >
-                  {trafficShortBadge(hop.trafficType)}
-                </span>
-                <span className="truncate text-foreground">{hop.label}</span>
-              </span>
-              <span className="text-muted shrink-0">
-                {hop.latencyMs != null ? `${Math.round(hop.latencyMs)}ms` : hop.status}
-              </span>
-            </li>
-          ))
+                  <span className="inline-flex items-center gap-1.5 min-w-0">
+                    <span
+                      className="px-1 rounded text-[9px] font-semibold shrink-0"
+                      style={{
+                        color: colorVarForTraffic(hop.trafficType, hop.approvalRequired),
+                        background: "rgb(var(--recessed-rgb))",
+                      }}
+                    >
+                      {trafficShortBadge(hop.trafficType)}
+                    </span>
+                    <span className="truncate text-foreground">{hop.label}</span>
+                  </span>
+                  <span className="text-muted shrink-0">
+                    {hop.latencyMs != null ? `${Math.round(hop.latencyMs)}ms` : hop.status}
+                  </span>
+                </button>
+              </li>
+            ))
         )}
       </ul>
     </div>
@@ -624,7 +689,7 @@ const NodeInspectorPopover = memo(function NodeInspectorPopover({
   onClose: () => void;
   onRefreshNodes: () => void;
 }) {
-  const { dispatchTerminalAction, setTerminalCollapsed, pushToast } = useWorkspace();
+  const { dispatchTerminalAction, setTerminalCollapsed, setAssimilateOpen, pushToast } = useWorkspace();
   const [drainBusy, setDrainBusy] = useState(false);
   const [lockBusy, setLockBusy] = useState(false);
   const [probing, setProbing] = useState(false);
@@ -636,6 +701,8 @@ const NodeInspectorPopover = memo(function NodeInspectorPopover({
 
   const label = node.hostname || node.name;
   const mcpTools = node.mcp_tools ?? [];
+  const gpus = node.gpus ?? [];
+  const inspectorLatency = latencyBadge(node.ewma_ttft_ms, node.ewma_tpot_ms);
 
   const handleDrain = async () => {
     setDrainBusy(true);
@@ -801,6 +868,46 @@ const NodeInspectorPopover = memo(function NodeInspectorPopover({
         >
           {probing ? "Testing..." : "Test Inference"}
         </button>
+        <button
+          type="button"
+          onClick={() => setAssimilateOpen(true)}
+          className="btn col-span-2 px-2 py-1 text-[11px]"
+          title="Pool this node's VRAM with peers over llama.cpp RPC"
+        >
+          Assimilate
+        </button>
+      </div>
+
+      <div className="mt-2.5 rounded border border-border/70 bg-recessed/70 p-2 text-[10px]">
+        <div className="flex items-center justify-between gap-2">
+          <span className="uppercase tracking-wider text-muted">Thermal / power</span>
+          {inspectorLatency && (
+            <span className="text-muted metric-num shrink-0">{inspectorLatency}</span>
+          )}
+        </div>
+        {gpus.length === 0 ? (
+          <p className="mt-1 text-muted">No GPU telemetry reported.</p>
+        ) : (
+          <ul className="mt-1 space-y-1">
+            {gpus.map((gpu) => {
+              const level = thermalBadgeLevel(gpu);
+              return (
+                <li key={gpu.index} className="flex items-center justify-between gap-2 metric-num">
+                  <span className="truncate text-foreground">
+                    GPU {gpu.index}
+                    {gpu.name ? ` · ${gpu.name}` : ""}
+                  </span>
+                  <span className="shrink-0 inline-flex items-center gap-1">
+                    <span className={`pill px-1 py-0 text-[9px] ${thermalPillClass(level)}`}>
+                      {thermalBadgeLabel(gpu)}
+                    </span>
+                    <span className="text-muted">{formatWatts(gpu)}</span>
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </div>
 
       {probeResult && (
@@ -915,7 +1022,7 @@ const NodeInspectorPopover = memo(function NodeInspectorPopover({
 });
 
 export function SwarmTopologyView() {
-  const { nodesRefreshToken, triggerNodesRefresh, pushToast } = useWorkspace();
+  const { nodesRefreshToken, triggerNodesRefresh, pushToast, openTrace } = useWorkspace();
   const { commandPaletteOpen } = useCommandPalette();
 
   const [nodes, setNodes] = useState<NodeInfo[]>([]);
@@ -930,6 +1037,7 @@ export function SwarmTopologyView() {
   const [hopTicker, setHopTicker] = useState<TopologyPulse[]>([]);
   const [filter, setFilter] = useState<TrafficFilter>("all");
   const [legendOpen, setLegendOpen] = useState(true);
+  const [assimilate, setAssimilate] = useState<AssimilateStatus | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const nodesRef = useRef<NodeInfo[]>([]);
@@ -975,6 +1083,44 @@ export function SwarmTopologyView() {
     const timer = window.setInterval(() => void fetchNodes(), 1500);
     return () => window.clearInterval(timer);
   }, [fetchNodes, nodesRefreshToken]);
+
+  // Active RPC cluster: poll the real endpoint, never cache a stale "active".
+  useEffect(() => {
+    if (!getAdminKey()) {
+      setAssimilate(null);
+      return;
+    }
+    let active = true;
+    const poll = async () => {
+      try {
+        const next = await assimilateStatus();
+        if (active) setAssimilate(next);
+      } catch {
+        if (active) setAssimilate(null);
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 5000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [nodesRefreshToken]);
+
+  const handleReleaseCluster = useCallback(async () => {
+    try {
+      const next = await releaseAssimilate();
+      setAssimilate(next);
+      pushToast({ tone: "info", title: "RPC cluster released" });
+      triggerNodesRefresh();
+    } catch (e) {
+      pushToast({
+        tone: "danger",
+        title: "Release failed",
+        detail: e instanceof Error ? e.message : String(e),
+      });
+    }
+  }, [pushToast, triggerNodesRefresh]);
 
   // Fill in missing positions for newly discovered nodes using radial layout
   useEffect(() => {
@@ -1310,6 +1456,29 @@ export function SwarmTopologyView() {
         />
       </div>
 
+      {/* Active RPC cluster indicator: pooled VRAM, participants, one-click release */}
+      {assimilate && assimilate.state !== "idle" && (
+        <div className="absolute top-3 right-3 z-20 flex flex-wrap items-center gap-2 rounded-lg border border-success/50 bg-panel/95 backdrop-blur px-2.5 py-1.5 shadow-lg text-[11px]">
+          <span className="led-dot led-dot-success shrink-0" />
+          <span className="font-semibold text-foreground">RPC {assimilate.state}</span>
+          <span className="pill px-1.5 py-0 text-[10px] metric-num text-muted truncate max-w-[10rem]">
+            {assimilate.model ?? "—"}
+          </span>
+          <span className="text-muted metric-num">
+            pooled {pooledVramLabel(assimilate.pooled_vram_bytes)}
+          </span>
+          <span className="text-muted metric-num">{assimilate.workers.length} worker(s)</span>
+          <button
+            type="button"
+            onClick={() => void handleReleaseCluster()}
+            className="btn px-1.5 py-0.5 text-[10px] border-destructive/60 text-destructive"
+            title="Stop rpc-server and llama-server, then un-drain the workers"
+          >
+            Release Cluster
+          </button>
+        </div>
+      )}
+
       {loading && nodes.length === 0 ? (
         <div className="w-full h-full flex items-center justify-center text-xs text-muted">
           Loading swarm nodes...
@@ -1380,6 +1549,7 @@ export function SwarmTopologyView() {
           filter={filter}
           setFilter={setFilter}
           hops={visibleHops}
+          onOpenTrace={openTrace}
         />
       )}
 

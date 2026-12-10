@@ -43,6 +43,9 @@ pub struct RouteOptions {
     pub allow_cold_wait: bool,
     /// Streaming chat: relayed and jittery peers cost more link points.
     pub interactive: bool,
+    /// Cross-session prefix hash of the request head. A matching entry boosts
+    /// the node that already holds that KV prefix, below explicit pins.
+    pub prefix_hash: Option<u64>,
 }
 
 impl Default for RouteOptions {
@@ -56,6 +59,7 @@ impl Default for RouteOptions {
             exclude_nodes: Vec::new(),
             allow_cold_wait: true,
             interactive: false,
+            prefix_hash: None,
         }
     }
 }
@@ -84,6 +88,8 @@ pub struct RouteTarget {
     pub warm: bool,
     /// Link-quality penalty that applied to the winner, with its reason.
     pub link_penalty: Option<String>,
+    /// True when a cross-session prefix hash, not a client pin, chose this node.
+    pub prefix_cache_hit: bool,
 }
 
 /// A scored candidate plus the link penalty its route carries.
@@ -92,12 +98,18 @@ struct CandidateSlot {
     score: NodeScore,
     cand: NodeCandidate,
     penalty: LinkPenalty,
+    /// Boost when this node already holds the request's KV prefix.
+    prefix_boost: f64,
+    /// Points removed for an active thermal/power throttle.
+    thermal_penalty: f64,
+    /// Why the thermal penalty applied, when it did.
+    thermal_reason: Option<String>,
 }
 
 impl CandidateSlot {
-    /// Scheduler score after link-quality weighting.
+    /// Scheduler score after link, prefix-cache and thermal weighting.
     fn effective(&self) -> f64 {
-        self.score.score - self.penalty.penalty
+        self.score.score - self.penalty.penalty + self.prefix_boost - self.thermal_penalty
     }
 }
 
@@ -124,15 +136,39 @@ pub struct Router {
     scheduling: Arc<SchedulingEngine>,
     mode: RwLock<RoutingMode>,
     affinity: RwLock<HashMap<String, AffinityEntry>>,
+    /// Cross-session prefix cache. Absent until the daemon attaches one.
+    prefix_cache: RwLock<Option<Arc<crate::data::prefix_cache::PrefixCache>>>,
 }
 
 impl Router {
+    /// Attach the cross-session prefix cache. Without it, routing is unchanged.
+    pub fn set_prefix_cache(&self, cache: Arc<crate::data::prefix_cache::PrefixCache>) {
+        *self.prefix_cache.write().unwrap() = Some(cache);
+    }
+
+    /// Thermal/power penalty for one node, from its last hardware snapshot.
+    fn thermal_penalty(&self, node_id: &NodeId) -> (f64, Option<String>) {
+        let cfg = self.swarm.config().thermal.clone();
+        if !cfg.enabled {
+            return (0.0, None);
+        }
+        let Some(info) = self.swarm.node_info(node_id) else {
+            return (0.0, None);
+        };
+        let Some(hw) = info.hardware.as_ref() else {
+            return (0.0, None);
+        };
+        let penalty = crate::hardware::thermal::thermal_penalty(&hw.gpus, &cfg);
+        (penalty.penalty, penalty.reason)
+    }
+
     pub fn new(swarm: Arc<SwarmControl>, scheduling: Arc<SchedulingEngine>) -> Self {
         Self {
             swarm,
             scheduling,
             mode: RwLock::new(RoutingMode::ModelAffinity),
             affinity: RwLock::new(HashMap::new()),
+            prefix_cache: RwLock::new(None),
         }
     }
 
@@ -336,6 +372,7 @@ impl Router {
                     opts.pref,
                     true,
                     pinned_cand.model_loaded,
+                    false,
                     penalty.reason.clone(),
                 ) {
                     return Ok(Some((target, acquired.1)));
@@ -366,10 +403,31 @@ impl Router {
             // Link-quality weighting: a relayed or jittery peer loses points
             // against a direct one, but a warm node still beats a cold node.
             let penalty = self.link_penalty(&cand.node_id, opts.interactive);
+            // Prefix-cache affinity: below an explicit client pin (handled
+            // above) and above cold/unmatched peers. Expired entries miss.
+            let prefix_boost = if let Some(hash) = opts.prefix_hash {
+                let cfg = self.swarm.config().prefix_cache.clone();
+                let cache = self.prefix_cache.read().unwrap();
+                match cache.as_ref() {
+                    Some(cache) if cfg.enabled => match cache.lookup(hash) {
+                        Some(hit) if hit.node_id == cand.node_id && hit.model == model => {
+                            cfg.affinity_boost
+                        }
+                        _ => 0.0,
+                    },
+                    _ => 0.0,
+                }
+            } else {
+                0.0
+            };
+            let (thermal_penalty, thermal_reason) = self.thermal_penalty(&cand.node_id);
             let slot = CandidateSlot {
                 score,
                 cand,
                 penalty,
+                prefix_boost,
+                thermal_penalty,
+                thermal_reason,
             };
             if slot.cand.model_loaded {
                 if !opts.heavy_context || floor_ok {
@@ -446,6 +504,9 @@ impl Router {
             score,
             cand,
             penalty,
+            prefix_boost,
+            thermal_penalty,
+            thermal_reason,
         } = slot;
 
         if let Some(ref aff_key) = opts.affinity_key {
@@ -456,6 +517,13 @@ impl Router {
         if let Some(ref why) = penalty.reason {
             reason.push_str(&format!("; link penalty {why} (-{:.1})", penalty.penalty));
         }
+        if prefix_boost > 0.0 {
+            reason.push_str(&format!("; prefix cache hit (+{prefix_boost:.1})"));
+        }
+        if thermal_penalty > 0.0 {
+            let why = thermal_reason.as_deref().unwrap_or("thermal throttle");
+            reason.push_str(&format!("; thermal penalty {why} (-{thermal_penalty:.1})"));
+        }
         let target = self.build_route_target(
             &cand,
             model,
@@ -465,6 +533,7 @@ impl Router {
             opts.pref,
             false,
             cand.model_loaded,
+            prefix_boost > 0.0,
             penalty.reason.clone(),
         );
         Ok(target.map(|t| (t, guard)))
@@ -516,6 +585,7 @@ impl Router {
         pref: RoutePreference,
         affinity_hit: bool,
         warm: bool,
+        prefix_cache_hit: bool,
         link_penalty: Option<String>,
     ) -> Option<RouteTarget> {
         let info = self.swarm.node_info(&cand.node_id)?;
@@ -545,6 +615,7 @@ impl Router {
                 via_gateway: false,
                 affinity_hit,
                 warm,
+                prefix_cache_hit,
                 link_penalty: link_penalty.clone(),
             });
         }
@@ -611,6 +682,7 @@ impl Router {
             via_gateway: proxy_via_gateway,
             affinity_hit,
             warm,
+            prefix_cache_hit,
             link_penalty,
         })
     }
