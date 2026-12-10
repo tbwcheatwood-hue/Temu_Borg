@@ -27,6 +27,7 @@
 - [Closed-Loop Agentic IDE](#closed-loop-agentic-ide)
 - [System Architecture & Tailscale Single-Port Mesh](#system-architecture--tailscale-single-port-mesh)
 - [VRAM Thrash Guard, Sticky KV-Cache Affinity & Node Drain](#vram-thrash-guard-sticky-kv-cache-affinity--node-drain)
+- [Smart Routing, Tailnet Identity, NIC Telemetry & Fault Triage](#smart-routing-tailnet-identity-nic-telemetry--fault-triage)
 - [Distributed MCP Tool Execution Across Nodes](#distributed-mcp-tool-execution-across-nodes)
 - [Multi-Agent Pipeline Executor](#multi-agent-pipeline-executor)
 - [Multi-Protocol LAN Discovery & Link Quality Monitoring](#multi-protocol-lan-discovery--link-quality-monitoring)
@@ -49,6 +50,9 @@
 | **Single-Port `:8080` SSE Proxy** | Binds `0.0.0.0:8080` and proxies `/v1/chat/completions` (full incremental `text/event-stream` SSE streaming) through the peer's `:8080` gateway (`proxy_via_gateway = true`) so workers never need `:1234` / `:11434` exposed directly. |
 | **VRAM Thrash Guard & RAII Tracking** | Enforces Warm-Node First priority, per-node `lock_loaded_model` & `pinned_models`, atomic VRAM floor (`15%` or `1536 MB`), `120s` reload cooldown, busy-warm `5s` queue with race-free Tokio `Notify` wakeup, and RAII `ActiveRequestGuard` slot accounting. |
 | **Sticky KV-Cache Affinity & Failover** | Pins `session_id` / `pipeline_stage_key` / `affinity_key` turns, tool-call round trips, and critique retries to the same warm worker node — breaking affinity **only** on `draining` or `degraded` status (3-failure circuit breaker). |
+| **Semantic + Link-Weighted Auto-Routing** | `"model": "auto"` scores each request (prompt tokens, code/diff density, tool count, system prompt) into `light` / `standard` / `heavy`, picks a model that can hold the prompt, then debits relayed Tailscale paths, RTT, jitter, and packet loss before the node is chosen. Explicit model ids and `swarm/<role>` aliases are unchanged. |
+| **Tailnet Identity & Read-Only Kill Switch** | Resolves `100.64.0.0/10` callers through the tailscaled LocalAPI socket (then `tailscale whois`) with a 60 s cache and `lan:<ip>` fallback, stamps the label on `/api/swarm/tail`, and offers one atomic switch (`GET/POST /api/mcp/lockdown`) that blocks every `mutating`/`restricted` MCP tool swarm-wide (`423 Locked`) while read-only tools and inference keep running. |
+| **NIC Telemetry & Fault Triage** | Each heartbeat adds `rx_bps` / `tx_bps` / link speed / saturation percent from `sysinfo` counters; the Topology rig cards show a NIC bar separate from `Relay` degradation. A 180-sample ring buffer per node feeds `POST /api/nodes/{id}/triage`, where a healthy warm peer returns a two-sentence hypothesis and one read-only diagnostic command that can be staged into that node's terminal without pressing Enter. |
 | **Distributed MCP Host & Tool Router** | Advertises local stdio/HTTP MCP servers + built-in sandboxed tools at `GET /api/mcp/tools`, routes `node::tool` or OS/role calls across nodes, validates JSON schemas, enforces allowlists/denylists, kills timed-out process groups (`30s`), and requires server-issued single-use `approval_id` grants for `mutating`/`restricted` tools. |
 | **Multi-Agent Pipeline Executor** | Executes JSON/YAML specs (`POST /api/pipelines/run`) with a Pre-Flight Capability Gate, compact `PipelineContext` scratchpad, bounded `Architect -> Coder <-> Critic` critique loops (`max_iterations = 3`), timeout-isolated parallel fan-out, and 10 live SSE events. |
 | **Vite + React Operator Console** | Dual dark palettes (**Copper-Slate** & **Lavender-Olive**), tactile switch controls, drag-resizable collapsible panes, **Zen Focus** (`Ctrl+Shift+Z`), fuzzy **Command Palette** (`Ctrl+Shift+P` / `Alt+K`), segmented **VRAM Thrash-Guard** meters (`15% / 1536 MB` floor), horizontal pipeline stepper, inline MCP approval banner, and toast stack. |
@@ -93,7 +97,8 @@ Switch the center workspace to **Topology** from the top header (or run **Open S
 - **Interactive Canvas & Auto-Layouts**: Pan, scroll-wheel zoom, **Fit to View**, **Radial Layout** (coordinator-centered hub-and-spoke), **Pipeline Layout** (role-layered columns), and free drag positioning persisted in `localStorage`.
 - **Rig Cards & Thrash-Guard Visibility**: Displays hostname, OS badge, Tailscale IP (`100.64.0.0/10`), **Coordinator** tag, live LED operational state (`online` / `draining` / `degraded`), **Model Locked** / **KV-Pinned** / `in_flight_requests` indicators, a 20-segment VRAM meter with a **15% / 1536 MB Thrash-Guard floor marker**, loaded models, role tags, and advertised MCP tool count.
 - **Tailscale Paths & Directed Traffic Pulses**: Curved Bézier links render live `rtt_ms` + `Direct` / `Relay` status and animate directional pulses driven by `/api/swarm/tail` (`inference`, `mcp_call`, `mcp_result`, `pipeline_handoff`, `critique_loop`, and red dashed `failover` flashes), filterable via **All | Inference | MCP | Pipeline** alongside a rolling 10-hop ticker.
-- **Inline Quick-Action Inspector**: Click any rig card to toggle **Drain / Pause**, toggle **Model Lock**, **Open Node Terminal**, run **Test Inference**, or inspect advertised MCP tools and permission tiers.
+- **NIC Load vs. Path Health**: Rig cards carry a compact `RX/TX` row and a 1 px saturation bar (`idle` -> `saturated`) with a tooltip (`NIC 62% of 1 Gb/s · RX 74.2 MB/s · TX 12.1 MB/s`). A `LAN busy` pill appears only when local NIC load, not a WireGuard path, is the likely bottleneck; relayed cards are dimmed with a `relay` pill.
+- **Inline Quick-Action Inspector**: Click any rig card to toggle **Drain / Pause**, toggle **Model Lock**, **Open Node Terminal**, run **Test Inference**, inspect advertised MCP tools and permission tiers, or press **Run Triage** for a peer-generated root cause and command.
 
 ---
 
@@ -164,6 +169,17 @@ Multi-node LLM swarms fail in practice when routers ping-pong cold model loads o
 4. **Atomic VRAM Floor & Swap Cooldown**: Before dispatching heavy contexts or loading cold models, the router and `VramBroker` atomically enforce free VRAM above `max(15% of total, 1536 MB)` (`vram_floor_percent = 15.0`, `vram_floor_min_mb = 1536`) and a per-node reload cooldown (`model_swap_cooldown_secs = 120`).
 5. **RAII Concurrency Tracking**: `VramBroker::acquire_request_guard` holds an `ActiveRequestGuard` whose `Drop` implementation decrements `in_flight_requests` and notifies queued waiters across early returns, timeouts, dropped client SSE streams, and panics.
 6. **Drain / Pause Mode & 3-Failure Circuit Breaker**: `POST /api/node/drain` or `POST /api/nodes/{id}/drain` immediately sets `draining = true`, rejects new local/routed dispatches (`503`), clears node affinity, and lets existing in-flight SSE streams finish cleanly. `3` consecutive probe/inference failures open the circuit breaker (`state = "degraded"`) until recovery.
+
+---
+
+## Smart Routing, Tailnet Identity, NIC Telemetry & Fault Triage
+
+- **`model: "auto"` Pre-Flight ([`preflight.rs`](daemon/src/data/preflight.rs))**: Before the router runs, the gateway scores the request (prompt tokens, fenced code/diff density, `tools` count, system prompt size) into `light` / `standard` / `heavy` and picks a registry model that can hold the prompt. Explicit ids and `swarm/<role>` aliases are untouched.
+- **Link-Weighted Node Selection ([`routing.rs`](daemon/src/data/routing.rs))**: Warm-Node First and VRAM headroom still rank first, then a node is debited for a relayed Tailscale path, RTT above 40 ms, jitter, and packet loss. A streaming request pays more than a batch request. A sticky `session_id` / `affinity_key` / `pipeline_stage_key` pin is never broken for a better link; only `draining` or a tripped breaker releases it.
+- **Tailnet `whois` Identity ([`identity_whois.rs`](daemon/src/identity_whois.rs))**: A request from `100.64.0.0/10` is resolved through the tailscaled LocalAPI Unix socket, then the `tailscale whois` CLI (all platforms), with a 60 s TTL cache. An unresolved caller falls back to `lan:<ip>`. The label is stamped on `/api/swarm/tail` inference and MCP audit events.
+- **Global Read-Only Kill Switch ([`lockdown.rs`](daemon/src/mcp/lockdown.rs))**: One atomic flag blocks every `mutating` and `restricted` MCP tool swarm-wide with `423 Locked`, on both `/api/mcp/execute` and `/api/mcp/dispatch`. `read_only` tools and all LLM inference are unaffected. The Operator Console header carries the switch in both palettes.
+- **NIC Saturation Telemetry ([`nic.rs`](daemon/src/hardware/nic.rs))**: Each heartbeat adds `rx_bps`, `tx_bps`, link speed (Linux `/sys/class/net/*/speed` when the driver reports it), and saturation percent from two `sysinfo` counter samples. A backwards counter (interface reset) reports no rate instead of a fake spike.
+- **Fault Triage ([`triage.rs`](daemon/src/control/triage.rs))**: A fixed 180-sample (about 3 minute) ring buffer per node records RTT, jitter, Tailscale path, CPU/GPU thermals, VRAM pressure, NIC load, and failure counts. On a 3-failure breaker trip, a `Direct -> Relay` flip, or an operator request, the window is sent to a healthy warm peer (never the faulted node), which returns a two-sentence hypothesis and one non-destructive OS-appropriate command. The Topology inspector shows both with **Stage in Node Terminal**, which types the command into that node's PTY without pressing Enter.
 
 ---
 
@@ -387,6 +403,16 @@ permission_tier = "read_only"           # read_only | mutating | restricted
 timeout_secs = 30
 max_output_bytes = 32768
 tool_tiers = { write_file = "mutating", edit_file = "mutating" }
+
+[[tools.mcp]]
+name = "ntopng"
+transport = "http"                      # external LAN MCP server (e.g. a Raspberry Pi)
+url = "http://192.168.1.50:3001/mcp"
+external = true                         # pinned to read_only; cannot widen permission tiers
+timeout_secs = 20
+max_output_bytes = 32768
+breaker_failures = 3                    # consecutive failures before the breaker opens
+breaker_cooldown_secs = 30
 ```
 
 Supported runtime environment overrides:
@@ -418,11 +444,14 @@ Full schema details live in [`docs/API.md`](docs/API.md).
 | **MCP Coordinator** | `/api/mcp/registry` | `GET` | admin key | Swarm-wide MCP tool registry & pending approvals |
 | **MCP Coordinator** | `/api/mcp/dispatch` | `POST` | admin key | Dispatch `node::tool` or OS/role tool call across Tailscale nodes |
 | **MCP Approvals** | `/api/mcp/approvals/{approval_id}` | `POST` | gateway or admin | Approve or deny a pending `mutating`/`restricted` MCP tool call |
+| **MCP Lockdown** | `/api/mcp/lockdown` | `GET` / `POST` | admin key | Read the swarm-wide read-only kill switch, or set `{"engaged": true}` / `{"engaged": false}` |
+| **Auto Routing** | `/v1/chat/completions` with `"model": "auto"` | `POST` | gateway / signed node | Pre-flight tier (`light` / `standard` / `heavy`) with automatic model and node selection |
+| **Fault Triage** | `/api/nodes/{id}/triage` | `POST` | admin key | Pack the node's telemetry ring and ask a healthy warm peer for a hypothesis and one diagnostic command |
 | **Node Admin** | `/api/nodes`, `/api/nodes/{add,discover-tailscale,test-fanout}` | `GET` / `POST` | admin key | List peers (`tailscale_path`, `rtt_ms`, VRAM, MCP tools), register MagicDNS/IP peers, trigger Tailscale discovery, fan-out test |
 | **Node Controls** | `/api/nodes/{id}/{trust,connect,disconnect,reconnect,endpoints,drain,settings,test-inference}` | `POST` | admin key | Trust, drain/pause, lock/pin models, edit roles/allowlists, probe inference |
 | **Diagnostics & Roles** | `/api/network/diagnostics`, `/api/roles`, `/api/scheduling` | `GET` / `POST` | admin key | Adapter/Tailscale diagnostics, role bindings, scheduling profile |
 | **Swarm Terminal** | `/api/terminal/sessions`, `/api/terminal/sessions/{id}`, `/api/terminal/ws` | `GET`/`POST`/`DELETE`/`WS` | admin key | Persistent PTY registry, spawn/kill process-group trees, reattach with 128 KB ring buffer `last_seq` replay |
-| **Swarm Traffic Tail** | `/api/swarm/tail`, `/api/swarm/tail/ws` | `GET` (SSE) / `WS` | gateway or admin | Live directed traffic stream (`source_node_id`, `target_node_id`, `traffic_type`, `model`, `tool_name`, `latency_ms`) |
+| **Swarm Traffic Tail** | `/api/swarm/tail`, `/api/swarm/tail/ws` | `GET` (SSE) / `WS` | gateway or admin | Live directed traffic stream (`source_node_id`, `target_node_id`, `traffic_type`, `model`, `tool_name`, `latency_ms`, plus `tier`, `link_penalty`, and `caller_identity` when known) |
 | **Telemetry** | `/telemetry` | `WS` | first-frame `{"api_key":...}` | Real-time GPU/CPU/VRAM, link-quality, and workflow stream |
 | **Peer Mesh** | `/api/node/{identity,probe,status,trust,models,models/load,models/unload,drain}` | `GET` / `POST` | beacon / Ed25519 sig | Identity advertising, throughput probe, signed peer lifecycle & local drain |
 
@@ -443,10 +472,10 @@ Full schema details live in [`docs/API.md`](docs/API.md).
 # Strict lint across daemon & integration tests
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run all 343 Rust tests (326 unit + 12 network_resilience + 4 qr + 1 shutdown)
+# Run all 412 Rust tests (390 unit + 17 network_resilience + 4 qr + 1 shutdown)
 cargo test --workspace
 
-# Frontend TypeScript check, unit tests (13 tests), and production Vite build
+# Frontend TypeScript check, unit tests (17 tests), and production Vite build
 cd frontend && ./node_modules/.bin/tsc --noEmit && npm test && npm run build
 ```
 
