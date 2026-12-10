@@ -147,6 +147,7 @@ export default function App() {
     centerView,
     requestExplorerSearch,
     openTrace,
+    openTraceDrawer,
     closeTrace,
     traceDrawer,
     recentTraceIds,
@@ -197,6 +198,10 @@ export default function App() {
           closeTrace();
         } else if (recentTraceIds[0]) {
           openTrace(recentTraceIds[0]);
+        } else {
+          // No trace yet: open the drawer on its empty state instead of
+          // swallowing the shortcut.
+          openTraceDrawer();
         }
         return;
       }
