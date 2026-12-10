@@ -1,22 +1,22 @@
 //! Multi-agent pipeline executor with Sticky KV-Cache Affinity,
 //! bounded critique loops, parallel fan-out, and cross-node MCP tool calls.
 
-use crate::control::swarm_broker::NodeClient;
 use crate::control::SwarmControl;
+use crate::control::swarm_broker::NodeClient;
 use crate::data::routing::{RouteOptions, RouteTarget, Router};
 use crate::data::streaming::ProxyClient;
 use crate::identity::NodeId;
 use crate::mcp::distributed::{PermissionTier, SwarmToolRouter};
 use crate::pipeline::preflight::run_preflight;
 use crate::pipeline::schema::{
-    clip_str, PipelineContext, PipelineEvent, PipelineSpec, PipelineStep, StageArtifact, StageSpec,
-    ToolTraceEntry,
+    PipelineContext, PipelineEvent, PipelineSpec, PipelineStep, StageArtifact, StageSpec,
+    ToolTraceEntry, clip_str,
 };
 use crate::registry::LoadState;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -135,8 +135,13 @@ impl StageCompleter for GatewayStageCompleter {
                 .into_values()
                 .filter(|(name, _)| !name.is_empty())
                 .map(|(name, raw_args)| {
-                    let args_val = serde_json::from_str(&raw_args)
-                        .unwrap_or_else(|_| if raw_args.is_empty() { json!({}) } else { json!({ "raw": raw_args }) });
+                    let args_val = serde_json::from_str(&raw_args).unwrap_or_else(|_| {
+                        if raw_args.is_empty() {
+                            json!({})
+                        } else {
+                            json!({ "raw": raw_args })
+                        }
+                    });
                     (name, args_val)
                 })
                 .collect();
@@ -256,7 +261,11 @@ impl PipelineExecutor {
         }
     }
 
-    pub fn start_run(self: &Arc<Self>, spec: PipelineSpec, goal: String) -> (String, broadcast::Receiver<PipelineEvent>) {
+    pub fn start_run(
+        self: &Arc<Self>,
+        spec: PipelineSpec,
+        goal: String,
+    ) -> (String, broadcast::Receiver<PipelineEvent>) {
         let run_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = broadcast::channel(256);
         let initial_ctx = PipelineContext {
@@ -312,7 +321,10 @@ impl PipelineExecutor {
             .map(|r| r.snapshot.read().unwrap().clone())
     }
 
-    pub fn subscribe(&self, run_id: &str) -> Option<(Vec<PipelineEvent>, broadcast::Receiver<PipelineEvent>)> {
+    pub fn subscribe(
+        &self,
+        run_id: &str,
+    ) -> Option<(Vec<PipelineEvent>, broadcast::Receiver<PipelineEvent>)> {
         let rec = self.runs.read().unwrap().get(run_id).cloned()?;
         let history = rec.snapshot.read().unwrap().events.clone();
         let rx = rec.tx.subscribe();
@@ -354,7 +366,11 @@ impl PipelineExecutor {
             .map(|n| n.name)
             .unwrap_or_else(|| self_hex[..8.min(self_hex.len())].to_string());
         let tail_ev = match &event {
-            PipelineEvent::PipelineStarted { run_id, name, max_iterations } => Some(crate::ide::tail::SwarmTailEvent {
+            PipelineEvent::PipelineStarted {
+                run_id,
+                name,
+                max_iterations,
+            } => Some(crate::ide::tail::SwarmTailEvent {
                 seq: 0,
                 timestamp_ms: 0,
                 kind: "pipeline_status".into(),
@@ -373,16 +389,32 @@ impl PipelineExecutor {
                 latency_ms: None,
                 stdout: None,
                 stderr: None,
-                message: Some(format!("pipeline '{name}' started (max_iterations={max_iterations})")),
+                message: Some(format!(
+                    "pipeline '{name}' started (max_iterations={max_iterations})"
+                )),
+                ..Default::default()
             }),
-            PipelineEvent::StageAssigned { run_id, stage_id, role, node_id, node_name, model, iteration, .. } => {
+            PipelineEvent::StageAssigned {
+                run_id,
+                stage_id,
+                role,
+                node_id,
+                node_name,
+                model,
+                iteration,
+                ..
+            } => {
                 let prev_node_id = {
                     let mut last = record.last_stage_node.lock().unwrap();
                     let prev = last.clone().unwrap_or_else(|| self_hex.clone());
                     *last = Some(node_id.clone());
                     prev
                 };
-                record.stage_nodes.lock().unwrap().insert(stage_id.clone(), node_id.clone());
+                record
+                    .stage_nodes
+                    .lock()
+                    .unwrap()
+                    .insert(stage_id.clone(), node_id.clone());
                 let source_label = self.node_label(&prev_node_id);
                 Some(crate::ide::tail::SwarmTailEvent {
                     seq: 0,
@@ -403,10 +435,19 @@ impl PipelineExecutor {
                     latency_ms: None,
                     stdout: None,
                     stderr: None,
-                    message: Some(format!("stage '{stage_id}' ({role}) #{iteration} -> {model}")),
+                    message: Some(format!(
+                        "stage '{stage_id}' ({role}) #{iteration} -> {model}"
+                    )),
+                    ..Default::default()
                 })
             }
-            PipelineEvent::ToolCallDispatched { run_id, stage_id, tool, target_node_id, .. } => {
+            PipelineEvent::ToolCallDispatched {
+                run_id,
+                stage_id,
+                tool,
+                target_node_id,
+                ..
+            } => {
                 let caller_node_id = record
                     .stage_nodes
                     .lock()
@@ -434,9 +475,18 @@ impl PipelineExecutor {
                     stdout: None,
                     stderr: None,
                     message: Some(format!("stage '{stage_id}' dispatched {tool}")),
+                    ..Default::default()
                 })
             }
-            PipelineEvent::ToolCallApprovalNeeded { run_id, stage_id, approval_id, tool, target_node_id, permission_tier, .. } => {
+            PipelineEvent::ToolCallApprovalNeeded {
+                run_id,
+                stage_id,
+                approval_id,
+                tool,
+                target_node_id,
+                permission_tier,
+                ..
+            } => {
                 let caller_node_id = record
                     .stage_nodes
                     .lock()
@@ -464,9 +514,19 @@ impl PipelineExecutor {
                     stdout: None,
                     stderr: None,
                     message: Some(format!("approval {approval_id} needed ({permission_tier})")),
+                    ..Default::default()
                 })
             }
-            PipelineEvent::ToolCallResult { run_id, stage_id, tool, target_node_id, ok, latency_ms, output, .. } => {
+            PipelineEvent::ToolCallResult {
+                run_id,
+                stage_id,
+                tool,
+                target_node_id,
+                ok,
+                latency_ms,
+                output,
+                ..
+            } => {
                 let caller_node_id = record
                     .stage_nodes
                     .lock()
@@ -494,14 +554,26 @@ impl PipelineExecutor {
                     stdout: ok.then(|| clip_str(output, 2000)),
                     stderr: (!ok).then(|| clip_str(output, 2000)),
                     message: None,
+                    ..Default::default()
                 })
             }
-            PipelineEvent::LoopRetry { run_id, from_stage_id, to_stage_id, iteration, max_iterations, reason } => {
+            PipelineEvent::LoopRetry {
+                run_id,
+                from_stage_id,
+                to_stage_id,
+                iteration,
+                max_iterations,
+                reason,
+            } => {
                 let (from_node_id, to_node_id) = {
                     let map = record.stage_nodes.lock().unwrap();
                     (
-                        map.get(from_stage_id).cloned().unwrap_or_else(|| self_hex.clone()),
-                        map.get(to_stage_id).cloned().unwrap_or_else(|| self_hex.clone()),
+                        map.get(from_stage_id)
+                            .cloned()
+                            .unwrap_or_else(|| self_hex.clone()),
+                        map.get(to_stage_id)
+                            .cloned()
+                            .unwrap_or_else(|| self_hex.clone()),
                     )
                 };
                 Some(crate::ide::tail::SwarmTailEvent {
@@ -523,10 +595,19 @@ impl PipelineExecutor {
                     latency_ms: None,
                     stdout: None,
                     stderr: None,
-                    message: Some(format!("{from_stage_id} -> {to_stage_id} Iter {iteration}/{max_iterations}: {reason}")),
+                    message: Some(format!(
+                        "{from_stage_id} -> {to_stage_id} Iter {iteration}/{max_iterations}: {reason}"
+                    )),
+                    ..Default::default()
                 })
             }
-            PipelineEvent::NodeFailover { run_id, stage_id, failed_node_id, new_node_id, reason } => {
+            PipelineEvent::NodeFailover {
+                run_id,
+                stage_id,
+                failed_node_id,
+                new_node_id,
+                reason,
+            } => {
                 let target_hex = new_node_id.clone().unwrap_or_else(|| self_hex.clone());
                 Some(crate::ide::tail::SwarmTailEvent {
                     seq: 0,
@@ -548,9 +629,12 @@ impl PipelineExecutor {
                     stdout: None,
                     stderr: Some(reason.clone()),
                     message: Some("node failover".into()),
+                    ..Default::default()
                 })
             }
-            PipelineEvent::PipelineFinished { run_id, ok, error, .. } => Some(crate::ide::tail::SwarmTailEvent {
+            PipelineEvent::PipelineFinished {
+                run_id, ok, error, ..
+            } => Some(crate::ide::tail::SwarmTailEvent {
                 seq: 0,
                 timestamp_ms: 0,
                 kind: "pipeline_status".into(),
@@ -569,7 +653,12 @@ impl PipelineExecutor {
                 latency_ms: None,
                 stdout: None,
                 stderr: error.clone(),
-                message: Some(if *ok { "pipeline finished".into() } else { "pipeline failed".into() }),
+                message: Some(if *ok {
+                    "pipeline finished".into()
+                } else {
+                    "pipeline failed".into()
+                }),
+                ..Default::default()
             }),
             _ => None,
         };
@@ -654,19 +743,24 @@ impl PipelineExecutor {
                     let iter = ctx.iterations.get(&stage.stage_id).copied().unwrap_or(0) + 1;
                     ctx.iterations.insert(stage.stage_id.clone(), iter);
 
-                    match self.run_single_stage(&run_id, &spec, stage, iter, &mut ctx, &record).await {
+                    match self
+                        .run_single_stage(&run_id, &spec, stage, iter, &mut ctx, &record)
+                        .await
+                    {
                         Ok(artifact) => {
                             ctx.summaries.push(format!(
                                 "[{} #{} on {}] {}",
                                 stage.stage_id, iter, artifact.node_name, artifact.summary
                             ));
-                            ctx.artifacts.insert(stage.stage_id.clone(), artifact.clone());
+                            ctx.artifacts
+                                .insert(stage.stage_id.clone(), artifact.clone());
                             last_artifact = Some(artifact.clone());
 
                             if let Some(ref loop_target) = stage.loop_back_to
                                 && needs_revision(&artifact.output)
                             {
-                                let cap = stage.max_iterations.unwrap_or(spec.max_iterations).max(1);
+                                let cap =
+                                    stage.max_iterations.unwrap_or(spec.max_iterations).max(1);
                                 if iter < cap {
                                     let fb = extract_feedback(&artifact.output);
                                     ctx.critique_feedback = Some(fb.clone());
@@ -722,12 +816,20 @@ impl PipelineExecutor {
                         let mut local_ctx = ctx.clone();
                         let rid = run_id.clone();
                         let rec = Arc::clone(&record);
-                        let branch_timeout = Duration::from_millis(stage.timeout_ms.max(100).saturating_add(5_000));
+                        let branch_timeout =
+                            Duration::from_millis(stage.timeout_ms.max(100).saturating_add(5_000));
                         join_set.spawn(async move {
                             let sid = stage_owned.stage_id.clone();
                             let res = match tokio::time::timeout(
                                 branch_timeout,
-                                exec.run_single_stage(&rid, &spec_ref, &stage_owned, 1, &mut local_ctx, &rec),
+                                exec.run_single_stage(
+                                    &rid,
+                                    &spec_ref,
+                                    &stage_owned,
+                                    1,
+                                    &mut local_ctx,
+                                    &rec,
+                                ),
                             )
                             .await
                             {
@@ -757,7 +859,10 @@ impl PipelineExecutor {
                                         last_artifact = Some(art);
                                     }
                                     Err(err) => {
-                                        ctx.summaries.push(format!("[{}::{} failed] {}", group.group_id, sid, err));
+                                        ctx.summaries.push(format!(
+                                            "[{}::{} failed] {}",
+                                            group.group_id, sid, err
+                                        ));
                                     }
                                 }
                             }
@@ -781,7 +886,10 @@ impl PipelineExecutor {
                                 ok: false,
                                 loop_limit_reached: ctx.loop_limit_reached,
                                 final_artifact: last_artifact.map(Box::new),
-                                error: Some(format!("all branches in parallel group '{}' failed", group.group_id)),
+                                error: Some(format!(
+                                    "all branches in parallel group '{}' failed",
+                                    group.group_id
+                                )),
                                 context: Box::new(ctx),
                             },
                         );
@@ -824,7 +932,11 @@ impl PipelineExecutor {
         {
             return Ok(m.id.clone());
         }
-        if let Some(m) = guard.all().iter().find(|m| m.load_state == LoadState::Loaded) {
+        if let Some(m) = guard
+            .all()
+            .iter()
+            .find(|m| m.load_state == LoadState::Loaded)
+        {
             return Ok(m.id.clone());
         }
         if let Some(m) = guard.all().first() {
@@ -859,7 +971,12 @@ impl PipelineExecutor {
                 .route_and_reserve(&model, opts)
                 .await
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("no eligible node for stage '{}' model '{}'", stage.stage_id, model))?;
+                .ok_or_else(|| {
+                    format!(
+                        "no eligible node for stage '{}' model '{}'",
+                        stage.stage_id, model
+                    )
+                })?;
 
             let node_name = self
                 .swarm
@@ -1084,7 +1201,8 @@ impl PipelineExecutor {
                                         &model,
                                         RouteOptions {
                                             affinity_key: Some(affinity_key.clone()),
-                                            required_role: (!stage.role.trim().is_empty()).then(|| stage.role.clone()),
+                                            required_role: (!stage.role.trim().is_empty())
+                                                .then(|| stage.role.clone()),
                                             required_os: stage.required_os.clone(),
                                             ..Default::default()
                                         },
@@ -1183,12 +1301,18 @@ impl PipelineExecutor {
                         },
                     );
                     if attempt == 2 {
-                        return Err(format!("stage '{}' failed after failover attempts: {err}", stage.stage_id));
+                        return Err(format!(
+                            "stage '{}' failed after failover attempts: {err}",
+                            stage.stage_id
+                        ));
                     }
                 }
             }
         }
-        Err(format!("stage '{}' exhausted failover attempts", stage.stage_id))
+        Err(format!(
+            "stage '{}' exhausted failover attempts",
+            stage.stage_id
+        ))
     }
 }
 
@@ -1266,10 +1390,11 @@ mod tests {
             } else {
                 "critic"
             };
-            self.seen_nodes
-                .lock()
-                .unwrap()
-                .push((stage.into(), target.node_id, target.affinity_hit));
+            self.seen_nodes.lock().unwrap().push((
+                stage.into(),
+                target.node_id,
+                target.affinity_hit,
+            ));
 
             let reply = if stage == "critic" && self.always_revise {
                 r#"{"status":"revise","feedback":"fix edge case"}"#.to_string()
@@ -1284,7 +1409,9 @@ mod tests {
         }
     }
 
-    async fn setup_test_swarm(vram_free_mb: u64) -> (Arc<SwarmControl>, Arc<Router>, Arc<SwarmToolRouter>) {
+    async fn setup_test_swarm(
+        vram_free_mb: u64,
+    ) -> (Arc<SwarmControl>, Arc<Router>, Arc<SwarmToolRouter>) {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(&dir.path().join("pipe.db")).unwrap());
         let ident = NodeIdentity::generate("node-a".into()).unwrap();
@@ -1326,10 +1453,15 @@ mod tests {
         entry.host_node = Some(ident.id());
         entry.load_state = LoadState::Loaded;
         swarm.registry().write().unwrap().upsert(entry);
-        swarm.registry().write().unwrap().set_load_state("qwen-coder", ident.id(), LoadState::Loaded);
+        swarm.registry().write().unwrap().set_load_state(
+            "qwen-coder",
+            ident.id(),
+            LoadState::Loaded,
+        );
 
         let router = Arc::new(Router::new(Arc::clone(&swarm), scheduler));
-        let tools = Arc::new(ToolService::bootstrap(&cfg.tools, std::path::Path::new("/tmp")).await);
+        let tools =
+            Arc::new(ToolService::bootstrap(&cfg.tools, std::path::Path::new("/tmp")).await);
         let nc = Arc::new(NodeClient::new(
             ident.signing_key().unwrap(),
             ident.id(),
@@ -1359,7 +1491,12 @@ mod tests {
         });
         let report = run_preflight(&spec, &swarm, &mcp_router);
         assert!(!report.ok);
-        assert!(report.missing_capabilities.iter().any(|m| m.kind == "missing_mcp_tool"));
+        assert!(
+            report
+                .missing_capabilities
+                .iter()
+                .any(|m| m.kind == "missing_mcp_tool")
+        );
 
         // Fix tool requirement -> passes when node is online and above VRAM floor
         if let PipelineStep::Stage(ref mut s) = spec.stages[0] {
@@ -1372,7 +1509,12 @@ mod tests {
         swarm.set_draining(swarm.identity(), true);
         let drain_report = run_preflight(&spec, &swarm, &mcp_router);
         assert!(!drain_report.ok);
-        assert!(drain_report.missing_capabilities.iter().any(|m| m.kind == "no_eligible_nodes"));
+        assert!(
+            drain_report
+                .missing_capabilities
+                .iter()
+                .any(|m| m.kind == "no_eligible_nodes")
+        );
 
         // Un-drain, but drop free VRAM below 1536 MB floor on a cold model
         swarm.set_draining(swarm.identity(), false);
@@ -1386,7 +1528,12 @@ mod tests {
         }
         let vram_report = run_preflight(&spec, &_swarm2, &mcp2);
         assert!(!vram_report.ok);
-        assert!(vram_report.missing_capabilities.iter().any(|m| m.kind == "vram_floor"));
+        assert!(
+            vram_report
+                .missing_capabilities
+                .iter()
+                .any(|m| m.kind == "vram_floor")
+        );
         let _ = router;
         let _ = mcp_router;
         let _ = AdvertisedMcpTool {
@@ -1442,7 +1589,10 @@ mod tests {
         let (ok, loop_limit_reached, final_artifact) = finished.expect("pipeline finished");
         assert!(ok);
         assert!(loop_limit_reached, "should hit max_iterations = 3");
-        assert_eq!(loop_retries, 2, "iter 1 -> retry, iter 2 -> retry, iter 3 -> cap exit");
+        assert_eq!(
+            loop_retries, 2,
+            "iter 1 -> retry, iter 2 -> retry, iter 3 -> cap exit"
+        );
         assert!(final_artifact.is_some());
         // 1 architect + 3 coder + 3 critic = 7 calls
         assert_eq!(calls.load(Ordering::SeqCst), 7);
@@ -1500,37 +1650,39 @@ mod tests {
             max_iterations: 3,
             require_approval_for_mutating: true,
             strict_roles: false,
-            stages: vec![PipelineStep::Parallel(crate::pipeline::schema::ParallelGroup {
-                group_id: "fanout".into(),
-                parallel: vec![
-                    StageSpec {
-                        stage_id: "ok-branch".into(),
-                        role: String::new(),
-                        preferred_model: Some("qwen-coder".into()),
-                        required_mcp_tools: vec![],
-                        required_os: None,
-                        system_prompt: "OK_BRANCH".into(),
-                        input_template: "{{goal}}".into(),
-                        timeout_ms: 5000,
-                        max_tokens: 128,
-                        loop_back_to: None,
-                        max_iterations: None,
-                    },
-                    StageSpec {
-                        stage_id: "bad-branch".into(),
-                        role: String::new(),
-                        preferred_model: Some("qwen-coder".into()),
-                        required_mcp_tools: vec![],
-                        required_os: None,
-                        system_prompt: "FAIL_BRANCH".into(),
-                        input_template: "{{goal}}".into(),
-                        timeout_ms: 5000,
-                        max_tokens: 128,
-                        loop_back_to: None,
-                        max_iterations: None,
-                    },
-                ],
-            })],
+            stages: vec![PipelineStep::Parallel(
+                crate::pipeline::schema::ParallelGroup {
+                    group_id: "fanout".into(),
+                    parallel: vec![
+                        StageSpec {
+                            stage_id: "ok-branch".into(),
+                            role: String::new(),
+                            preferred_model: Some("qwen-coder".into()),
+                            required_mcp_tools: vec![],
+                            required_os: None,
+                            system_prompt: "OK_BRANCH".into(),
+                            input_template: "{{goal}}".into(),
+                            timeout_ms: 5000,
+                            max_tokens: 128,
+                            loop_back_to: None,
+                            max_iterations: None,
+                        },
+                        StageSpec {
+                            stage_id: "bad-branch".into(),
+                            role: String::new(),
+                            preferred_model: Some("qwen-coder".into()),
+                            required_mcp_tools: vec![],
+                            required_os: None,
+                            system_prompt: "FAIL_BRANCH".into(),
+                            input_template: "{{goal}}".into(),
+                            timeout_ms: 5000,
+                            max_tokens: 128,
+                            loop_back_to: None,
+                            max_iterations: None,
+                        },
+                    ],
+                },
+            )],
         };
 
         let (_run_id, mut rx) = exec.start_run(spec, "test fanout".into());
@@ -1550,12 +1702,17 @@ mod tests {
         let (ok, final_artifact, context) = finished.expect("parallel pipeline should finish");
         assert!(ok);
         assert_eq!(final_artifact.unwrap().output, "branch-ok");
-        assert!(context.summaries.iter().any(|s| s.contains("bad-branch failed")));
+        assert!(
+            context
+                .summaries
+                .iter()
+                .any(|s| s.contains("bad-branch failed"))
+        );
     }
 
     #[tokio::test]
     async fn gateway_stage_completer_streams_incremental_sse_chunks() {
-        use axum::{routing::post, Router as AxumRouter};
+        use axum::{Router as AxumRouter, routing::post};
         use tokio::net::TcpListener;
 
         async fn sse_handler() -> axum::response::Response {
@@ -1586,7 +1743,10 @@ mod tests {
         let (swarm, _, _) = setup_test_swarm(4096).await;
         let proxy = Arc::new(ProxyClient::new(Duration::from_secs(5)));
         let nc = Arc::new(NodeClient::new(
-            NodeIdentity::generate("tmp".into()).unwrap().signing_key().unwrap(),
+            NodeIdentity::generate("tmp".into())
+                .unwrap()
+                .signing_key()
+                .unwrap(),
             swarm.identity(),
             String::new(),
             Duration::from_secs(5),
@@ -1610,6 +1770,7 @@ mod tests {
             via_gateway: false,
             affinity_hit: false,
             warm: true,
+            link_penalty: None,
         };
 
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1712,8 +1873,18 @@ mod tests {
         }
         let report = run_preflight(&spec, &swarm, &mcp_router);
         assert!(!report.ok);
-        assert!(report.missing_capabilities.iter().any(|m| m.kind == "invalid_config"));
-        assert!(report.missing_capabilities.iter().any(|m| m.kind == "invalid_loop_target"));
+        assert!(
+            report
+                .missing_capabilities
+                .iter()
+                .any(|m| m.kind == "invalid_config")
+        );
+        assert!(
+            report
+                .missing_capabilities
+                .iter()
+                .any(|m| m.kind == "invalid_loop_target")
+        );
     }
 
     #[tokio::test]
@@ -1804,37 +1975,39 @@ mod tests {
             max_iterations: 3,
             require_approval_for_mutating: true,
             strict_roles: false,
-            stages: vec![PipelineStep::Parallel(crate::pipeline::schema::ParallelGroup {
-                group_id: "fanout".into(),
-                parallel: vec![
-                    StageSpec {
-                        stage_id: "ok-branch".into(),
-                        role: String::new(),
-                        preferred_model: Some("qwen-coder".into()),
-                        required_mcp_tools: vec![],
-                        required_os: None,
-                        system_prompt: "OK_BRANCH".into(),
-                        input_template: "{{goal}}".into(),
-                        timeout_ms: 5000,
-                        max_tokens: 128,
-                        loop_back_to: None,
-                        max_iterations: None,
-                    },
-                    StageSpec {
-                        stage_id: "panic-branch".into(),
-                        role: String::new(),
-                        preferred_model: Some("qwen-coder".into()),
-                        required_mcp_tools: vec![],
-                        required_os: None,
-                        system_prompt: "PANIC_BRANCH".into(),
-                        input_template: "{{goal}}".into(),
-                        timeout_ms: 5000,
-                        max_tokens: 128,
-                        loop_back_to: None,
-                        max_iterations: None,
-                    },
-                ],
-            })],
+            stages: vec![PipelineStep::Parallel(
+                crate::pipeline::schema::ParallelGroup {
+                    group_id: "fanout".into(),
+                    parallel: vec![
+                        StageSpec {
+                            stage_id: "ok-branch".into(),
+                            role: String::new(),
+                            preferred_model: Some("qwen-coder".into()),
+                            required_mcp_tools: vec![],
+                            required_os: None,
+                            system_prompt: "OK_BRANCH".into(),
+                            input_template: "{{goal}}".into(),
+                            timeout_ms: 5000,
+                            max_tokens: 128,
+                            loop_back_to: None,
+                            max_iterations: None,
+                        },
+                        StageSpec {
+                            stage_id: "panic-branch".into(),
+                            role: String::new(),
+                            preferred_model: Some("qwen-coder".into()),
+                            required_mcp_tools: vec![],
+                            required_os: None,
+                            system_prompt: "PANIC_BRANCH".into(),
+                            input_template: "{{goal}}".into(),
+                            timeout_ms: 5000,
+                            max_tokens: 128,
+                            loop_back_to: None,
+                            max_iterations: None,
+                        },
+                    ],
+                },
+            )],
         };
 
         let (_run_id, mut rx) = exec.start_run(spec, "test panic isolation".into());
@@ -1851,9 +2024,15 @@ mod tests {
                 break;
             }
         }
-        let (ok, final_artifact, context) = finished.expect("pipeline should recover from branch panic");
+        let (ok, final_artifact, context) =
+            finished.expect("pipeline should recover from branch panic");
         assert!(ok);
         assert_eq!(final_artifact.unwrap().output, "sibling-ok");
-        assert!(context.summaries.iter().any(|s| s.contains("branch panicked")));
+        assert!(
+            context
+                .summaries
+                .iter()
+                .any(|s| s.contains("branch panicked"))
+        );
     }
 }

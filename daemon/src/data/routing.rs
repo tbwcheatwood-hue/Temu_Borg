@@ -9,8 +9,9 @@
 //! whatever model happens to be loaded elsewhere.
 
 use crate::config::SchedulingProfile;
-use crate::control::scheduler::{NodeCandidate, SchedulingEngine};
 use crate::control::SwarmControl;
+use crate::control::scheduler::{NodeCandidate, NodeScore, SchedulingEngine};
+use crate::data::preflight::{self, LinkPenalty};
 use crate::discovery::format_http_origin;
 use crate::identity::NodeId;
 use crate::link::{LinkQualityTier, RoutePreference};
@@ -40,6 +41,8 @@ pub struct RouteOptions {
     pub heavy_context: bool,
     pub exclude_nodes: Vec<NodeId>,
     pub allow_cold_wait: bool,
+    /// Streaming chat: relayed and jittery peers cost more link points.
+    pub interactive: bool,
 }
 
 impl Default for RouteOptions {
@@ -52,6 +55,7 @@ impl Default for RouteOptions {
             heavy_context: false,
             exclude_nodes: Vec::new(),
             allow_cold_wait: true,
+            interactive: false,
         }
     }
 }
@@ -78,6 +82,23 @@ pub struct RouteTarget {
     pub affinity_hit: bool,
     /// True when the selected node already had `model` warm in VRAM.
     pub warm: bool,
+    /// Link-quality penalty that applied to the winner, with its reason.
+    pub link_penalty: Option<String>,
+}
+
+/// A scored candidate plus the link penalty its route carries.
+#[derive(Clone)]
+struct CandidateSlot {
+    score: NodeScore,
+    cand: NodeCandidate,
+    penalty: LinkPenalty,
+}
+
+impl CandidateSlot {
+    /// Scheduler score after link-quality weighting.
+    fn effective(&self) -> f64 {
+        self.score.score - self.penalty.penalty
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -215,7 +236,12 @@ impl Router {
         model: &str,
         opts: RouteOptions,
         reserve: bool,
-    ) -> Result<Option<(RouteTarget, Option<crate::control::vram_broker::ActiveRequestGuard>)>> {
+    ) -> Result<
+        Option<(
+            RouteTarget,
+            Option<crate::control::vram_broker::ActiveRequestGuard>,
+        )>,
+    > {
         let mode = *self.mode.read().unwrap();
         let cfg = self.swarm.config().clone();
         let global_limit = self.scheduling.concurrency_limit();
@@ -233,24 +259,26 @@ impl Router {
                 .unwrap_or(global_limit)
         };
 
-        let try_take_slot =
-            |node_id: &NodeId| -> (bool, Option<crate::control::vram_broker::ActiveRequestGuard>) {
-                let limit = node_limit_for(node_id);
-                if reserve {
-                    match self.swarm.vram_broker().try_acquire_request_guard(
-                        *node_id,
-                        model.to_string(),
-                        limit,
-                    ) {
-                        Some(guard) => (true, Some(guard)),
-                        None => (false, None),
-                    }
-                } else {
-                    let depth = self.swarm.vram_broker().in_flight_count(*node_id);
-                    let ok = limit == 0 || (depth as usize) < limit;
-                    (ok, None)
+        let try_take_slot = |node_id: &NodeId| -> (
+            bool,
+            Option<crate::control::vram_broker::ActiveRequestGuard>,
+        ) {
+            let limit = node_limit_for(node_id);
+            if reserve {
+                match self.swarm.vram_broker().try_acquire_request_guard(
+                    *node_id,
+                    model.to_string(),
+                    limit,
+                ) {
+                    Some(guard) => (true, Some(guard)),
+                    None => (false, None),
                 }
-            };
+            } else {
+                let depth = self.swarm.vram_broker().in_flight_count(*node_id);
+                let ok = limit == 0 || (depth as usize) < limit;
+                (ok, None)
+            }
+        };
 
         // 1. Sticky KV-Cache Affinity check.
         if let Some(ref aff_key) = opts.affinity_key
@@ -290,16 +318,25 @@ impl Router {
                 }
             }
             if acquired.0 && self.swarm.execution_ready(&pinned_id) {
+                // Affinity is a hard pin. `candidate_nodes` already dropped
+                // draining and degraded pins, so a live pin wins even when a
+                // different peer has a better link.
                 let score = self.scheduling.score(pinned_cand);
+                let penalty = self.link_penalty(&pinned_id, opts.interactive);
+                let mut reason = format!("sticky kv-cache affinity ({})", score.reasons.join(", "));
+                if let Some(ref why) = penalty.reason {
+                    reason.push_str(&format!("; link {why}"));
+                }
                 if let Some(target) = self.build_route_target(
                     pinned_cand,
                     model,
                     mode,
                     score.score,
-                    format!("sticky kv-cache affinity ({})", score.reasons.join(", ")),
+                    reason,
                     opts.pref,
                     true,
                     pinned_cand.model_loaded,
+                    penalty.reason.clone(),
                 ) {
                     return Ok(Some((target, acquired.1)));
                 }
@@ -310,8 +347,8 @@ impl Router {
         let floor_pct = cfg.scheduling.vram_floor_percent;
         let floor_min_mb = cfg.scheduling.vram_floor_min_mb;
 
-        let mut warm_candidates: Vec<(crate::control::scheduler::NodeScore, NodeCandidate)> = Vec::new();
-        let mut cold_candidates: Vec<(crate::control::scheduler::NodeScore, NodeCandidate)> = Vec::new();
+        let mut warm_candidates: Vec<CandidateSlot> = Vec::new();
+        let mut cold_candidates: Vec<CandidateSlot> = Vec::new();
 
         for cand in all_candidates {
             let info = self.swarm.node_info(&cand.node_id);
@@ -326,22 +363,30 @@ impl Router {
             let floor_ok = cand.vram_total_bytes == 0 || cand.vram_available_bytes >= floor_bytes;
 
             let score = self.scheduling.score(&cand);
-            if cand.model_loaded {
+            // Link-quality weighting: a relayed or jittery peer loses points
+            // against a direct one, but a warm node still beats a cold node.
+            let penalty = self.link_penalty(&cand.node_id, opts.interactive);
+            let slot = CandidateSlot {
+                score,
+                cand,
+                penalty,
+            };
+            if slot.cand.model_loaded {
                 if !opts.heavy_context || floor_ok {
-                    warm_candidates.push((score, cand));
+                    warm_candidates.push(slot);
                 }
             } else {
                 // Cold node: never trigger swap on locked node, cooldown node, or below VRAM floor.
                 if !is_locked && !cooldown_active && floor_ok {
-                    cold_candidates.push((score, cand));
+                    cold_candidates.push(slot);
                 }
             }
         }
 
-        let sort_scored = |list: &mut Vec<(crate::control::scheduler::NodeScore, NodeCandidate)>| {
+        let sort_scored = |list: &mut Vec<CandidateSlot>| {
             list.sort_by(|a, b| {
-                b.0.score
-                    .partial_cmp(&a.0.score)
+                b.effective()
+                    .partial_cmp(&a.effective())
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
         };
@@ -350,19 +395,18 @@ impl Router {
 
         // 3. Warm-node first: if warm candidates exist, check if any is free;
         //    if all warm candidates are busy, wait up to `warm_wait_window_ms` before cold failover.
-        let try_pick_from =
-            |list: &[(crate::control::scheduler::NodeScore, NodeCandidate)], check_ready: bool| {
-                for (score, cand) in list {
-                    if check_ready && !self.swarm.execution_ready(&cand.node_id) {
-                        continue;
-                    }
-                    let (ok, guard) = try_take_slot(&cand.node_id);
-                    if ok {
-                        return Some((score.clone(), cand.clone(), guard));
-                    }
+        let try_pick_from = |list: &[CandidateSlot], check_ready: bool| {
+            for slot in list {
+                if check_ready && !self.swarm.execution_ready(&slot.cand.node_id) {
+                    continue;
                 }
-                None
-            };
+                let (ok, guard) = try_take_slot(&slot.cand.node_id);
+                if ok {
+                    return Some((slot.clone(), guard));
+                }
+            }
+            None
+        };
 
         let selected = if !warm_candidates.is_empty() {
             let mut chosen = try_pick_from(&warm_candidates, false);
@@ -395,25 +439,70 @@ impl Router {
             try_pick_from(&cold_candidates, false)
         };
 
-        let Some((score, cand, guard)) = selected else {
+        let Some((slot, guard)) = selected else {
             return Ok(None);
         };
+        let CandidateSlot {
+            score,
+            cand,
+            penalty,
+        } = slot;
 
         if let Some(ref aff_key) = opts.affinity_key {
             self.set_affinity(aff_key.clone(), cand.node_id, model.to_string());
         }
 
+        let mut reason = score.reasons.join(", ");
+        if let Some(ref why) = penalty.reason {
+            reason.push_str(&format!("; link penalty {why} (-{:.1})", penalty.penalty));
+        }
         let target = self.build_route_target(
             &cand,
             model,
             mode,
             score.score,
-            score.reasons.join(", "),
+            reason,
             opts.pref,
             false,
             cand.model_loaded,
+            penalty.reason.clone(),
         );
         Ok(target.map(|t| (t, guard)))
+    }
+
+    /// Live link-quality penalty for one node, from Tailscale path, RTT,
+    /// jitter and packet loss. The local node is never penalized.
+    fn link_penalty(&self, node_id: &NodeId, interactive: bool) -> LinkPenalty {
+        if *node_id == self.swarm.identity() {
+            return LinkPenalty {
+                penalty: 0.0,
+                reason: None,
+            };
+        }
+        let Some(info) = self.swarm.node_info(node_id) else {
+            return LinkPenalty {
+                penalty: 0.0,
+                reason: None,
+            };
+        };
+        let metrics = info.active_link_metrics();
+        let rtt_ms = info
+            .effective_rtt_ms()
+            .or_else(|| info.link.as_ref().map(|l| f64::from(l.latency_ms)));
+        let jitter_ms = metrics
+            .and_then(|m| m.jitter_ms)
+            .or_else(|| info.link.as_ref().and_then(|l| l.jitter_ms));
+        let packet_loss_ratio = metrics
+            .filter(|m| m.sample_count > 0)
+            .map(|m| m.packet_loss_ratio)
+            .or_else(|| info.link.as_ref().and_then(|l| l.packet_loss_ratio));
+        preflight::link_penalty(
+            info.tailscale_path.as_deref(),
+            rtt_ms,
+            jitter_ms,
+            packet_loss_ratio,
+            interactive,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -427,6 +516,7 @@ impl Router {
         pref: RoutePreference,
         affinity_hit: bool,
         warm: bool,
+        link_penalty: Option<String>,
     ) -> Option<RouteTarget> {
         let info = self.swarm.node_info(&cand.node_id)?;
         let is_local = cand.node_id == self.swarm.identity();
@@ -455,6 +545,7 @@ impl Router {
                 via_gateway: false,
                 affinity_hit,
                 warm,
+                link_penalty: link_penalty.clone(),
             });
         }
 
@@ -463,7 +554,11 @@ impl Router {
         let (primary_ip, primary_api_port, primary_inf_port, backups) =
             if let Some(first) = ordered_eps.first() {
                 let inf = if first.inference_port == 0 {
-                    if info.inference_port == 0 { LMS_PORT } else { info.inference_port }
+                    if info.inference_port == 0 {
+                        LMS_PORT
+                    } else {
+                        info.inference_port
+                    }
                 } else {
                     first.inference_port
                 };
@@ -483,7 +578,11 @@ impl Router {
                     .collect();
                 (first.address, first.api_port, inf, rest)
             } else {
-                let inf = if info.inference_port == 0 { LMS_PORT } else { info.inference_port };
+                let inf = if info.inference_port == 0 {
+                    LMS_PORT
+                } else {
+                    info.inference_port
+                };
                 (info.address, info.api_port, inf, Vec::new())
             };
 
@@ -512,11 +611,16 @@ impl Router {
             via_gateway: proxy_via_gateway,
             affinity_hit,
             warm,
+            link_penalty,
         })
     }
 
     /// Nodes that hold `model`: this node plus trusted, healthy, non-draining peers.
-    async fn candidate_nodes(&self, model: &str, opts: &RouteOptions) -> Result<Vec<NodeCandidate>> {
+    async fn candidate_nodes(
+        &self,
+        model: &str,
+        opts: &RouteOptions,
+    ) -> Result<Vec<NodeCandidate>> {
         let local_id = self.swarm.identity();
         let local_ready = self.swarm.execution_ready(&local_id);
         let peers = self.swarm.schedulable_nodes();
@@ -548,12 +652,18 @@ impl Router {
             let registry = registry_arc.read().unwrap();
             let local_has = local_ready
                 && local_info.as_ref().is_some_and(matches_filters)
-                && registry.models_on_node(&local_id).iter().any(|m| m.id == model);
+                && registry
+                    .models_on_node(&local_id)
+                    .iter()
+                    .any(|m| m.id == model);
             let peer_has: Vec<bool> = peers
                 .iter()
                 .map(|p| {
                     matches_filters(p)
-                        && registry.models_on_node(&p.node_id).iter().any(|m| m.id == model)
+                        && registry
+                            .models_on_node(&p.node_id)
+                            .iter()
+                            .any(|m| m.id == model)
                 })
                 .collect();
             (local_has, peer_has)
@@ -594,9 +704,14 @@ impl Router {
         let (model_entry, loaded) = {
             let reg = self.swarm.registry();
             let guard = reg.read().unwrap();
-            (guard.get(model).cloned(), guard.is_loaded_on(model, &node_id))
+            (
+                guard.get(model).cloned(),
+                guard.is_loaded_on(model, &node_id),
+            )
         };
-        let model_mem = model_entry.as_ref().and_then(|m| m.memory_requirement_bytes);
+        let model_mem = model_entry
+            .as_ref()
+            .and_then(|m| m.memory_requirement_bytes);
         // The broker enforces the real margin before loading; this only ranks.
         let fits = model_mem.is_none_or(|m| m <= available);
 
@@ -611,7 +726,9 @@ impl Router {
             gpu_utilization: hw.gpus.first().and_then(|g| g.utilization_percent),
             cpu_utilization: hw.cpu_utilization_percent,
             gpu_temperature: hw.gpus.first().and_then(|g| g.temperature_c),
-            historical_tokens_per_sec: model_entry.as_ref().and_then(|m| m.historical_tokens_per_sec),
+            historical_tokens_per_sec: model_entry
+                .as_ref()
+                .and_then(|m| m.historical_tokens_per_sec),
             latency_ms: None,
             bandwidth_mbps: None,
             jitter_ms: None,
@@ -623,7 +740,11 @@ impl Router {
         }
     }
 
-    async fn build_peer_candidate(&self, model: &str, peer: &crate::control::NodeInfo) -> Result<NodeCandidate> {
+    async fn build_peer_candidate(
+        &self,
+        model: &str,
+        peer: &crate::control::NodeInfo,
+    ) -> Result<NodeCandidate> {
         let hw = peer.hardware.clone().unwrap_or_default();
         let (vram_total, vram_used) = largest_gpu(&hw);
         let available = vram_total.saturating_sub(vram_used);
@@ -631,18 +752,26 @@ impl Router {
         let (model_entry, loaded) = {
             let reg = self.swarm.registry();
             let guard = reg.read().unwrap();
-            (guard.get(model).cloned(), guard.is_loaded_on(model, &peer.node_id))
+            (
+                guard.get(model).cloned(),
+                guard.is_loaded_on(model, &peer.node_id),
+            )
         };
-        let model_mem = model_entry.as_ref().and_then(|m| m.memory_requirement_bytes);
+        let model_mem = model_entry
+            .as_ref()
+            .and_then(|m| m.memory_requirement_bytes);
         let fits = model_mem.is_none_or(|m| m <= available);
 
         let active_metrics = peer.active_link_metrics();
         let latency_ms = active_metrics
             .and_then(|m| m.rtt_ms)
             .or_else(|| peer.link.as_ref().map(|l| l.latency_ms));
-        let bandwidth_mbps = active_metrics
-            .and_then(|m| m.throughput_mbps)
-            .or_else(|| peer.link.as_ref().map(|l| l.bandwidth_mbps).filter(|b| *b > 0.0));
+        let bandwidth_mbps = active_metrics.and_then(|m| m.throughput_mbps).or_else(|| {
+            peer.link
+                .as_ref()
+                .map(|l| l.bandwidth_mbps)
+                .filter(|b| *b > 0.0)
+        });
         let jitter_ms = active_metrics
             .and_then(|m| m.jitter_ms)
             .or_else(|| peer.link.as_ref().and_then(|l| l.jitter_ms));
@@ -670,7 +799,9 @@ impl Router {
             gpu_utilization: hw.gpus.first().and_then(|g| g.utilization_percent),
             cpu_utilization: hw.cpu_utilization_percent,
             gpu_temperature: hw.gpus.first().and_then(|g| g.temperature_c),
-            historical_tokens_per_sec: model_entry.as_ref().and_then(|m| m.historical_tokens_per_sec),
+            historical_tokens_per_sec: model_entry
+                .as_ref()
+                .and_then(|m| m.historical_tokens_per_sec),
             latency_ms,
             bandwidth_mbps,
             jitter_ms,
@@ -689,8 +820,17 @@ fn largest_gpu(hw: &crate::hardware::traits::HardwareSnapshot) -> (u64, u64) {
     hw.gpus
         .iter()
         .filter(|gpu| gpu.vram_total_bytes.is_some())
-        .max_by_key(|g| g.vram_total_bytes.unwrap_or(0).saturating_sub(g.vram_used_bytes.unwrap_or(0)))
-        .map(|g| (g.vram_total_bytes.unwrap_or(0), g.vram_used_bytes.unwrap_or(0)))
+        .max_by_key(|g| {
+            g.vram_total_bytes
+                .unwrap_or(0)
+                .saturating_sub(g.vram_used_bytes.unwrap_or(0))
+        })
+        .map(|g| {
+            (
+                g.vram_total_bytes.unwrap_or(0),
+                g.vram_used_bytes.unwrap_or(0),
+            )
+        })
         .unwrap_or((0, 0))
 }
 
@@ -729,10 +869,13 @@ mod tests {
     fn swarm_with_proxy(
         inference_port: u16,
         proxy_via_gateway: bool,
-    ) -> (Arc<crate::control::SwarmControl>, Arc<crate::control::scheduler::SchedulingEngine>) {
+    ) -> (
+        Arc<crate::control::SwarmControl>,
+        Arc<crate::control::scheduler::SchedulingEngine>,
+    ) {
+        use crate::control::SwarmControl;
         use crate::control::scheduler::SchedulingEngine;
         use crate::control::vram_broker::VramBroker;
-        use crate::control::SwarmControl;
         use crate::registry::ModelRegistry;
         use crate::store::Store;
         let mut config = crate::config::Config::default();
@@ -755,7 +898,12 @@ mod tests {
         (swarm, scheduler)
     }
 
-    fn swarm_with(inference_port: u16) -> (Arc<crate::control::SwarmControl>, Arc<crate::control::scheduler::SchedulingEngine>) {
+    fn swarm_with(
+        inference_port: u16,
+    ) -> (
+        Arc<crate::control::SwarmControl>,
+        Arc<crate::control::scheduler::SchedulingEngine>,
+    ) {
         swarm_with_proxy(inference_port, false)
     }
 
@@ -772,7 +920,11 @@ mod tests {
         assert_eq!(open.queue_depth, 0);
         assert!(open.latency_ms.is_none());
         let target = router.route("m").await.unwrap().unwrap();
-        assert!(target.inference_addr.ends_with(":2234"), "{}", target.inference_addr);
+        assert!(
+            target.inference_addr.ends_with(":2234"),
+            "{}",
+            target.inference_addr
+        );
         swarm.vram_broker().record_active_request(id, "m".into());
         assert_eq!(router.build_local_candidate("m", id).await.queue_depth, 1);
         assert!(router.route("m").await.unwrap().is_none());
@@ -803,13 +955,18 @@ mod tests {
         swarm.set_trust(peer_id, crate::identity::TrustState::Trusted);
         swarm.set_connection_state(peer_id, crate::control::ConnectionState::Connected);
         let router = Router::new(swarm, scheduler);
-        let target = router.route("remote").await.unwrap().expect("peer is under the limit");
+        let target = router
+            .route("remote")
+            .await
+            .unwrap()
+            .expect("peer is under the limit");
         assert_eq!(target.inference_addr, "http://10.0.0.8:2234");
         assert!(!target.via_gateway);
     }
 
     #[tokio::test]
-    async fn gateway_proxy_mode_routes_through_8080_and_enforces_affinity_drain_floor_and_breaker() {
+    async fn gateway_proxy_mode_routes_through_8080_and_enforces_affinity_drain_floor_and_breaker()
+    {
         use crate::discovery::{DiscoveryEvent, PeerInfo};
         use crate::hardware::traits::{GpuInfo, GpuVendor, HardwareSnapshot};
         let (swarm, scheduler) = swarm_with_proxy(1234, true);
@@ -819,7 +976,10 @@ mod tests {
 
         let peer_a = NodeId::from_bytes([11u8; 32]);
         let peer_b = NodeId::from_bytes([12u8; 32]);
-        for (id, ip, name) in [(peer_a, "100.64.0.11", "peer-a"), (peer_b, "100.64.0.12", "peer-b")] {
+        for (id, ip, name) in [
+            (peer_a, "100.64.0.11", "peer-a"),
+            (peer_b, "100.64.0.12", "peer-b"),
+        ] {
             swarm.handle_discovery_event(DiscoveryEvent::PeerDiscovered(PeerInfo {
                 node_id: id,
                 name: name.into(),
@@ -842,11 +1002,11 @@ mod tests {
         }
 
         // Make peer_a warm in VRAM, peer_b cold.
-        swarm
-            .registry()
-            .write()
-            .unwrap()
-            .set_load_state("qwen-32b", peer_a, crate::registry::LoadState::Loaded);
+        swarm.registry().write().unwrap().set_load_state(
+            "qwen-32b",
+            peer_a,
+            crate::registry::LoadState::Loaded,
+        );
 
         let router = Router::new(Arc::clone(&swarm), Arc::clone(&scheduler));
 
@@ -936,6 +1096,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn link_penalty_applies_to_relayed_peers_and_never_to_the_local_node() {
+        use crate::discovery::{DiscoveryEvent, PeerInfo};
+        let (swarm, scheduler) = swarm_with(1234);
+        let peer = NodeId::from_bytes([31u8; 32]);
+        swarm.handle_discovery_event(DiscoveryEvent::PeerDiscovered(PeerInfo {
+            node_id: peer,
+            name: "relay-peer".into(),
+            address: "100.64.0.31".parse().unwrap(),
+            api_port: 8080,
+            models: vec!["qwen-32b".into()],
+            gpu_vendor: Some("nvidia".into()),
+            vram_total_bytes: Some(16_000_000_000),
+            vram_used_bytes: Some(2_000_000_000),
+            rpc_port: 0,
+            inference_port: 1234,
+            sig: "sig-relay".into(),
+            last_seen: std::time::Instant::now(),
+            source: crate::link::DiscoverySource::Tailscale,
+            interface: Some("tailscale0".into()),
+            network_type: crate::discovery::NetworkType::Virtual,
+        }));
+        swarm.set_trust(peer, crate::identity::TrustState::Trusted);
+        swarm.set_connection_state(peer, crate::control::ConnectionState::Connected);
+        swarm.update_tailscale_link_meta(peer, "relay".into(), Some(320.0));
+
+        let router = Router::new(Arc::clone(&swarm), scheduler);
+        let relayed = router.link_penalty(&peer, true);
+        assert!(
+            relayed.penalty > 0.0,
+            "a relayed peer must carry a penalty: {relayed:?}"
+        );
+        let why = relayed
+            .reason
+            .clone()
+            .expect("the penalty states its reason");
+        assert!(why.contains("relay"), "{why}");
+        assert!(why.contains("rtt"), "{why}");
+
+        // A streaming request is penalized more than a batch request.
+        let batch = router.link_penalty(&peer, false);
+        assert!(relayed.penalty > batch.penalty, "{relayed:?} vs {batch:?}");
+
+        // The local node is never penalized for a link it does not use.
+        let local = router.link_penalty(&swarm.identity(), true);
+        assert_eq!(local.penalty, 0.0);
+        assert!(local.reason.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_sticky_pin_survives_a_better_link_on_another_peer() {
+        use crate::discovery::{DiscoveryEvent, PeerInfo};
+        let (swarm, scheduler) = swarm_with_proxy(1234, true);
+        swarm.set_draining(swarm.identity(), true);
+
+        let pinned = NodeId::from_bytes([41u8; 32]);
+        let better = NodeId::from_bytes([42u8; 32]);
+        for (id, ip, name, path, rtt) in [
+            (pinned, "100.64.0.41", "pinned-relay", "relay", 300.0_f64),
+            (better, "100.64.0.42", "direct-fast", "direct", 8.0_f64),
+        ] {
+            swarm.handle_discovery_event(DiscoveryEvent::PeerDiscovered(PeerInfo {
+                node_id: id,
+                name: name.into(),
+                address: ip.parse().unwrap(),
+                api_port: 8080,
+                models: vec!["qwen-32b".into()],
+                gpu_vendor: Some("nvidia".into()),
+                vram_total_bytes: Some(16_000_000_000),
+                vram_used_bytes: Some(2_000_000_000),
+                rpc_port: 0,
+                inference_port: 1234,
+                sig: format!("sig-{name}"),
+                last_seen: std::time::Instant::now(),
+                source: crate::link::DiscoverySource::Tailscale,
+                interface: Some("tailscale0".into()),
+                network_type: crate::discovery::NetworkType::Virtual,
+            }));
+            swarm.set_trust(id, crate::identity::TrustState::Trusted);
+            swarm.set_connection_state(id, crate::control::ConnectionState::Connected);
+            swarm.registry().write().unwrap().set_load_state(
+                "qwen-32b",
+                id,
+                crate::registry::LoadState::Loaded,
+            );
+            swarm.update_tailscale_link_meta(id, path.into(), Some(rtt));
+        }
+
+        let router = Router::new(Arc::clone(&swarm), Arc::clone(&scheduler));
+        router.set_affinity("sess-pin".into(), pinned, "qwen-32b".into());
+
+        let t = router
+            .route_with_options(
+                "qwen-32b",
+                RouteOptions {
+                    affinity_key: Some("sess-pin".into()),
+                    interactive: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .expect("the pinned relay peer still serves");
+        assert_eq!(t.node_id, pinned);
+        assert!(t.affinity_hit);
+        assert!(
+            t.link_penalty
+                .as_deref()
+                .is_some_and(|why| why.contains("relay")),
+            "the pin reports why its link was penalized: {:?}",
+            t.link_penalty
+        );
+
+        // A direct peer wins again once the pin is released.
+        router.clear_affinity_for_node(&pinned);
+        let t2 = router
+            .route_with_options(
+                "qwen-32b",
+                RouteOptions {
+                    interactive: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .expect("a peer is available");
+        assert_eq!(t2.node_id, better);
+    }
+
+    #[tokio::test]
     async fn busy_warm_node_wakes_immediately_when_guard_drops() {
         use crate::discovery::{DiscoveryEvent, PeerInfo};
         let (swarm, scheduler) = swarm_with_proxy(1234, true);
@@ -968,11 +1257,11 @@ mod tests {
             swarm.set_trust(id, crate::identity::TrustState::Trusted);
             swarm.set_connection_state(id, crate::control::ConnectionState::Connected);
         }
-        swarm
-            .registry()
-            .write()
-            .unwrap()
-            .set_load_state("qwen-32b", warm_peer, crate::registry::LoadState::Loaded);
+        swarm.registry().write().unwrap().set_load_state(
+            "qwen-32b",
+            warm_peer,
+            crate::registry::LoadState::Loaded,
+        );
 
         let router = Router::new(Arc::clone(&swarm), scheduler);
         let guard = swarm

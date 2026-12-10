@@ -5,13 +5,13 @@
 //! bounded in-memory ring history so newly opened UI tabs immediately see recent
 //! cross-node activity.
 
-use crate::data::gateway::{api_error, parse_telemetry_auth, GatewayState};
+use crate::data::gateway::{GatewayState, api_error, parse_telemetry_auth};
 use crate::data::orchestrate::origin_allowed;
 use crate::identity::GatewayAuth;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -23,7 +23,7 @@ use tokio::sync::{broadcast, mpsc};
 const HISTORY_LIMIT: usize = 200;
 const BROADCAST_CAPACITY: usize = 256;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SwarmTailEvent {
     pub seq: u64,
     pub timestamp_ms: i64,
@@ -49,6 +49,15 @@ pub struct SwarmTailEvent {
     pub stdout: Option<String>,
     pub stderr: Option<String>,
     pub message: Option<String>,
+    /// Tailnet identity of the calling peer, resolved by Tailscale `whois`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_identity: Option<String>,
+    /// Auto-routing tier (`light` / `standard` / `heavy`), when one was chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    /// Why the winning node lost link points, e.g. `relay link,rtt 220ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_penalty: Option<String>,
 }
 
 pub struct SwarmTailHub {
@@ -291,12 +300,19 @@ mod tests {
                 stdout: None,
                 stderr: None,
                 message: None,
+                ..Default::default()
             });
             let json = serde_json::to_string(&published).unwrap();
             let decoded: SwarmTailEvent = serde_json::from_str(&json).unwrap();
             assert_eq!(decoded.traffic_type.as_deref(), Some(tt));
-            assert_eq!(decoded.source_node_id.as_deref(), Some(&"00".repeat(32)[..]));
-            assert_eq!(decoded.target_node_id.as_deref(), Some(&"11".repeat(32)[..]));
+            assert_eq!(
+                decoded.source_node_id.as_deref(),
+                Some(&"00".repeat(32)[..])
+            );
+            assert_eq!(
+                decoded.target_node_id.as_deref(),
+                Some(&"11".repeat(32)[..])
+            );
             assert_eq!(decoded.latency_ms, Some(42));
         }
     }

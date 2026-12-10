@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   getAdminKey,
   listNodes,
+  requestNodeTriage,
   streamSwarmTail,
   testNodeInference,
   toggleNodeDrain,
@@ -9,6 +10,7 @@ import {
   type NodeInfo,
   type NodeProbeResult,
   type SwarmTailEvent,
+  type TriageReport,
 } from "../lib/api";
 import { useCommandPalette, useWorkspace } from "../lib/store";
 import {
@@ -19,14 +21,19 @@ import {
   edgeCurveBias,
   evaluateQuadPoint,
   findCoordinatorId,
+  formatNicRate,
   isFinitePos,
+  isLocalNicBottleneck,
   loadNodePositions,
   matchesTrafficFilter,
   mapTailEventToPulse,
+  nicLoadLevel,
+  nicTooltip,
   NODE_CARD_HEIGHT,
   NODE_CARD_WIDTH,
   pruneExpiredPulses,
   saveNodePositions,
+  type NicLoadLevel,
   type NodePosition,
   type NodePositionMap,
   type TopologyEdge,
@@ -39,6 +46,13 @@ import { TactileSwitch } from "./TactileSwitch";
 const THRASH_GUARD_MB = 1536;
 const VRAM_SEGMENTS = 20;
 const HOP_TICKER_LIMIT = 10;
+
+const NIC_FILL_CLASS: Record<NicLoadLevel, string> = {
+  idle: "bg-muted",
+  moderate: "bg-success",
+  busy: "bg-warning",
+  saturated: "bg-destructive",
+};
 
 function colorVarForTraffic(type: TrafficType, approvalRequired = false): string {
   if (approvalRequired) return "rgb(var(--warning-rgb))";
@@ -338,6 +352,14 @@ const TopologyNodeCard = memo(function TopologyNodeCard({
 
   const loadedModels = (node.models ?? []).filter((m) => m.loaded);
   const inFlight = node.in_flight_requests ?? 0;
+  const nicSat =
+    typeof node.nic?.saturation_percent === "number" &&
+    Number.isFinite(node.nic.saturation_percent)
+      ? Math.max(0, Math.min(100, node.nic.saturation_percent))
+      : null;
+  const nicLevel = nicLoadLevel(node.nic?.saturation_percent ?? null);
+  const relayPath = (node.tailscale_path ?? "").toLowerCase() === "relay";
+  const lanBusy = isLocalNicBottleneck(node.nic, node.tailscale_path);
   const mcpCount = node.mcp_tools?.length ?? 0;
   const roles = node.roles ?? [];
   const pinnedModels = node.pinned_models ?? [];
@@ -461,6 +483,40 @@ const TopologyNodeCard = memo(function TopologyNodeCard({
         )}
       </div>
 
+      {/* NIC saturation: local LAN load, separate from the WireGuard path */}
+      {node.nic && (
+        <div className={`mt-1.5 ${relayPath ? "opacity-60" : ""}`}>
+          <div className="flex items-center justify-between gap-1 text-[10px] text-muted metric-num">
+            <span className="inline-flex items-center gap-1 min-w-0 truncate">
+              <span className="uppercase tracking-wider shrink-0">NIC</span>
+              <span className="text-foreground truncate">
+                RX {formatNicRate(node.nic.rx_bps)} · TX {formatNicRate(node.nic.tx_bps)}
+              </span>
+            </span>
+            <span className="shrink-0 inline-flex items-center gap-1">
+              {relayPath && (
+                <span className="pill px-1 py-0 text-[8px] border-warning/60 text-warning">relay</span>
+              )}
+              {lanBusy && (
+                <span className="pill px-1 py-0 text-[8px] border-destructive/60 text-destructive">
+                  LAN busy
+                </span>
+              )}
+              {nicSat !== null && <span>{Math.round(nicSat)}%</span>}
+            </span>
+          </div>
+          <div
+            className="mt-0.5 h-1 w-full rounded bg-recessed overflow-hidden border border-border/60"
+            title={nicTooltip(node.nic)}
+          >
+            <div
+              className={`h-full ${NIC_FILL_CLASS[nicLevel]}`}
+              style={{ width: `${nicSat ?? 0}%` }}
+            />
+          </div>
+        </div>
+      )}
+
       {/* Loaded models */}
       <div className="mt-2 pt-1.5 border-t border-border/60 text-[10px] truncate text-muted">
         {loadedModels.length > 0 ? (
@@ -574,6 +630,9 @@ const NodeInspectorPopover = memo(function NodeInspectorPopover({
   const [probing, setProbing] = useState(false);
   const [probeResult, setProbeResult] = useState<NodeProbeResult | null>(null);
   const [toolsExpanded, setToolsExpanded] = useState(false);
+  const [triage, setTriage] = useState<TriageReport | null>(null);
+  const [triageBusy, setTriageBusy] = useState(false);
+  const [triageError, setTriageError] = useState("");
 
   const label = node.hostname || node.name;
   const mcpTools = node.mcp_tools ?? [];
@@ -646,6 +705,45 @@ const NodeInspectorPopover = memo(function NodeInspectorPopover({
   const handleOpenTerminal = () => {
     setTerminalCollapsed(false);
     dispatchTerminalAction({ kind: "new-tab", nodeId: node.node_id });
+  };
+
+  const handleTriage = async () => {
+    if (!getAdminKey()) {
+      setTriageError("Admin key required for fault triage.");
+      return;
+    }
+    setTriageBusy(true);
+    setTriageError("");
+    try {
+      const report = await requestNodeTriage(node.node_id);
+      setTriage(report);
+      pushToast({
+        tone: "success",
+        title: `${label}: triage from ${report.advisor_node}`,
+        detail: `${report.sample_count} samples over ${Math.max(1, Math.round(report.window_ms / 1000))}s`,
+      });
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      setTriageError(message);
+      pushToast({ tone: "danger", title: `Triage failed on ${label}`, detail: message });
+    } finally {
+      setTriageBusy(false);
+    }
+  };
+
+  const handleStageTriageCommand = () => {
+    if (!triage) return;
+    // Type the command into the node's terminal; the operator presses Enter.
+    dispatchTerminalAction({
+      kind: "stage-command",
+      nodeId: node.node_id,
+      command: triage.command,
+    });
+    pushToast({
+      tone: "info",
+      title: "Command staged in node terminal",
+      detail: "Press Enter to run it.",
+    });
   };
 
   return (
@@ -763,6 +861,53 @@ const NodeInspectorPopover = memo(function NodeInspectorPopover({
               ))
             )}
           </ul>
+        )}
+      </div>
+
+      <div className="mt-2.5 pt-2 border-t border-border/70">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[10px] uppercase tracking-wider text-muted">Fault triage</span>
+          <button
+            type="button"
+            disabled={triageBusy}
+            onClick={() => void handleTriage()}
+            className="btn px-2 py-0.5 text-[10px]"
+            title="Ask a healthy warm node to root-cause this node's telemetry window"
+          >
+            {triageBusy ? "Running…" : "Run Triage"}
+          </button>
+        </div>
+        {triageError && (
+          <p className="mt-1 text-[10px] text-destructive break-words">{triageError}</p>
+        )}
+        {triage ? (
+          <div className="mt-1.5 rounded border border-border/70 bg-recessed/70 p-2 text-[10px]">
+            <div className="text-muted metric-num">
+              advisor <span className="text-foreground font-medium">{triage.advisor_node}</span>
+              {" · "}
+              {triage.sample_count} samples · {Math.max(1, Math.round(triage.window_ms / 1000))}s
+            </div>
+            <p className="mt-1 text-foreground leading-snug break-words">{triage.hypothesis}</p>
+            <code className="mt-1.5 block rounded bg-panel px-1.5 py-1 font-mono text-[10px] text-accent break-all">
+              {triage.command}
+            </code>
+            <button
+              type="button"
+              onClick={handleStageTriageCommand}
+              className="btn btn-primary mt-1.5 w-full px-2 py-1 text-[10px]"
+              title="Open this node's terminal and type the command without running it"
+            >
+              Stage in Node Terminal
+            </button>
+          </div>
+        ) : (
+          !triageBusy &&
+          !triageError && (
+            <p className="mt-1 text-[10px] text-muted">
+              Packs recent RTT, thermals, VRAM and NIC samples and asks a healthy warm node for a
+              root cause.
+            </p>
+          )
         )}
       </div>
     </aside>

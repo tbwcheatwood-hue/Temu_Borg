@@ -10,25 +10,25 @@
 //! - `/api/node/*`: Ed25519-signed requests from nodes this node trusts.
 
 use crate::auth::NonceCache;
-use crate::control::swarm_broker::NodeClient;
 use crate::control::SwarmControl;
+use crate::control::swarm_broker::NodeClient;
 use crate::data::limit::RateLimiter;
 use crate::data::streaming::ProxyClient;
 use crate::discovery::Beacon;
 use crate::hardware::traits::HardwareAdapter;
-use crate::identity::GatewayAuth;
 use crate::ide::{checkpoint, fs, tail, terminal};
-use crate::llama::{child_reusable, model_path_allowed, plan, LlamaBins, LlamaPlan, RpcPeer};
+use crate::identity::GatewayAuth;
+use crate::llama::{LlamaBins, LlamaPlan, RpcPeer, child_reusable, model_path_allowed, plan};
 use crate::lms::LmsAdapter;
 use crate::telemetry::TelemetryHub;
+use axum::Router as AxumRouter;
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::Router as AxumRouter;
 use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -37,12 +37,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tower_http::trace::TraceLayer;
 
-#[path = "../orch_http.rs"]
-mod orch_http;
 pub mod conversations;
 pub mod inference;
 pub mod node_api;
 pub mod nodes;
+#[path = "../orch_http.rs"]
+mod orch_http;
 
 pub use inference::ensure_loaded;
 
@@ -58,7 +58,11 @@ pub fn api_error(status: StatusCode, message: impl Into<String>) -> Response {
 }
 
 /// Error shape used for `/api` responses that carry a machine-readable failure category.
-pub fn api_error_with_category(status: StatusCode, category: &str, message: impl Into<String>) -> Response {
+pub fn api_error_with_category(
+    status: StatusCode,
+    category: &str,
+    message: impl Into<String>,
+) -> Response {
     (
         status,
         axum::Json(serde_json::json!({
@@ -74,7 +78,10 @@ pub fn api_error_with_category(status: StatusCode, category: &str, message: impl
 }
 
 /// OpenAI-style error for `/v1`.
-pub(super) fn openai_error(status: StatusCode, message: impl Into<String>) -> (StatusCode, axum::Json<serde_json::Value>) {
+pub(super) fn openai_error(
+    status: StatusCode,
+    message: impl Into<String>,
+) -> (StatusCode, axum::Json<serde_json::Value>) {
     (
         status,
         axum::Json(serde_json::json!({
@@ -111,7 +118,15 @@ pub struct GatewayState {
     pub terminals: Arc<crate::ide::terminal::TerminalSessionRegistry>,
     pub tool_approvals: Arc<crate::tools::approval::ToolApprovalGate>,
     pub compacting_conversations: Arc<Mutex<HashSet<String>>>,
+    /// Tailscale `whois` cache for incoming tailnet peers.
+    pub whois: Arc<crate::identity_whois::WhoisCache>,
+    /// Bounded per-node telemetry ring buffers used by fault triage.
+    pub triage: Arc<crate::control::triage::TriageRegistry>,
 }
+
+/// Resolved caller identity, stamped onto the request by middleware.
+#[derive(Clone, Debug)]
+pub struct CallerWhois(pub crate::identity_whois::WhoisResolution);
 
 /// Optional llama.cpp process. Absent binaries leave this idle.
 pub struct LlamaRuntime {
@@ -196,7 +211,8 @@ impl LlamaRuntime {
                 let _ = existing.wait();
             }
         }
-        let mut cmd = crate::llama::command(argv).ok_or_else(|| "empty llama-server command".to_string())?;
+        let mut cmd =
+            crate::llama::command(argv).ok_or_else(|| "empty llama-server command".to_string())?;
         let spawned = cmd
             .spawn()
             .map_err(|e| format!("failed to start llama-server: {e}"))?;
@@ -221,7 +237,10 @@ pub fn app(state: GatewayState) -> AxumRouter {
         .route("/v1/models", get(inference::list_models))
         .route("/v1/chat/completions", post(inference::chat_completions))
         .route("/v1/agent/completions", post(crate::data::agent::handle))
-        .route("/v1/workspace/{name}", get(crate::data::agent::workspace_png))
+        .route(
+            "/v1/workspace/{name}",
+            get(crate::data::agent::workspace_png),
+        )
         .route("/v1/ollama/models", get(crate::data::agent::ollama_models))
         .route("/v1/embeddings", post(inference::embeddings))
         .route("/orchestrator/status", get(orch_http::status))
@@ -229,28 +248,67 @@ pub fn app(state: GatewayState) -> AxumRouter {
         .route("/orchestrator/workflows", get(orch_http::list_workflows))
         .route("/orchestrator/tasks", post(orch_http::submit_task))
         .route("/orchestrator/tasks/{id}", get(orch_http::get_task))
-        .route("/orchestrator/tasks/{id}/cancel", post(orch_http::cancel_task))
+        .route(
+            "/orchestrator/tasks/{id}/cancel",
+            post(orch_http::cancel_task),
+        )
         .route("/orchestrator/consensus/{id}", get(orch_http::consensus))
-        .route("/orchestrator/circuit-breakers", get(orch_http::circuit_breakers))
+        .route(
+            "/orchestrator/circuit-breakers",
+            get(orch_http::circuit_breakers),
+        )
         .route("/orchestrator/gpus", get(orch_http::gpus))
         .route("/orchestrator/metrics", get(orch_http::metrics))
-        .layer(axum::middleware::from_fn_with_state(state.clone(), rate_limit))
-        .layer(axum::middleware::from_fn_with_state(state.clone(), require_api_key));
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_api_key,
+        ));
     let admin: AxumRouter<GatewayState> = AxumRouter::new()
         .route("/api/nodes", get(nodes::list_nodes))
         .route("/api/nodes/add", post(nodes::add_node))
-        .route("/api/nodes/discover-tailscale", post(nodes::discover_tailscale_peers))
-        .route("/api/nodes/test-fanout", post(nodes::test_multi_node_fanout))
-        .route("/api/nodes/{node_id}", get(nodes::get_node).delete(nodes::remove_node))
+        .route(
+            "/api/nodes/discover-tailscale",
+            post(nodes::discover_tailscale_peers),
+        )
+        .route(
+            "/api/nodes/test-fanout",
+            post(nodes::test_multi_node_fanout),
+        )
+        .route(
+            "/api/nodes/{node_id}",
+            get(nodes::get_node).delete(nodes::remove_node),
+        )
         .route("/api/nodes/{node_id}/trust", post(nodes::set_node_trust))
         .route("/api/nodes/{node_id}/connect", post(nodes::connect_node))
-        .route("/api/nodes/{node_id}/disconnect", post(nodes::disconnect_node))
-        .route("/api/nodes/{node_id}/reconnect", post(nodes::reconnect_node))
-        .route("/api/nodes/{node_id}/endpoints", post(nodes::add_node_endpoint))
-        .route("/api/nodes/{node_id}/workloads", post(nodes::set_node_workloads))
+        .route(
+            "/api/nodes/{node_id}/disconnect",
+            post(nodes::disconnect_node),
+        )
+        .route(
+            "/api/nodes/{node_id}/reconnect",
+            post(nodes::reconnect_node),
+        )
+        .route(
+            "/api/nodes/{node_id}/endpoints",
+            post(nodes::add_node_endpoint),
+        )
+        .route(
+            "/api/nodes/{node_id}/workloads",
+            post(nodes::set_node_workloads),
+        )
         .route("/api/nodes/{node_id}/drain", post(nodes::drain_node))
-        .route("/api/nodes/{node_id}/settings", post(nodes::update_node_settings))
-        .route("/api/nodes/{node_id}/test-inference", post(nodes::test_node_inference))
+        .route(
+            "/api/nodes/{node_id}/settings",
+            post(nodes::update_node_settings),
+        )
+        .route(
+            "/api/nodes/{node_id}/test-inference",
+            post(nodes::test_node_inference),
+        )
         .route(
             "/api/nodes/{node_id}/ide/fs/{*rest}",
             get(fs::proxy_node_fs)
@@ -260,18 +318,47 @@ pub fn app(state: GatewayState) -> AxumRouter {
         )
         .route("/api/network/diagnostics", get(nodes::network_diagnostics))
         .route("/api/roles", post(nodes::set_role))
-        .route("/api/roles/{role}", axum::routing::delete(nodes::delete_role))
-        .route("/api/scheduling", get(nodes::get_scheduling).post(nodes::set_scheduling))
-        .route("/api/tools", get(nodes::list_tools).post(nodes::register_tool))
+        .route(
+            "/api/roles/{role}",
+            axum::routing::delete(nodes::delete_role),
+        )
+        .route(
+            "/api/scheduling",
+            get(nodes::get_scheduling).post(nodes::set_scheduling),
+        )
+        .route(
+            "/api/tools",
+            get(nodes::list_tools).post(nodes::register_tool),
+        )
         .route("/api/tools/{id}/execute", post(nodes::execute_tool))
-        .route("/api/tools/capabilities", get(crate::data::agent::list_capabilities).post(crate::data::agent::set_capability))
+        .route(
+            "/api/tools/capabilities",
+            get(crate::data::agent::list_capabilities).post(crate::data::agent::set_capability),
+        )
         .route("/api/mcp/registry", get(nodes::mcp_registry))
         .route("/api/mcp/dispatch", post(nodes::mcp_dispatch))
-        .layer(axum::middleware::from_fn_with_state(state.clone(), require_admin_key))
-        .layer(axum::middleware::from_fn_with_state(state.clone(), require_allowed_origin));
+        .route(
+            "/api/mcp/lockdown",
+            get(nodes::get_mcp_lockdown).post(nodes::set_mcp_lockdown),
+        )
+        .route("/api/nodes/{node_id}/triage", post(nodes::triage_node))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_admin_key,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_allowed_origin,
+        ));
     let pipelines_router: AxumRouter<GatewayState> = AxumRouter::new()
-        .route("/api/mcp/approvals/{approval_id}", post(nodes::resolve_mcp_approval))
-        .route("/api/agent/approvals/{approval_id}", post(crate::data::agent::resolve_approval))
+        .route(
+            "/api/mcp/approvals/{approval_id}",
+            post(nodes::resolve_mcp_approval),
+        )
+        .route(
+            "/api/agent/approvals/{approval_id}",
+            post(crate::data::agent::resolve_approval),
+        )
         .route(
             "/api/conversations",
             get(conversations::list_conversations)
@@ -295,22 +382,39 @@ pub fn app(state: GatewayState) -> AxumRouter {
         .route("/api/pipelines/{id}", get(nodes::pipeline_get))
         .route("/api/pipelines/{id}/events", get(nodes::pipeline_events))
         .route("/api/swarm/tail", get(tail::tail_sse))
-        .layer(axum::middleware::from_fn_with_state(state.clone(), require_any_key))
-        .layer(axum::middleware::from_fn_with_state(state.clone(), require_allowed_origin));
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_any_key,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_allowed_origin,
+        ));
     // IDE surface: restricted to loopback (127.0.0.1 / ::1) unless
     // `ide.allow_remote = true`. The file explorer and terminal REST APIs
     // require the admin key; the terminal WebSocket authenticates on the
     // first frame (admin key) or Bearer header.
-    let ide_fs = fs::router().layer(axum::middleware::from_fn_with_state(state.clone(), require_admin_key));
-    let ide_ckpt = checkpoint::router().layer(axum::middleware::from_fn_with_state(state.clone(), require_admin_key));
-    let ide_term_rest =
-        terminal::rest_router().layer(axum::middleware::from_fn_with_state(state.clone(), require_admin_key));
+    let ide_fs = fs::router().layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        require_admin_key,
+    ));
+    let ide_ckpt = checkpoint::router().layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        require_admin_key,
+    ));
+    let ide_term_rest = terminal::rest_router().layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        require_admin_key,
+    ));
     let ide = AxumRouter::new()
         .nest("/api/fs", ide_fs)
         .merge(ide_ckpt)
         .merge(ide_term_rest)
         .merge(terminal::ws_router())
-        .layer(axum::middleware::from_fn_with_state(state.clone(), require_ide_loopback));
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_ide_loopback,
+        ));
     // `/api/node/identity` and `/api/node/probe` are unauthenticated, like a beacon.
     // The other `/api/node/*` routes authenticate by signature inside each handler.
     let node_api: AxumRouter<GatewayState> = AxumRouter::new()
@@ -320,16 +424,25 @@ pub fn app(state: GatewayState) -> AxumRouter {
         .route("/api/node/trust", get(node_api::node_trust_handler))
         .route("/api/node/models", get(node_api::node_models_handler))
         .route("/api/node/models/load", post(node_api::node_load_handler))
-        .route("/api/node/models/unload", post(node_api::node_unload_handler))
+        .route(
+            "/api/node/models/unload",
+            post(node_api::node_unload_handler),
+        )
         .route(
             "/api/node/ide/fs/{*rest}",
-            get(fs::node_ide_fs).post(fs::node_ide_fs).put(fs::node_ide_fs).delete(fs::node_ide_fs),
+            get(fs::node_ide_fs)
+                .post(fs::node_ide_fs)
+                .put(fs::node_ide_fs)
+                .delete(fs::node_ide_fs),
         );
     let worker_api: AxumRouter<GatewayState> = AxumRouter::new()
         .route("/api/node/drain", post(nodes::drain_self))
         .route("/api/mcp/tools", get(nodes::list_local_mcp_tools))
         .route("/api/mcp/execute", post(nodes::execute_local_mcp_tool))
-        .layer(axum::middleware::from_fn_with_state(state.clone(), require_worker_or_key));
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_worker_or_key,
+        ));
     AxumRouter::new()
         .route("/", get(root_redirect))
         .route("/health", get(health))
@@ -342,6 +455,10 @@ pub fn app(state: GatewayState) -> AxumRouter {
         .merge(worker_api)
         .merge(ide)
         .layer(DefaultBodyLimit::max(state.max_body_bytes))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            stamp_caller_identity,
+        ))
         .layer(axum::middleware::from_fn(cors_middleware))
         .layer(
             TraceLayer::new_for_http().make_span_with(|request: &axum::http::Request<_>| {
@@ -353,6 +470,24 @@ pub fn app(state: GatewayState) -> AxumRouter {
             }),
         )
         .with_state(state)
+}
+
+/// Resolve the Tailscale identity of a CGNAT peer once per TTL, then attach it
+/// to the request. LAN peers are never looked up, so nothing changes for them.
+async fn stamp_caller_identity(
+    State(state): State<GatewayState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip());
+    if let Some(ip) = peer_ip.filter(|ip| crate::identity_whois::is_tailnet(*ip)) {
+        let resolution = state.whois.resolve(ip).await;
+        req.extensions_mut().insert(CallerWhois(resolution));
+    }
+    next.run(req).await
 }
 
 // ---------------------------------------------------------------------------
@@ -372,15 +507,28 @@ fn bearer(req: &Request) -> Option<&str> {
 pub struct VerifiedPeerNode(pub crate::identity::NodeId);
 
 /// Verify either Bearer key or Ed25519 signed node request headers from a trusted peer.
-async fn verify_signed_node_request(state: &GatewayState, req: Request) -> Result<Request, Box<Response>> {
+async fn verify_signed_node_request(
+    state: &GatewayState,
+    req: Request,
+) -> Result<Request, Box<Response>> {
     let (mut parts, body) = req.into_parts();
     let bytes = axum::body::to_bytes(body, state.max_body_bytes)
         .await
-        .map_err(|_| Box::new(api_error(StatusCode::PAYLOAD_TOO_LARGE, "body too large or unreadable")))?;
+        .map_err(|_| {
+            Box::new(api_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "body too large or unreadable",
+            ))
+        })?;
     let auth = crate::auth::NodeRequestAuth::parse(&parts.headers)
         .map_err(|e| Box::new(api_error(StatusCode::UNAUTHORIZED, e.to_string())))?;
-    auth.verify(parts.method.as_str(), parts.uri.path(), &bytes, &state.nonces)
-        .map_err(|e| Box::new(api_error(StatusCode::UNAUTHORIZED, e.to_string())))?;
+    auth.verify(
+        parts.method.as_str(),
+        parts.uri.path(),
+        &bytes,
+        &state.nonces,
+    )
+    .map_err(|e| Box::new(api_error(StatusCode::UNAUTHORIZED, e.to_string())))?;
     if !state.swarm.is_trusted_node(&auth.node_id) {
         return Err(Box::new(api_error(
             StatusCode::FORBIDDEN,
@@ -407,7 +555,11 @@ async fn require_api_key(State(state): State<GatewayState>, req: Request, next: 
 }
 
 /// Admin-key check for the operator API.
-async fn require_admin_key(State(state): State<GatewayState>, req: Request, next: Next) -> Response {
+async fn require_admin_key(
+    State(state): State<GatewayState>,
+    req: Request,
+    next: Next,
+) -> Response {
     if state.auth.check_admin_key(bearer(&req)) {
         return next.run(req).await;
     }
@@ -424,7 +576,11 @@ async fn require_any_key(State(state): State<GatewayState>, req: Request, next: 
 }
 
 /// Accepts Ed25519-signed trusted-peer requests OR Bearer gateway/admin keys.
-async fn require_worker_or_key(State(state): State<GatewayState>, req: Request, next: Next) -> Response {
+async fn require_worker_or_key(
+    State(state): State<GatewayState>,
+    req: Request,
+    next: Next,
+) -> Response {
     if req.headers().contains_key(crate::auth::HDR_NODE_ID) {
         return match verify_signed_node_request(&state, req).await {
             Ok(verified_req) => next.run(verified_req).await,
@@ -452,7 +608,9 @@ async fn cors_middleware(req: Request, next: Next) -> Response {
         .map(str::to_string);
 
     let allowed_origin = match origin.as_deref() {
-        Some(o) if crate::data::orchestrate::origin_allowed(Some(o), host.as_deref()) => Some(o.to_string()),
+        Some(o) if crate::data::orchestrate::origin_allowed(Some(o), host.as_deref()) => {
+            Some(o.to_string())
+        }
         Some(_) => None,
         None => Some("*".to_string()),
     };
@@ -486,15 +644,23 @@ fn apply_cors_headers(headers: &mut axum::http::HeaderMap, origin: Option<&str>)
     );
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        header::HeaderValue::from_static("X-Swarm-Node-Id, X-Swarm-Node-Name, X-Swarm-Affinity-Hit, X-Swarm-Failover"),
+        header::HeaderValue::from_static(
+            "X-Swarm-Node-Id, X-Swarm-Node-Name, X-Swarm-Affinity-Hit, X-Swarm-Failover",
+        ),
     );
     headers.insert(header::VARY, header::HeaderValue::from_static("Origin"));
 }
 
 /// Reject browser cross-origin admin requests from public/non-local origins.
 async fn require_allowed_origin(req: Request, next: Next) -> Response {
-    let origin = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok());
-    let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok());
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok());
     if !crate::data::orchestrate::origin_allowed(origin, host) {
         return api_error(StatusCode::FORBIDDEN, "cross-origin admin request blocked");
     }
@@ -509,7 +675,9 @@ pub(crate) fn check_ide_access(
 ) -> Result<(), &'static str> {
     if !allow_remote {
         if !peer_ip.is_some_and(crate::data::orchestrate::is_loopback_peer) {
-            return Err("IDE endpoints are restricted to loopback (127.0.0.1 / ::1); set ide.allow_remote = true or LM_SWARM_IDE_ALLOW_REMOTE=true to enable remote access");
+            return Err(
+                "IDE endpoints are restricted to loopback (127.0.0.1 / ::1); set ide.allow_remote = true or LM_SWARM_IDE_ALLOW_REMOTE=true to enable remote access",
+            );
         }
         if !crate::data::orchestrate::is_loopback_origin(origin) {
             return Err("IDE origin must be loopback");
@@ -521,9 +689,19 @@ pub(crate) fn check_ide_access(
 }
 
 /// Restrict `/api/fs/*` and `/api/terminal` to loopback peers unless `ide.allow_remote` is enabled.
-async fn require_ide_loopback(State(state): State<GatewayState>, req: Request, next: Next) -> Response {
-    let origin = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok());
-    let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
+async fn require_ide_loopback(
+    State(state): State<GatewayState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok());
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok());
     let peer_ip = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -555,10 +733,15 @@ async fn telemetry_ws(
     State(state): State<GatewayState>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let origin = headers.get(header::ORIGIN).and_then(|value| value.to_str().ok());
-    let host = headers.get(header::HOST).and_then(|value| value.to_str().ok());
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok());
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok());
     if !crate::data::orchestrate::origin_allowed(origin, host) {
-        return openai_error(StatusCode::FORBIDDEN, "websocket origin is not local").into_response();
+        return openai_error(StatusCode::FORBIDDEN, "websocket origin is not local")
+            .into_response();
     }
     // The key is not accepted in the URL. A query string is written into access logs.
     if q.contains_key("api_key") {
@@ -570,7 +753,15 @@ async fn telemetry_ws(
     }
     let auth = Arc::clone(&state.auth);
     let workspace = state.ide_workspace.clone();
-    ws.on_upgrade(move |socket| telemetry_socket(socket, state.telemetry.clone(), state.swarm.clone(), auth, workspace))
+    ws.on_upgrade(move |socket| {
+        telemetry_socket(
+            socket,
+            state.telemetry.clone(),
+            state.swarm.clone(),
+            auth,
+            workspace,
+        )
+    })
 }
 
 /// First text frame when auth is on: `{"api_key":"..."}`. Anything else is refused.
@@ -598,9 +789,10 @@ async fn telemetry_socket(
         }
     }
     if let Some(sample) = hub.latest().or_else(|| {
-        swarm.node_info(&swarm.identity()).and_then(|n| n.hardware).map(|hw| {
-            crate::telemetry::hardware_sample(swarm.identity(), hw, None)
-        })
+        swarm
+            .node_info(&swarm.identity())
+            .and_then(|n| n.hardware)
+            .map(|hw| crate::telemetry::hardware_sample(swarm.identity(), hw, None))
     }) {
         let text = serde_json::to_string(&sample).unwrap_or_default();
         if socket.send(Message::Text(text.into())).await.is_err() {
@@ -671,7 +863,10 @@ fn resolve_advertised_endpoint(state: &GatewayState) -> Option<String> {
 
 async fn node_identity(State(state): State<GatewayState>) -> Response {
     let Some(beacon) = (state.beacon)() else {
-        return api_error(StatusCode::SERVICE_UNAVAILABLE, "node identity is not available");
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "node identity is not available",
+        );
     };
     let mut val = serde_json::to_value(&beacon).unwrap_or_else(|_| serde_json::json!({}));
     let identity = state.swarm.identity();
@@ -701,9 +896,10 @@ async fn node_identity(State(state): State<GatewayState>) -> Response {
             .collect();
         (loaded, models_json, tc_count)
     };
-    let backend_installed = tokio::time::timeout(Duration::from_millis(500), state.lms.is_installed())
-        .await
-        .unwrap_or(false);
+    let backend_installed =
+        tokio::time::timeout(Duration::from_millis(500), state.lms.is_installed())
+            .await
+            .unwrap_or(false);
     let backend_status = if backend_installed {
         "online"
     } else {
@@ -742,7 +938,11 @@ async fn node_identity(State(state): State<GatewayState>) -> Response {
     if let Some(obj) = val.as_object_mut() {
         obj.insert(
             "hostname".into(),
-            serde_json::json!(info.as_ref().map(|n| n.hostname.clone()).unwrap_or_default()),
+            serde_json::json!(
+                info.as_ref()
+                    .map(|n| n.hostname.clone())
+                    .unwrap_or_default()
+            ),
         );
         obj.insert("os".into(), serde_json::json!(std::env::consts::OS));
         obj.insert("arch".into(), serde_json::json!(std::env::consts::ARCH));
@@ -770,7 +970,11 @@ async fn node_identity(State(state): State<GatewayState>) -> Response {
         );
         obj.insert(
             "state".into(),
-            serde_json::json!(info.as_ref().map(|n| n.operational_state()).unwrap_or("online")),
+            serde_json::json!(
+                info.as_ref()
+                    .map(|n| n.operational_state())
+                    .unwrap_or("online")
+            ),
         );
         obj.insert(
             "inference_backend".into(),
@@ -797,7 +1001,11 @@ async fn node_identity(State(state): State<GatewayState>) -> Response {
         );
         obj.insert(
             "pinned_models".into(),
-            serde_json::json!(info.as_ref().map(|n| n.pinned_models.clone()).unwrap_or_default()),
+            serde_json::json!(
+                info.as_ref()
+                    .map(|n| n.pinned_models.clone())
+                    .unwrap_or_default()
+            ),
         );
         obj.insert(
             "lock_loaded_model".into(),
@@ -840,7 +1048,6 @@ async fn probe_sink(
     }
 }
 
-
 async fn root_redirect() -> axum::response::Redirect {
     axum::response::Redirect::to("/health")
 }
@@ -856,9 +1063,10 @@ async fn health(State(state): State<GatewayState>) -> axum::Json<serde_json::Val
         .read()
         .unwrap()
         .loaded_models_on(&identity);
-    let backend_installed = tokio::time::timeout(Duration::from_millis(500), state.lms.is_installed())
-        .await
-        .unwrap_or(false);
+    let backend_installed =
+        tokio::time::timeout(Duration::from_millis(500), state.lms.is_installed())
+            .await
+            .unwrap_or(false);
     let backend_status = if backend_installed {
         "online"
     } else {
@@ -921,7 +1129,6 @@ fn thermal_body(hw: Option<&crate::hardware::traits::HardwareSnapshot>) -> serde
     })
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::node_api::model_field;
@@ -963,7 +1170,10 @@ mod tests {
 
     #[test]
     fn model_field_requires_a_non_empty_string() {
-        assert_eq!(model_field(&serde_json::json!({ "model": "m" })).unwrap(), "m");
+        assert_eq!(
+            model_field(&serde_json::json!({ "model": "m" })).unwrap(),
+            "m"
+        );
         assert!(model_field(&serde_json::json!({ "model": "" })).is_err());
         assert!(model_field(&serde_json::json!({ "model": 7 })).is_err());
         assert!(model_field(&serde_json::json!({})).is_err());
@@ -982,7 +1192,10 @@ mod tests {
 
     #[test]
     fn telemetry_auth_is_a_json_message_not_a_query_string() {
-        assert_eq!(parse_telemetry_auth(r#"{"api_key":"secret"}"#).as_deref(), Some("secret"));
+        assert_eq!(
+            parse_telemetry_auth(r#"{"api_key":"secret"}"#).as_deref(),
+            Some("secret")
+        );
         assert!(parse_telemetry_auth("api_key=secret").is_none());
         assert!(parse_telemetry_auth(r#"{"api_key":""}"#).is_none());
         assert!(parse_telemetry_auth("{}").is_none());
@@ -1048,7 +1261,12 @@ mod tests {
             store.clone(),
             Arc::clone(&reg),
         ));
-        swarm.register_self("id-node".into(), std::env::consts::OS.into(), std::env::consts::ARCH.into(), 8080);
+        swarm.register_self(
+            "id-node".into(),
+            std::env::consts::OS.into(),
+            std::env::consts::ARCH.into(),
+            8080,
+        );
         swarm.update_hardware(
             ident.id(),
             HardwareSnapshot {
@@ -1129,20 +1347,38 @@ mod tests {
             limiter: Arc::new(RateLimiter::new(0)),
             probe_limiter: Arc::new(RateLimiter::new(10)),
             beacon,
-            llama: Arc::new(LlamaRuntime::new(false, LlamaBins { server: None, rpc: None }, 0, None, None)),
-            orchestrator: crate::orchestrator::Orchestrator::new(cfg.orchestrator.clone(), Some(store)),
+            llama: Arc::new(LlamaRuntime::new(
+                false,
+                LlamaBins {
+                    server: None,
+                    rpc: None,
+                },
+                0,
+                None,
+                None,
+            )),
+            orchestrator: crate::orchestrator::Orchestrator::new(
+                cfg.orchestrator.clone(),
+                Some(store),
+            ),
             ide_workspace: crate::ide::fs::IdeWorkspace::new(dir.path().join("ws")),
             ide_snapshots: Arc::new(crate::ide::patch::IdeSnapshotStore::new()),
             ide_allow_remote: false,
             terminals: Arc::new(crate::ide::terminal::TerminalSessionRegistry::new()),
             tool_approvals: Arc::new(crate::tools::approval::ToolApprovalGate::new()),
             compacting_conversations: Arc::new(Mutex::new(HashSet::new())),
+            whois: Arc::new(crate::identity_whois::WhoisCache::from_defaults()),
+            triage: Arc::new(crate::control::triage::TriageRegistry::new()),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let router_app = app(state);
         tokio::spawn(async move {
-            let _ = axum::serve(listener, router_app.into_make_service_with_connect_info::<SocketAddr>()).await;
+            let _ = axum::serve(
+                listener,
+                router_app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
         });
 
         let body: serde_json::Value = reqwest::get(format!("http://{addr}/api/node/identity"))
@@ -1155,7 +1391,10 @@ mod tests {
         assert_eq!(body["daemon_version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(body["state"], "online");
         if let Some(ep) = body["advertised_endpoint"].as_str() {
-            assert!(!ep.contains("0.0.0.0"), "unexpected unspecified endpoint: {ep}");
+            assert!(
+                !ep.contains("0.0.0.0"),
+                "unexpected unspecified endpoint: {ep}"
+            );
         }
         assert_eq!(body["gpus"].as_array().unwrap().len(), 1);
         assert_eq!(body["gpus"][0]["utilization_percent"], 37.5);
@@ -1164,6 +1403,10 @@ mod tests {
         assert_eq!(body["model_details"].as_array().unwrap().len(), 1);
         assert_eq!(body["model_details"][0]["id"], "qwen-local");
         assert!(body["mcp_tools"].is_array());
-        assert!(crate::discovery::Beacon::from_bytes(&serde_json::to_vec(&body).unwrap()).unwrap().verify());
+        assert!(
+            crate::discovery::Beacon::from_bytes(&serde_json::to_vec(&body).unwrap())
+                .unwrap()
+                .verify()
+        );
     }
 }

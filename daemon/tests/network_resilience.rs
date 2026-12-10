@@ -11,26 +11,26 @@ use lm_swarm_daemon::control::{ConnectionState, PeerAvailability, SwarmControl, 
 use lm_swarm_daemon::data::limit::RateLimiter;
 use lm_swarm_daemon::data::routing::Router;
 use lm_swarm_daemon::data::streaming::ProxyClient;
-use lm_swarm_daemon::data::{app, GatewayState};
+use lm_swarm_daemon::data::{GatewayState, app};
 use lm_swarm_daemon::discovery::beacon::{
-    run_udp_supervisor, UdpDiscoveryOptions, MAX_BEACON_BYTES, MAX_PEERS,
+    MAX_BEACON_BYTES, MAX_PEERS, UdpDiscoveryOptions, run_udp_supervisor,
 };
 use lm_swarm_daemon::discovery::mdns::{peer_from_txt, txt_value};
 use lm_swarm_daemon::discovery::{
-    build_own_beacon, format_http_origin, Beacon, DiscoveryDiagnostics, DiscoveryEvent,
-    DiscoveryState, NetworkType, PeerInfo, SubnetFilter, UdpDiscovery,
+    Beacon, DiscoveryDiagnostics, DiscoveryEvent, DiscoveryState, NetworkType, PeerInfo,
+    SubnetFilter, UdpDiscovery, build_own_beacon, format_http_origin,
 };
 use lm_swarm_daemon::hardware::traits::{GpuInfo, HardwareAdapter, HardwareSnapshot};
 use lm_swarm_daemon::identity::{GatewayAuth, NodeId, NodeIdentity, TrustState};
-use lm_swarm_daemon::llama::LlamaBins;
 use lm_swarm_daemon::link::{
-    select_best_route, DiscoverySource, EndpointQualityTracker, EndpointTrust,
-    LinkQualityTier, PeerEndpoint, RoutePreference, RouteSelectionPolicy, TcpLinkProber,
+    DiscoverySource, EndpointQualityTracker, EndpointTrust, LinkQualityTier, PeerEndpoint,
+    RoutePreference, RouteSelectionPolicy, TcpLinkProber, select_best_route,
 };
+use lm_swarm_daemon::llama::LlamaBins;
 use lm_swarm_daemon::lms::{LmsModel, MockLmsAdapter};
+use lm_swarm_daemon::orchestrator::Orchestrator;
 use lm_swarm_daemon::orchestrator::breaker::BreakerState;
 use lm_swarm_daemon::orchestrator::select::{self, ModelCand};
-use lm_swarm_daemon::orchestrator::Orchestrator;
 use lm_swarm_daemon::registry::ModelRegistry;
 use lm_swarm_daemon::store::Store;
 use std::collections::HashSet;
@@ -97,7 +97,12 @@ async fn spawn_test_node(
         Arc::clone(&store),
         Arc::new(RwLock::new(ModelRegistry::new())),
     ));
-    swarm.register_self(identity.name.clone(), "linux".into(), "x86_64".into(), addr.port());
+    swarm.register_self(
+        identity.name.clone(),
+        "linux".into(),
+        "x86_64".into(),
+        addr.port(),
+    );
 
     let lms = MockLmsAdapter::default();
     for model in &models {
@@ -107,7 +112,10 @@ async fn spawn_test_node(
             ..LmsModel::default()
         });
         lms.loaded.write().unwrap().push(model.clone());
-        lms.sizes.write().unwrap().insert(model.clone(), 1_000_000_000);
+        lms.sizes
+            .write()
+            .unwrap()
+            .insert(model.clone(), 1_000_000_000);
     }
 
     let signing_for_beacon = signing.clone();
@@ -138,7 +146,8 @@ async fn spawn_test_node(
         identity.public_key_hex(),
         Duration::from_secs(5),
     ));
-    let tools = Arc::new(lm_swarm_daemon::tools::ToolService::bootstrap(&config.tools, &data_dir).await);
+    let tools =
+        Arc::new(lm_swarm_daemon::tools::ToolService::bootstrap(&config.tools, &data_dir).await);
     let mcp_router = Arc::new(lm_swarm_daemon::mcp::distributed::SwarmToolRouter::new(
         Arc::clone(&swarm),
         Arc::clone(&tools),
@@ -174,7 +183,10 @@ async fn spawn_test_node(
         beacon,
         llama: Arc::new(lm_swarm_daemon::data::gateway::LlamaRuntime::new(
             false,
-            LlamaBins { server: None, rpc: None },
+            LlamaBins {
+                server: None,
+                rpc: None,
+            },
             0,
             None,
             None,
@@ -187,19 +199,28 @@ async fn spawn_test_node(
         tool_approvals: Arc::new(lm_swarm_daemon::tools::approval::ToolApprovalGate::new()),
         compacting_conversations: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         swarm,
+        whois: std::sync::Arc::new(lm_swarm_daemon::identity_whois::WhoisCache::from_defaults()),
+        triage: std::sync::Arc::new(lm_swarm_daemon::control::triage::TriageRegistry::new()),
     };
 
     let (stop, stop_rx) = tokio::sync::oneshot::channel();
     let router = app(state.clone());
     tokio::spawn(async move {
-        let _ = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
-            .with_graceful_shutdown(async move {
-                let _ = stop_rx.await;
-            })
-            .await;
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = stop_rx.await;
+        })
+        .await;
     });
 
-    RunningNode { addr, state, stop: Some(stop) }
+    RunningNode {
+        addr,
+        state,
+        stop: Some(stop),
+    }
 }
 
 fn spawn_counting_completion_server(counter: Arc<AtomicUsize>, reply: &'static str) -> SocketAddr {
@@ -318,16 +339,30 @@ async fn test_01_and_02_multi_node_discovery_and_scalability_bounds() {
 
     // Multiple peers joining via UDP beacons + scalability past MAX_PEERS.
     assert!(disc.ingest(b_b, "10.0.0.2:9101".parse().unwrap()).is_some());
-    assert!(disc.ingest(signed_beacon(&c_ident, 8082, 1234), "10.0.0.3:9101".parse().unwrap()).is_some());
+    assert!(
+        disc.ingest(
+            signed_beacon(&c_ident, 8082, 1234),
+            "10.0.0.3:9101".parse().unwrap()
+        )
+        .is_some()
+    );
 
     for i in 0..(MAX_PEERS + 30) {
         let p_ident = NodeIdentity::generate(format!("node-{i}")).unwrap();
         let beacon = signed_beacon(&p_ident, 8080, 1234);
-        let ip = IpAddr::V4(Ipv4Addr::new(10, 1, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8));
+        let ip = IpAddr::V4(Ipv4Addr::new(
+            10,
+            1,
+            ((i >> 8) & 0xff) as u8,
+            (i & 0xff) as u8,
+        ));
         let _ = disc.ingest(beacon, SocketAddr::new(ip, 9101));
     }
     let unique_ids: HashSet<NodeId> = disc.peers().into_iter().map(|p| p.node_id).collect();
-    assert!(unique_ids.len() <= MAX_PEERS, "peer table must stay bounded at {MAX_PEERS}");
+    assert!(
+        unique_ids.len() <= MAX_PEERS,
+        "peer table must stay bounded at {MAX_PEERS}"
+    );
 }
 
 #[tokio::test]
@@ -395,7 +430,9 @@ async fn test_01b_udp_multicast_initializes_and_discovers_across_nodes() {
     // while in multicast-capable environments the multicast packet arrives directly.
     let got = tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(ev) = rx_a.recv().await {
-            if let DiscoveryEvent::PeerDiscovered(p) = ev && p.node_id == b_id {
+            if let DiscoveryEvent::PeerDiscovered(p) = ev
+                && p.node_id == b_id
+            {
                 return Some(p);
             }
         }
@@ -491,7 +528,15 @@ async fn test_04_and_05_udp_timeout_with_healthy_tcp_and_dhcp_address_change() {
     let worker_ident = NodeIdentity::generate("worker".into()).unwrap();
     let worker_id = worker_ident.id();
 
-    let coord = spawn_test_node(coord_ident, "127.0.0.1:0", root.path().join("c"), 1234, vec![], &[]).await;
+    let coord = spawn_test_node(
+        coord_ident,
+        "127.0.0.1:0",
+        root.path().join("c"),
+        1234,
+        vec![],
+        &[],
+    )
+    .await;
     let worker1 = spawn_test_node(
         worker_ident.clone(),
         "127.0.0.1:0",
@@ -513,7 +558,10 @@ async fn test_04_and_05_udp_timeout_with_healthy_tcp_and_dhcp_address_change() {
         DiscoverySource::UdpBroadcast,
         "sig-w1",
     );
-    coord.state.swarm.handle_discovery_event(DiscoveryEvent::PeerDiscovered(p1));
+    coord
+        .state
+        .swarm
+        .handle_discovery_event(DiscoveryEvent::PeerDiscovered(p1));
     coord.state.swarm.set_trust(worker_id, TrustState::Trusted);
 
     let monitor = HeartbeatMonitor::new(
@@ -528,10 +576,16 @@ async fn test_04_and_05_udp_timeout_with_healthy_tcp_and_dhcp_address_change() {
         },
     );
     monitor.tick().await;
-    assert_eq!(coord.state.swarm.connection_state(&worker_id), Some(ConnectionState::Connected));
+    assert_eq!(
+        coord.state.swarm.connection_state(&worker_id),
+        Some(ConnectionState::Connected)
+    );
 
     // Step 4: Simulate temporary UDP beacon timeout while TCP heartbeat is healthy.
-    coord.state.swarm.handle_discovery_event(DiscoveryEvent::PeerLost(worker_id));
+    coord
+        .state
+        .swarm
+        .handle_discovery_event(DiscoveryEvent::PeerLost(worker_id));
     let after_udp_loss = coord.state.swarm.node_info(&worker_id).unwrap();
     assert_eq!(after_udp_loss.connection_state, ConnectionState::Connected);
     assert!(coord.state.swarm.execution_ready(&worker_id));
@@ -557,9 +611,20 @@ async fn test_04_and_05_udp_timeout_with_healthy_tcp_and_dhcp_address_change() {
         DiscoverySource::UdpBroadcast,
         "sig-w2-dhcp",
     );
-    coord.state.swarm.handle_discovery_event(DiscoveryEvent::PeerDiscovered(p2));
+    coord
+        .state
+        .swarm
+        .handle_discovery_event(DiscoveryEvent::PeerDiscovered(p2));
     // Raw beacon alone preserves pending_address without trusting unverified move.
-    assert!(coord.state.swarm.node_info(&worker_id).unwrap().pending_address.is_some());
+    assert!(
+        coord
+            .state
+            .swarm
+            .node_info(&worker_id)
+            .unwrap()
+            .pending_address
+            .is_some()
+    );
 
     // Heartbeat tick verifies the candidate endpoint cryptographically via signed status
     // and fails over cleanly without creating a duplicate node.
@@ -570,7 +635,13 @@ async fn test_04_and_05_udp_timeout_with_healthy_tcp_and_dhcp_address_change() {
     assert_eq!(moved.connection_state, ConnectionState::Connected);
     assert!(coord.state.swarm.execution_ready(&worker_id));
     assert_eq!(
-        coord.state.swarm.all_nodes().into_iter().filter(|n| n.node_id == worker_id).count(),
+        coord
+            .state
+            .swarm
+            .all_nodes()
+            .into_iter()
+            .filter(|n| n.node_id == worker_id)
+            .count(),
         1
     );
 }
@@ -588,7 +659,15 @@ async fn test_06_and_07_simultaneous_wifi_ethernet_and_live_failover() {
     let eth_inf = spawn_counting_completion_server(Arc::clone(&eth_calls), "from-eth");
     let wifi_inf = spawn_counting_completion_server(Arc::clone(&wifi_calls), "from-wifi");
 
-    let coord = spawn_test_node(coord_ident, "127.0.0.1:0", root.path().join("c"), 1234, vec![], &[]).await;
+    let coord = spawn_test_node(
+        coord_ident,
+        "127.0.0.1:0",
+        root.path().join("c"),
+        1234,
+        vec![],
+        &[],
+    )
+    .await;
     let worker_eth = spawn_test_node(
         worker_ident.clone(),
         "127.0.0.1:0",
@@ -619,7 +698,10 @@ async fn test_06_and_07_simultaneous_wifi_ethernet_and_live_failover() {
         DiscoverySource::UdpBroadcast,
         "sig-eth",
     );
-    coord.state.swarm.handle_discovery_event(DiscoveryEvent::PeerDiscovered(p_eth));
+    coord
+        .state
+        .swarm
+        .handle_discovery_event(DiscoveryEvent::PeerDiscovered(p_eth));
     coord.state.swarm.set_trust(worker_id, TrustState::Trusted);
 
     // Register verified secondary Wi-Fi path under the SAME peer identity.
@@ -666,11 +748,28 @@ async fn test_06_and_07_simultaneous_wifi_ethernet_and_live_failover() {
         Some(220.0),
         None,
     );
-    coord.state.swarm.set_connection_state(worker_id, ConnectionState::Connected);
-    assert_eq!(coord.state.swarm.node_info(&worker_id).unwrap().active_endpoint, Some(worker_eth.addr));
+    coord
+        .state
+        .swarm
+        .set_connection_state(worker_id, ConnectionState::Connected);
+    assert_eq!(
+        coord
+            .state
+            .swarm
+            .node_info(&worker_id)
+            .unwrap()
+            .active_endpoint,
+        Some(worker_eth.addr)
+    );
 
     // Route and execute over Ethernet.
-    let target = coord.state.router.route("test-model").await.unwrap().unwrap();
+    let target = coord
+        .state
+        .router
+        .route("test-model")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(target.api_addr, worker_eth.addr);
     assert_eq!(target.backup_api_addrs, vec![worker_wifi.addr]);
     let resp = coord
@@ -703,7 +802,13 @@ async fn test_06_and_07_simultaneous_wifi_ethernet_and_live_failover() {
     assert_eq!(failed_over.connection_state, ConnectionState::Connected);
     assert_eq!(failed_over.availability, PeerAvailability::FailoverActive);
 
-    let target2 = coord.state.router.route("test-model").await.unwrap().unwrap();
+    let target2 = coord
+        .state
+        .router
+        .route("test-model")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(target2.api_addr, worker_wifi.addr);
     let resp2 = coord
         .state
@@ -732,7 +837,10 @@ fn test_08_link_quality_tiers_hysteresis_scheduler_and_orchestrator() {
     for i in 0..8 {
         poor.record_sample(i % 2 == 0, Some(120.0), Some(120.0), None, Some(40.0), None);
     }
-    assert!(matches!(poor.metrics().quality_tier, LinkQualityTier::Poor | LinkQualityTier::Fair));
+    assert!(matches!(
+        poor.metrics().quality_tier,
+        LinkQualityTier::Poor | LinkQualityTier::Fair
+    ));
 
     // Scheduler prefers healthy low-latency node over degraded node.
     let sched = SchedulingEngine::new();
@@ -856,7 +964,10 @@ async fn test_09_and_10_unreachable_circuit_breaker_and_simultaneous_reconnects(
     let target = peer_ids[0];
     swarm.record_failure(target);
     let after_one = swarm.node_info(&target).unwrap();
-    assert_eq!(after_one.availability, PeerAvailability::TemporarilyUnreachable);
+    assert_eq!(
+        after_one.availability,
+        PeerAvailability::TemporarilyUnreachable
+    );
     assert_eq!(after_one.connection_state, ConnectionState::Connected);
 
     swarm.record_failure(target);
@@ -865,9 +976,11 @@ async fn test_09_and_10_unreachable_circuit_breaker_and_simultaneous_reconnects(
     orch.observe_peer_network(&target.to_hex(), true, "unreachable");
     let status = orch.status_json();
     let breakers = status["circuit_breakers"].as_array().unwrap();
-    assert!(breakers.iter().any(|b| {
-        b["key"] == format!("node:{}", target.to_hex()) && b["state"] == "open"
-    }));
+    assert!(
+        breakers
+            .iter()
+            .any(|b| { b["key"] == format!("node:{}", target.to_hex()) && b["state"] == "open" })
+    );
 
     // Recovery closes the circuit breaker and removes it from open breakers list.
     swarm.record_recovery(target);
@@ -875,9 +988,11 @@ async fn test_09_and_10_unreachable_circuit_breaker_and_simultaneous_reconnects(
     orch.observe_peer_network(&target.to_hex(), false, "");
     let status2 = orch.status_json();
     let breakers2 = status2["circuit_breakers"].as_array().unwrap();
-    assert!(!breakers2.iter().any(|b| {
-        b["key"] == format!("node:{}", target.to_hex())
-    }));
+    assert!(
+        !breakers2
+            .iter()
+            .any(|b| { b["key"] == format!("node:{}", target.to_hex()) })
+    );
     let _ = BreakerState::Closed;
 
     // Concurrent reconnect preparations across all 8 peers.
@@ -920,28 +1035,70 @@ async fn test_11_security_invalid_oversized_unauthorized_and_rate_limited_packet
 
     // 1. Oversized packet dropped.
     let big = vec![b'{'; MAX_BEACON_BYTES + 128];
-    assert!(disc.handle_datagram(&big, "10.0.0.5:9101".parse().unwrap(), DiscoverySource::UdpBroadcast).is_none());
+    assert!(
+        disc.handle_datagram(
+            &big,
+            "10.0.0.5:9101".parse().unwrap(),
+            DiscoverySource::UdpBroadcast
+        )
+        .is_none()
+    );
     assert_eq!(diag.read().unwrap().dropped_oversized, 1);
 
     // 2. Unauthorized subnet dropped before JSON parse.
     let valid_bytes = signed_beacon(&peer_ident, 8080, 1234).to_bytes().unwrap();
-    assert!(disc.handle_datagram(&valid_bytes, "8.8.8.8:9101".parse().unwrap(), DiscoverySource::UdpBroadcast).is_none());
-    assert!(disc.handle_datagram(&valid_bytes, "192.168.1.5:9101".parse().unwrap(), DiscoverySource::UdpBroadcast).is_none());
+    assert!(
+        disc.handle_datagram(
+            &valid_bytes,
+            "8.8.8.8:9101".parse().unwrap(),
+            DiscoverySource::UdpBroadcast
+        )
+        .is_none()
+    );
+    assert!(
+        disc.handle_datagram(
+            &valid_bytes,
+            "192.168.1.5:9101".parse().unwrap(),
+            DiscoverySource::UdpBroadcast
+        )
+        .is_none()
+    );
     assert_eq!(diag.read().unwrap().dropped_unauthorized_subnet, 2);
 
     // 3. Malformed JSON dropped.
-    assert!(disc.handle_datagram(b"not-json", "10.0.0.5:9101".parse().unwrap(), DiscoverySource::UdpBroadcast).is_none());
+    assert!(
+        disc.handle_datagram(
+            b"not-json",
+            "10.0.0.5:9101".parse().unwrap(),
+            DiscoverySource::UdpBroadcast
+        )
+        .is_none()
+    );
     assert_eq!(diag.read().unwrap().dropped_malformed, 1);
 
     // 4. Invalid signature dropped (and hits rate limit on subsequent flood from same IP).
     let mut bad_sig = signed_beacon(&peer_ident, 8080, 1234);
     bad_sig.sig = "00".repeat(64);
     let bad_bytes = bad_sig.to_bytes().unwrap();
-    assert!(disc.handle_datagram(&bad_bytes, "10.0.0.5:9101".parse().unwrap(), DiscoverySource::UdpBroadcast).is_none());
+    assert!(
+        disc.handle_datagram(
+            &bad_bytes,
+            "10.0.0.5:9101".parse().unwrap(),
+            DiscoverySource::UdpBroadcast
+        )
+        .is_none()
+    );
     assert_eq!(diag.read().unwrap().dropped_invalid_sig, 1);
 
     // 3rd packet within 1s from 10.0.0.5 is rate-limited.
-    assert!(disc.handle_datagram(&valid_bytes, "10.0.0.5:9101".parse().unwrap(), DiscoverySource::UdpBroadcast).is_none());
+    assert!(
+        disc.handle_datagram(
+            &valid_bytes,
+            "10.0.0.5:9101".parse().unwrap(),
+            DiscoverySource::UdpBroadcast
+        )
+        .is_none()
+    );
     assert_eq!(diag.read().unwrap().dropped_rate_limited, 1);
 
     // 5. Ensure beacons never expose API keys or secret material.
@@ -953,10 +1110,17 @@ async fn test_11_security_invalid_oversized_unauthorized_and_rate_limited_packet
     // 6. Discovery alone never grants trust.
     let swarm = make_swarm();
     let ev = disc
-        .handle_datagram(&valid_bytes, "10.0.0.6:9101".parse().unwrap(), DiscoverySource::UdpBroadcast)
+        .handle_datagram(
+            &valid_bytes,
+            "10.0.0.6:9101".parse().unwrap(),
+            DiscoverySource::UdpBroadcast,
+        )
         .unwrap();
     swarm.handle_discovery_event(ev);
-    assert_eq!(swarm.node_info(&peer_ident.id()).unwrap().trust, TrustState::Unknown);
+    assert_eq!(
+        swarm.node_info(&peer_ident.id()).unwrap().trust,
+        TrustState::Unknown
+    );
     assert!(swarm.schedulable_nodes().is_empty());
 }
 
@@ -969,7 +1133,15 @@ async fn test_12_ipv6_origin_and_network_diagnostics_api() {
 
     let root = tempfile::tempdir().unwrap();
     let coord_ident = NodeIdentity::generate("coord".into()).unwrap();
-    let coord = spawn_test_node(coord_ident, "127.0.0.1:0", root.path().join("c"), 1234, vec![], &[]).await;
+    let coord = spawn_test_node(
+        coord_ident,
+        "127.0.0.1:0",
+        root.path().join("c"),
+        1234,
+        vec![],
+        &[],
+    )
+    .await;
 
     // Verify GET /api/network/diagnostics works with admin key.
     let client = reqwest::Client::new();
@@ -1014,12 +1186,9 @@ async fn test_12_ipv6_origin_and_network_diagnostics_api() {
 
     // Also verify TcpLinkProber async probe works cleanly without blocking executor.
     let prober = TcpLinkProber::new(Duration::from_secs(2));
-    let probe = lm_swarm_daemon::link::LinkProbe::probe(
-        &prober,
-        coord.state.swarm.identity(),
-        coord.addr,
-    )
-    .await;
+    let probe =
+        lm_swarm_daemon::link::LinkProbe::probe(&prober, coord.state.swarm.identity(), coord.addr)
+            .await;
     assert!(probe.latency_ms >= 0.0);
 }
 
@@ -1032,7 +1201,15 @@ async fn test_13_add_endpoint_and_workloads_api() {
     let worker_id = worker_ident.id();
     let other_ident = NodeIdentity::generate("impostor".into()).unwrap();
 
-    let coord = spawn_test_node(coord_ident, "127.0.0.1:0", root.path().join("c"), 1234, vec![], &[]).await;
+    let coord = spawn_test_node(
+        coord_ident,
+        "127.0.0.1:0",
+        root.path().join("c"),
+        1234,
+        vec![],
+        &[],
+    )
+    .await;
     let w_primary = spawn_test_node(
         worker_ident.clone(),
         "127.0.0.1:0",
@@ -1072,7 +1249,11 @@ async fn test_13_add_endpoint_and_workloads_api() {
     assert_eq!(add_res.status(), 200);
 
     let conn_res = client
-        .post(format!("http://{}/api/nodes/{}/connect", coord.addr, worker_id.to_hex()))
+        .post(format!(
+            "http://{}/api/nodes/{}/connect",
+            coord.addr,
+            worker_id.to_hex()
+        ))
         .header("Authorization", "Bearer admin-key")
         .send()
         .await
@@ -1081,7 +1262,11 @@ async fn test_13_add_endpoint_and_workloads_api() {
 
     // 1. Valid backup endpoint on same node_id registers cleanly without creating duplicate node.
     let ep_res = client
-        .post(format!("http://{}/api/nodes/{}/endpoints", coord.addr, worker_id.to_hex()))
+        .post(format!(
+            "http://{}/api/nodes/{}/endpoints",
+            coord.addr,
+            worker_id.to_hex()
+        ))
         .header("Authorization", "Bearer admin-key")
         .json(&serde_json::json!({ "address": w_backup.addr.to_string() }))
         .send()
@@ -1093,7 +1278,11 @@ async fn test_13_add_endpoint_and_workloads_api() {
 
     // 2. Mismatched node_id endpoint is rejected with 409 Conflict.
     let mismatch_res = client
-        .post(format!("http://{}/api/nodes/{}/endpoints", coord.addr, worker_id.to_hex()))
+        .post(format!(
+            "http://{}/api/nodes/{}/endpoints",
+            coord.addr,
+            worker_id.to_hex()
+        ))
         .header("Authorization", "Bearer admin-key")
         .json(&serde_json::json!({ "address": impostor.addr.to_string() }))
         .send()
@@ -1103,7 +1292,11 @@ async fn test_13_add_endpoint_and_workloads_api() {
 
     // 3. Public IP endpoint is rejected with 403 Forbidden by SubnetFilter.
     let pub_res = client
-        .post(format!("http://{}/api/nodes/{}/endpoints", coord.addr, worker_id.to_hex()))
+        .post(format!(
+            "http://{}/api/nodes/{}/endpoints",
+            coord.addr,
+            worker_id.to_hex()
+        ))
         .header("Authorization", "Bearer admin-key")
         .json(&serde_json::json!({ "address": "8.8.8.8:8080" }))
         .send()
@@ -1113,7 +1306,11 @@ async fn test_13_add_endpoint_and_workloads_api() {
 
     // 4. Toggle accepting_workloads false -> connected but not schedulable, then restore true.
     let pause_res = client
-        .post(format!("http://{}/api/nodes/{}/workloads", coord.addr, worker_id.to_hex()))
+        .post(format!(
+            "http://{}/api/nodes/{}/workloads",
+            coord.addr,
+            worker_id.to_hex()
+        ))
         .header("Authorization", "Bearer admin-key")
         .json(&serde_json::json!({ "accepting_workloads": false }))
         .send()
@@ -1126,7 +1323,11 @@ async fn test_13_add_endpoint_and_workloads_api() {
     assert_eq!(paused["execution_ready"], false);
 
     let resume_res = client
-        .post(format!("http://{}/api/nodes/{}/workloads", coord.addr, worker_id.to_hex()))
+        .post(format!(
+            "http://{}/api/nodes/{}/workloads",
+            coord.addr,
+            worker_id.to_hex()
+        ))
         .header("Authorization", "Bearer admin-key")
         .json(&serde_json::json!({ "accepting_workloads": true }))
         .send()
@@ -1190,6 +1391,7 @@ async fn test_14_data_plane_connect_failover_and_no_duplicate_on_http_error() {
         via_gateway: false,
         affinity_hit: false,
         warm: true,
+        link_penalty: None,
     };
     let req = serde_json::json!({
         "model": "test-model",
@@ -1197,11 +1399,18 @@ async fn test_14_data_plane_connect_failover_and_no_duplicate_on_http_error() {
     });
 
     // 1. TCP connect failure on primary fails over cleanly to backup and reports to swarm.
-    let res = proxy.chat_completion_reporting(&target, &req, swarm.as_ref()).await.unwrap();
+    let res = proxy
+        .chat_completion_reporting(&target, &req, swarm.as_ref())
+        .await
+        .unwrap();
     assert_eq!(res["choices"][0]["message"]["content"], "backup-ok");
     assert_eq!(backup_calls.load(Ordering::SeqCst), 1);
     let info = swarm.node_info(&worker_id).unwrap();
-    let dead_ep = info.endpoints.iter().find(|e| e.socket_addr() == dead_addr).unwrap();
+    let dead_ep = info
+        .endpoints
+        .iter()
+        .find(|e| e.socket_addr() == dead_addr)
+        .unwrap();
     assert_eq!(dead_ep.metrics.consecutive_failures, 1);
 
     // 2. HTTP 500 after connecting to primary must NOT retry on backup (no duplicate execution).
@@ -1229,22 +1438,41 @@ async fn test_14_data_plane_connect_failover_and_no_duplicate_on_http_error() {
         via_gateway: false,
         affinity_hit: false,
         warm: true,
+        link_penalty: None,
     };
-    let err = proxy.chat_completion_reporting(&target_http_err, &req, swarm.as_ref()).await.unwrap_err();
+    let err = proxy
+        .chat_completion_reporting(&target_http_err, &req, swarm.as_ref())
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("500"));
-    assert_eq!(backup_calls.load(Ordering::SeqCst), 1, "backup must not be called after HTTP error");
+    assert_eq!(
+        backup_calls.load(Ordering::SeqCst),
+        1,
+        "backup must not be called after HTTP error"
+    );
 }
 
 #[tokio::test]
 async fn test_15_full_tcp_bandwidth_probe_against_live_gateway() {
     let root = tempfile::tempdir().unwrap();
     let ident = NodeIdentity::generate("probe-target".into()).unwrap();
-    let node = spawn_test_node(ident.clone(), "127.0.0.1:0", root.path().join("p"), 1234, vec![], &[]).await;
+    let node = spawn_test_node(
+        ident.clone(),
+        "127.0.0.1:0",
+        root.path().join("p"),
+        1234,
+        vec![],
+        &[],
+    )
+    .await;
 
     let prober = TcpLinkProber::new(Duration::from_secs(3));
     let result = lm_swarm_daemon::link::LinkProbe::probe(&prober, ident.id(), node.addr).await;
     assert!(result.error.is_none(), "probe error: {:?}", result.error);
-    assert!(result.bandwidth_mbps > 0.0, "expected real measured bandwidth");
+    assert!(
+        result.bandwidth_mbps > 0.0,
+        "expected real measured bandwidth"
+    );
     assert_eq!(result.packet_loss_ratio, Some(0.0));
     assert!(result.jitter_ms.is_some());
     assert!(matches!(
@@ -1296,8 +1524,18 @@ async fn sqlite_peer_registry_reloads_after_restart() {
     let restored = build(store);
     let info = restored.node_info(&id).expect("peer reloaded from sqlite");
     assert_eq!(info.connection_state, ConnectionState::Reconnecting);
-    assert!(info.endpoints.len() >= 2, "LAN and Tailscale endpoints both restored");
-    assert_eq!(restored.all_nodes().iter().filter(|n| n.node_id == id).count(), 1);
+    assert!(
+        info.endpoints.len() >= 2,
+        "LAN and Tailscale endpoints both restored"
+    );
+    assert_eq!(
+        restored
+            .all_nodes()
+            .iter()
+            .filter(|n| n.node_id == id)
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -1317,12 +1555,24 @@ async fn heartbeat_hysteresis_needs_three_misses() {
     )));
     swarm.set_connection_state(id, ConnectionState::Connected);
     swarm.note_probe_failure(id, "miss 1");
-    assert_eq!(swarm.connection_state(&id), Some(ConnectionState::Connected));
+    assert_eq!(
+        swarm.connection_state(&id),
+        Some(ConnectionState::Connected)
+    );
     swarm.note_probe_failure(id, "miss 2");
-    assert_eq!(swarm.connection_state(&id), Some(ConnectionState::Connected));
-    assert!(swarm.node_info(&id).unwrap().is_healthy() || swarm.node_info(&id).unwrap().consecutive_failures < 3);
+    assert_eq!(
+        swarm.connection_state(&id),
+        Some(ConnectionState::Connected)
+    );
+    assert!(
+        swarm.node_info(&id).unwrap().is_healthy()
+            || swarm.node_info(&id).unwrap().consecutive_failures < 3
+    );
     swarm.note_probe_failure(id, "miss 3");
-    assert_eq!(swarm.connection_state(&id), Some(ConnectionState::Reconnecting));
+    assert_eq!(
+        swarm.connection_state(&id),
+        Some(ConnectionState::Reconnecting)
+    );
     assert!(swarm.node_info(&id).is_some());
 }
 
@@ -1345,20 +1595,29 @@ async fn jittered_reconnect_recovers_when_the_peer_returns() {
     for _ in 0..3 {
         swarm.note_probe_failure(id, "down");
     }
-    assert_eq!(swarm.connection_state(&id), Some(ConnectionState::Reconnecting));
+    assert_eq!(
+        swarm.connection_state(&id),
+        Some(ConnectionState::Reconnecting)
+    );
     assert_eq!(swarm.reconnect_attempt(&id), Some(0));
     let first = lm_swarm_daemon::control::reconnect_delay(0, 0);
     let second = lm_swarm_daemon::control::reconnect_delay(1, 0);
     let capped = lm_swarm_daemon::control::reconnect_delay(8, 0);
     assert!(second > first);
-    assert_eq!(capped, Duration::from_secs(30) - Duration::from_millis(30_000 / 5));
+    assert_eq!(
+        capped,
+        Duration::from_secs(30) - Duration::from_millis(30_000 / 5)
+    );
     swarm.bump_reconnect(id);
     assert_eq!(swarm.reconnect_attempt(&id), Some(1));
     swarm.schedule_reconnect_now(id);
     assert!(swarm.due_reconnects().contains(&id));
     swarm.set_connection_state(id, ConnectionState::Connected);
     swarm.record_recovery(id);
-    assert_eq!(swarm.connection_state(&id), Some(ConnectionState::Connected));
+    assert_eq!(
+        swarm.connection_state(&id),
+        Some(ConnectionState::Connected)
+    );
     assert!(swarm.reconnect_attempt(&id).is_none());
     assert!(!swarm.due_reconnects().contains(&id));
 }
@@ -1376,7 +1635,8 @@ fn multi_address_failover_prefers_the_healthy_backup() {
         EndpointTrust::Verified,
     );
     for _ in 0..3 {
-        dead.tracker.record_sample(false, None, None, None, None, Some("down".into()));
+        dead.tracker
+            .record_sample(false, None, None, None, None, Some("down".into()));
     }
     dead.metrics = dead.tracker.metrics();
     let mut backup = PeerEndpoint::new(
@@ -1390,7 +1650,9 @@ fn multi_address_failover_prefers_the_healthy_backup() {
         EndpointTrust::Verified,
     );
     for _ in 0..4 {
-        backup.tracker.record_sample(true, Some(8.0), Some(8.0), Some(8.0), Some(200.0), None);
+        backup
+            .tracker
+            .record_sample(true, Some(8.0), Some(8.0), Some(8.0), Some(200.0), None);
     }
     backup.metrics = backup.tracker.metrics();
     let sel = select_best_route(
@@ -1428,7 +1690,10 @@ fn multi_address_failover_prefers_the_healthy_backup() {
         DiscoverySource::Tailscale,
         "sig-path-ts",
     )));
-    assert_eq!(swarm.all_nodes().iter().filter(|n| n.node_id == id).count(), 1);
+    assert_eq!(
+        swarm.all_nodes().iter().filter(|n| n.node_id == id).count(),
+        1
+    );
     assert!(swarm.node_info(&id).unwrap().endpoints.len() >= 2);
 }
 
@@ -1476,10 +1741,19 @@ async fn pre_token_failover_retries_before_any_byte_and_stops_after() {
         via_gateway: false,
         affinity_hit: false,
         warm: true,
+        link_penalty: None,
     };
-    let missed = proxy.stream_chat_completion(&target_of(dropped), &req).await;
-    assert!(missed.is_err(), "a close before the first token must be retryable");
-    let ok = proxy.stream_chat_completion(&target_of(healthy), &req).await.unwrap();
+    let missed = proxy
+        .stream_chat_completion(&target_of(dropped), &req)
+        .await;
+    assert!(
+        missed.is_err(),
+        "a close before the first token must be retryable"
+    );
+    let ok = proxy
+        .stream_chat_completion(&target_of(healthy), &req)
+        .await
+        .unwrap();
     let bytes = axum::body::to_bytes(ok, 1024).await.unwrap();
     assert!(String::from_utf8_lossy(&bytes).contains("\"content\":\"ok\""));
 }

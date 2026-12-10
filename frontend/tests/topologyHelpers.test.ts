@@ -7,8 +7,12 @@ import {
   computeRadialLayout,
   edgeCurveBias,
   evaluateQuadPoint,
+  formatNicRate,
+  isLocalNicBottleneck,
   loadNodePositions,
   mapTailEventToPulse,
+  nicLoadLevel,
+  nicTooltip,
   parsePersistedLayout,
   parsePersistedTheme,
   pruneExpiredPulses,
@@ -300,4 +304,62 @@ test("parsePersistedLayout and parsePersistedTheme safely recover from corrupt s
   assert.equal(clamped.assistantWidth, 26);
   assert.equal(clamped.sidebarCollapsed, false);
   assert.equal(clamped.assistantVisible, false);
+});
+
+test("nicLoadLevel maps each saturation band and treats unknown as idle", () => {
+  assert.equal(nicLoadLevel(0), "idle");
+  assert.equal(nicLoadLevel(19.9), "idle");
+  assert.equal(nicLoadLevel(20), "moderate");
+  assert.equal(nicLoadLevel(59.9), "moderate");
+  assert.equal(nicLoadLevel(60), "busy");
+  assert.equal(nicLoadLevel(84.9), "busy");
+  assert.equal(nicLoadLevel(85), "saturated");
+  assert.equal(nicLoadLevel(100), "saturated");
+  assert.equal(nicLoadLevel(null), "idle");
+  assert.equal(nicLoadLevel(undefined), "idle");
+  assert.equal(nicLoadLevel(Number.NaN), "idle");
+  assert.equal(nicLoadLevel(-4), "idle");
+});
+
+test("formatNicRate scales units and reports unknown as an em dash", () => {
+  assert.equal(formatNicRate(0), "0 B/s");
+  assert.equal(formatNicRate(999), "999 B/s");
+  assert.equal(formatNicRate(1536), "1.5 KB/s");
+  assert.equal(formatNicRate(12_400_000), "12.4 MB/s");
+  assert.equal(formatNicRate(2_500_000_000), "2.5 GB/s");
+  assert.equal(formatNicRate(150_000_000), "150 MB/s");
+  assert.equal(formatNicRate(null), "—");
+  assert.equal(formatNicRate(undefined), "—");
+  assert.equal(formatNicRate(-1), "—");
+  assert.equal(formatNicRate(Number.POSITIVE_INFINITY), "—");
+});
+
+test("nicTooltip renders load, link speed, and both directions", () => {
+  assert.equal(
+    nicTooltip({
+      rx_bps: 74_200_000,
+      tx_bps: 12_100_000,
+      link_speed_mbps: 1000,
+      saturation_percent: 62.4,
+    }),
+    "NIC 62% of 1 Gb/s · RX 74.2 MB/s · TX 12.1 MB/s",
+  );
+  assert.equal(
+    nicTooltip({ rx_bps: 1_048_576, tx_bps: 2048, link_speed_mbps: 2500, saturation_percent: 10 }),
+    "NIC 10% of 2.5 Gb/s · RX 1.0 MB/s · TX 2.0 KB/s",
+  );
+  assert.equal(nicTooltip(null), "NIC load unknown · RX — · TX —");
+  assert.equal(
+    nicTooltip({ rx_bps: null, tx_bps: null }),
+    "NIC load unknown · RX — · TX —",
+  );
+});
+
+test("isLocalNicBottleneck flags LAN saturation but never a relayed path", () => {
+  assert.equal(isLocalNicBottleneck({ saturation_percent: 72 }, "direct"), true);
+  assert.equal(isLocalNicBottleneck({ saturation_percent: 72 }, null), true);
+  assert.equal(isLocalNicBottleneck({ saturation_percent: 72 }, "relay"), false);
+  assert.equal(isLocalNicBottleneck({ saturation_percent: 12 }, "direct"), false);
+  assert.equal(isLocalNicBottleneck(null, "direct"), false);
+  assert.equal(isLocalNicBottleneck({ saturation_percent: Number.NaN }, "direct"), false);
 });

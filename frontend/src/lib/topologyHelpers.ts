@@ -95,6 +95,80 @@ export function isFinitePos(pos: NodePosition | null | undefined): pos is NodePo
   return Boolean(pos && Number.isFinite(pos.x) && Number.isFinite(pos.y));
 }
 
+// --- NIC saturation overlay -------------------------------------------------
+// Local LAN congestion must read differently from a WireGuard path problem.
+
+export type NicLoadLevel = "idle" | "moderate" | "busy" | "saturated";
+
+export interface NicLike {
+  rx_bps?: number | null;
+  tx_bps?: number | null;
+  link_speed_mbps?: number | null;
+  saturation_percent?: number | null;
+}
+
+function finiteNonNegative(value: number | null | undefined): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+  return value;
+}
+
+/** Bands: <20 idle, <60 moderate, <85 busy, >=85 saturated. Unknown => idle. */
+export function nicLoadLevel(saturationPercent: number | null | undefined): NicLoadLevel {
+  const value = finiteNonNegative(saturationPercent);
+  if (value === null) return "idle";
+  if (value >= 85) return "saturated";
+  if (value >= 60) return "busy";
+  if (value >= 20) return "moderate";
+  return "idle";
+}
+
+/** Byte rate for the node card. Unknown or negative => em dash. */
+export function formatNicRate(bytesPerSecond: number | null | undefined): string {
+  const value = finiteNonNegative(bytesPerSecond);
+  if (value === null) return "—";
+  const units: [number, string][] = [
+    [1e9, "GB/s"],
+    [1e6, "MB/s"],
+    [1e3, "KB/s"],
+  ];
+  for (const [divisor, unit] of units) {
+    if (value >= divisor) {
+      const scaled = value / divisor;
+      return `${scaled >= 100 ? Math.round(scaled) : scaled.toFixed(1)} ${unit}`;
+    }
+  }
+  return `${Math.round(value)} B/s`;
+}
+
+/** One tooltip line for a rig card: load percentage, link speed, RX/TX rates. */
+export function nicTooltip(nic: NicLike | null | undefined): string {
+  if (!nic) return "NIC load unknown · RX — · TX —";
+  const saturation = finiteNonNegative(nic.saturation_percent);
+  let load = "load unknown";
+  if (saturation !== null) {
+    const speed = finiteNonNegative(nic.link_speed_mbps);
+    let speedLabel = "";
+    if (speed !== null && speed > 0) {
+      speedLabel =
+        speed >= 1000
+          ? ` of ${speed % 1000 === 0 ? Math.round(speed / 1000) : (speed / 1000).toFixed(1)} Gb/s`
+          : ` of ${Math.round(speed)} Mb/s`;
+    }
+    load = `${Math.round(Math.min(100, saturation))}%${speedLabel}`;
+  }
+  return `NIC ${load} · RX ${formatNicRate(nic.rx_bps)} · TX ${formatNicRate(nic.tx_bps)}`;
+}
+
+/** True when the local NIC is the bottleneck, and not a relayed WireGuard path. */
+export function isLocalNicBottleneck(
+  nic: NicLike | null | undefined,
+  tailscalePath?: string | null,
+): boolean {
+  const saturation = finiteNonNegative(nic?.saturation_percent);
+  if (saturation === null || saturation < 60) return false;
+  return (tailscalePath ?? "").toLowerCase() !== "relay";
+}
+
 export interface PersistedLayoutLike {
   sidebarWidth: number;
   terminalHeight: number;

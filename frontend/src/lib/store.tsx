@@ -34,10 +34,12 @@ export interface TerminalTabSummary {
 
 export interface TerminalCommandAction {
   id: string;
-  kind: "new-tab" | "focus-tab" | "open-tail" | "reveal";
+  kind: "new-tab" | "focus-tab" | "open-tail" | "reveal" | "stage-command";
   nodeId?: string;
   tabId?: string;
   cwd?: string;
+  /** Text typed into the node's terminal without pressing Enter. */
+  command?: string;
 }
 
 export interface ChatAttachmentRequest {

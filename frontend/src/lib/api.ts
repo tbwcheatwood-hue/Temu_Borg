@@ -140,6 +140,15 @@ export interface TelemetrySample {
     }[];
   };
   link?: { class?: string } | null;
+  nic?: NicTelemetry | null;
+}
+
+/** Per-interval NIC throughput reported by the node's hardware loop. */
+export interface NicTelemetry {
+  rx_bps: number;
+  tx_bps: number;
+  link_speed_mbps?: number | null;
+  saturation_percent?: number | null;
 }
 
 export async function health(): Promise<Health> {
@@ -237,6 +246,7 @@ export interface NodeInfo {
   capabilities?: string[];
   inference_url?: string | null;
   link_class: string | null;
+  nic?: NicTelemetry | null;
   tailscale_path?: "direct" | "relay" | "unknown" | string | null;
   rtt_ms?: number | null;
   link_quality?: {
@@ -1057,6 +1067,9 @@ export function terminalUrl(): string {
 
 export interface SwarmTailEvent {
   seq: number;
+  caller_identity?: string | null;
+  tier?: "light" | "standard" | "heavy" | string | null;
+  link_penalty?: string | null;
   timestamp_ms: number;
   kind: string;
   source_node: string;
@@ -1366,6 +1379,59 @@ export async function testMultiNodeFanout(
 
 export async function listSwarmMcpTools(): Promise<{ tools: McpToolInfo[]; pending_approvals: unknown[] }> {
   return (await request("/api/mcp/registry", {}, "admin")).json();
+}
+
+/** Swarm-wide read-only kill switch for MCP tool execution. */
+export interface McpLockdownState {
+  engaged: boolean;
+  read_only_allowed: boolean;
+  inference_allowed: boolean;
+  blocked_tiers: string[];
+}
+
+export async function getMcpLockdown(): Promise<McpLockdownState> {
+  return (await request("/api/mcp/lockdown", {}, "admin")).json();
+}
+
+export async function setMcpLockdown(engaged: boolean): Promise<McpLockdownState> {
+  return (
+    await request(
+      "/api/mcp/lockdown",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ engaged }),
+      },
+      "admin",
+    )
+  ).json();
+}
+
+/** Result of asking a healthy warm peer to root-cause a node's telemetry window. */
+export interface TriageReport {
+  node_id: string;
+  node_name: string;
+  advisor_node: string;
+  advisor_node_id: string;
+  hypothesis: string;
+  command: string;
+  sample_count: number;
+  window_ms: number;
+}
+
+/** Needs the admin key. The advisor runs a real model on another node. */
+export async function requestNodeTriage(nodeId: string, model?: string): Promise<TriageReport> {
+  return (
+    await request(
+      `/api/nodes/${encodeURIComponent(nodeId)}/triage`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(model ? { model } : {}),
+      },
+      "admin",
+    )
+  ).json();
 }
 
 export async function resolveMcpApproval(approvalId: string, approved: boolean): Promise<void> {

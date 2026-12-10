@@ -2,12 +2,15 @@ import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   getAdminKey,
   getApiKey,
+  getMcpLockdown,
   getScheduling,
   health,
   orchestratorStatus,
   setAdminKey,
   setApiKey,
+  setMcpLockdown,
   setSchedulingProfile,
+  type McpLockdownState,
   type OrchestratorStatus,
   type SchedulingView,
   type TelemetrySample,
@@ -88,6 +91,8 @@ export const TelemetryHeader = memo(function TelemetryHeader({ onKeysChange }: T
   const [scheduling, setSchedulingState] = useState<SchedulingView | null>(null);
   const [schedulingError, setSchedulingError] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [lockdown, setLockdownState] = useState<McpLockdownState | null>(null);
+  const [lockdownBusy, setLockdownBusy] = useState(false);
   const localId = useRef("");
   const knownBreakersRef = useRef<Set<string>>(new Set());
 
@@ -179,6 +184,64 @@ export const TelemetryHeader = memo(function TelemetryHeader({ onKeysChange }: T
   useEffect(() => {
     void refreshScheduling();
   }, [adminKey, refreshScheduling]);
+
+  // Swarm-wide MCP read-only kill switch, shared by every node.
+  useEffect(() => {
+    if (!adminKey) {
+      setLockdownState(null);
+      return;
+    }
+    let cancelled = false;
+    const pull = async () => {
+      try {
+        const next = await getMcpLockdown();
+        if (!cancelled) setLockdownState(next);
+      } catch {
+        if (!cancelled) setLockdownState(null);
+      }
+    };
+    void pull();
+    const timer = window.setInterval(() => void pull(), 10_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [adminKey]);
+
+  const toggleLockdown = async () => {
+    const previous = lockdown;
+    const next = !(previous?.engaged ?? false);
+    setLockdownBusy(true);
+    setLockdownState((current) => {
+      if (current) return { ...current, engaged: next };
+      return {
+        engaged: next,
+        read_only_allowed: true,
+        inference_allowed: true,
+        blocked_tiers: ["mutating", "restricted"],
+      };
+    });
+    try {
+      const state = await setMcpLockdown(next);
+      setLockdownState(state);
+      pushToast({
+        tone: next ? "warning" : "success",
+        title: next ? "MCP read-only lockdown engaged" : "MCP lockdown disarmed",
+        detail: next
+          ? "Mutating and restricted MCP tools are blocked swarm-wide; read-only tools and LLM inference keep running."
+          : "MCP tool tiers returned to normal.",
+      });
+    } catch (e) {
+      setLockdownState(previous);
+      pushToast({
+        tone: "danger",
+        title: "MCP lockdown change failed",
+        detail: e instanceof Error ? e.message : String(e),
+      });
+    } finally {
+      setLockdownBusy(false);
+    }
+  };
 
   const chooseProfile = async (id: string) => {
     try {
@@ -321,6 +384,18 @@ export const TelemetryHeader = memo(function TelemetryHeader({ onKeysChange }: T
             </button>
           </div>
 
+          <TactileSwitch
+            pressed={lockdown?.engaged ?? false}
+            onClick={() => void toggleLockdown()}
+            disabled={!adminKey || lockdownBusy || !lockdown}
+            variant="danger"
+            label={lockdown?.engaged ? "Read-only ON" : "Read-only"}
+            title={
+              !adminKey
+                ? "Admin key required for the MCP lockdown switch"
+                : "Block all mutating and restricted MCP tools swarm-wide. Read-only tools and LLM inference keep running."
+            }
+          />
           <TactileSwitch
             pressed={!sidebarCollapsed}
             onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
