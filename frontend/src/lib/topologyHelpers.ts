@@ -23,6 +23,8 @@ export interface TopologyNodeLike {
   name: string;
   hostname?: string;
   self?: boolean;
+  /** Live coordinator/worker mode advertised in the heartbeat. */
+  is_coordinator?: boolean;
   roles?: string[];
   in_flight_requests?: number;
   tailscale_path?: string | null;
@@ -223,6 +225,11 @@ export function parsePersistedLayout(raw: string | null): PersistedLayoutLike {
 
 export function findCoordinatorId(nodes: readonly TopologyNodeLike[]): string {
   if (nodes.length === 0) return "";
+  // A node that advertises coordinator mode wins, self first among ties.
+  const coordinators = nodes.filter((n) => n.is_coordinator === true);
+  if (coordinators.length > 0) {
+    return (coordinators.find((n) => n.self) ?? coordinators[0]).node_id;
+  }
   return nodes.find((n) => n.self)?.node_id ?? nodes[0].node_id;
 }
 

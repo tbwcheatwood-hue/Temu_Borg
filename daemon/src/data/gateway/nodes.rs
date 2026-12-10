@@ -2,6 +2,7 @@
 
 use super::{GatewayState, api_error, api_error_with_category};
 use crate::control::SwarmControl;
+use crate::control::role::{NodeMode, conflicting_coordinator, demotion_blocked};
 use crate::discovery::{Beacon, peer_from_verified_beacon};
 use crate::hardware::traits::LinkClass;
 use crate::identity::{NodeId, TrustState};
@@ -321,6 +322,12 @@ fn node_json(
     } else {
         n.mcp_tools.clone()
     };
+    let is_coordinator = if n.node_id == swarm.identity() {
+        swarm.is_coordinator()
+    } else {
+        n.is_coordinator
+    };
+    let mode = if is_coordinator { "coordinator" } else { "worker" };
     let mut val = serde_json::json!({
         "node_id": n.node_id.to_hex(),
         "name": n.name,
@@ -340,6 +347,8 @@ fn node_json(
         "availability": n.availability,
         "accepting_workloads": n.accepting_workloads,
         "draining": n.draining,
+        "is_coordinator": is_coordinator,
+        "mode": mode,
         "lock_loaded_model": n.lock_loaded_model,
         "pinned_models": n.pinned_models,
         "roles": n.roles,
@@ -1027,6 +1036,128 @@ pub(super) async fn drain_self(
     .into_response()
 }
 
+/// Live coordinator/worker state, shared by `GET` and every `POST` reply.
+fn role_state_json(state: &GatewayState) -> serde_json::Value {
+    let me = state.swarm.identity();
+    serde_json::json!({
+        "mode": state.swarm.role().mode().as_str(),
+        "active_coordinators": state.swarm.active_coordinators(),
+        "in_flight_requests": state.swarm.vram_broker().in_flight_count(me),
+        "active_pipelines": state.pipelines.active_runs(),
+        "persisted": state.swarm.role().persisted(),
+    })
+}
+
+pub(super) async fn get_node_role(State(state): State<GatewayState>) -> Response {
+    axum::Json(role_state_json(&state)).into_response()
+}
+
+/// Switch this node between coordinator and worker mode.
+///
+/// Promotion is refused while another online peer is already a coordinator;
+/// demotion is refused while requests or pipeline runs are still finishing.
+/// `force: true` accepts either risk.
+pub(super) async fn post_node_role(
+    State(state): State<GatewayState>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> Response {
+    let Some(mode) = body
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .and_then(NodeMode::parse)
+    else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "field 'mode' must be 'coordinator' or 'worker'",
+        );
+    };
+    let force = body.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+    let current = state.swarm.role().mode();
+
+    if mode == NodeMode::Coordinator && current != NodeMode::Coordinator {
+        let peers = state.swarm.active_coordinators();
+        if !force && let Some(peer) = conflicting_coordinator(&peers) {
+            let label = if peer.hostname.is_empty() {
+                peer.name.clone()
+            } else {
+                format!("{} ({})", peer.name, peer.hostname)
+            };
+            return (
+                StatusCode::CONFLICT,
+                axum::Json(serde_json::json!({
+                    "error": {
+                        "message": format!("{label} is already a coordinator; use force to promote anyway"),
+                        "type": "conflict",
+                        "code": 409,
+                    },
+                    "conflict": "split_brain",
+                    "peer": peer,
+                    "role": role_state_json(&state),
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    if mode == NodeMode::Worker && current == NodeMode::Coordinator {
+        let in_flight = state.swarm.vram_broker().in_flight_count(state.swarm.identity()) as usize;
+        let active_pipelines = state.pipelines.active_runs();
+        if !force && demotion_blocked(in_flight, active_pipelines) {
+            return (
+                StatusCode::CONFLICT,
+                axum::Json(serde_json::json!({
+                    "error": {
+                        "message": format!(
+                            "{in_flight} request(s) and {active_pipelines} pipeline(s) are still active; use force to switch to worker mode"
+                        ),
+                        "type": "conflict",
+                        "code": 409,
+                    },
+                    "conflict": "in_flight",
+                    "in_flight_requests": in_flight,
+                    "active_pipelines": active_pipelines,
+                    "role": role_state_json(&state),
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    if mode != current {
+        // Persist first: if the file cannot be written, the runtime mode stays
+        // where it was, so a restart cannot silently disagree with the console.
+        if let Err(err) = state.swarm.role().persist(mode) {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("node mode was not changed: {err}"),
+            );
+        }
+        state.swarm.set_role(mode);
+        let me = state.swarm.identity();
+        let name = state
+            .swarm
+            .node_info(&me)
+            .map(|node| node.name)
+            .unwrap_or_default();
+        state
+            .mcp_router
+            .tail_hub()
+            .publish(crate::ide::tail::SwarmTailEvent {
+                seq: 0,
+                timestamp_ms: 0,
+                kind: "node_role_changed".into(),
+                source_node: name.clone(),
+                target_node: name,
+                status: mode.as_str().into(),
+                message: Some(format!("node mode changed to {}", mode.as_str())),
+                tier: Some(mode.as_str().into()),
+                ..Default::default()
+            });
+    }
+
+    axum::Json(role_state_json(&state)).into_response()
+}
+
 pub(super) async fn drain_node(
     State(state): State<GatewayState>,
     Path(node_id): Path<String>,
@@ -1389,6 +1520,11 @@ pub(super) async fn execute_local_mcp_tool(
         StatusCode::BAD_REQUEST
     } else if res.status == "not_found" {
         StatusCode::NOT_FOUND
+    } else if res.status == "unavailable"
+        || res.status == "timeout"
+        || res.status == "circuit_open"
+    {
+        StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::BAD_GATEWAY
     };
@@ -1673,6 +1809,7 @@ pub(super) fn audit_mcp_call(
                 "mcp {} -> {} ({})",
                 res.tool, res.status, res.permission_tier
             )),
+            upstream: state.mcp_router.upstream_of_tool(&res.tool),
             ..Default::default()
         });
 }
@@ -1900,7 +2037,10 @@ pub(super) async fn pipeline_run(
         );
     }
     let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(true);
-    let (run_id, rx) = state.pipelines.start_run(spec, goal);
+    let (run_id, rx) = match state.pipelines.start_run(spec, goal) {
+        Ok(run) => run,
+        Err(message) => return api_error(StatusCode::CONFLICT, message),
+    };
     if stream {
         pipeline_sse_response(run_id, Vec::new(), rx)
     } else {

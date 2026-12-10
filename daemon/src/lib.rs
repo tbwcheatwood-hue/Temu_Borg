@@ -284,6 +284,15 @@ pub async fn run(config: Config) -> Result<()> {
         Arc::clone(&tools),
         Arc::clone(&node_client),
     ));
+    // External MCP upstreams are independent network services: the daemon
+    // probes them but never spawns or owns their processes.
+    if !config.mcp.external_servers.is_empty() {
+        let upstreams = crate::mcp::upstreams::manager::UpstreamManager::new(
+            config.mcp.external_servers.clone(),
+        );
+        mcp_router.set_upstreams(Arc::clone(&upstreams));
+        tokio::spawn(async move { upstreams.start().await });
+    }
     let pipelines = Arc::new(crate::pipeline::PipelineExecutor::new(
         Arc::clone(&swarm),
         Arc::clone(&data_router),

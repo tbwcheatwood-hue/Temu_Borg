@@ -45,6 +45,7 @@ pub mod traces;
 pub mod inference;
 pub mod node_api;
 pub mod nodes;
+pub mod upstreams;
 #[path = "../orch_http.rs"]
 mod orch_http;
 
@@ -310,6 +311,10 @@ pub fn app(state: GatewayState) -> AxumRouter {
             require_api_key,
         ));
     let admin: AxumRouter<GatewayState> = AxumRouter::new()
+        .route(
+            "/api/node/role",
+            get(nodes::get_node_role).post(nodes::post_node_role),
+        )
         .route("/api/nodes", get(nodes::list_nodes))
         .route("/api/nodes/add", post(nodes::add_node))
         .route(
@@ -411,6 +416,11 @@ pub fn app(state: GatewayState) -> AxumRouter {
         )
         .route("/api/mcp/tasks/{task_id}/stream", get(mcp_tasks::task_stream))
         .route("/api/mcp/cache/invalidate", post(mcp_tasks::invalidate_catalog))
+        .route("/api/mcp/upstreams", get(upstreams::list_upstreams))
+        .route(
+            "/api/mcp/upstreams/{name}/refresh",
+            post(upstreams::refresh_upstream),
+        )
         .route("/api/swarm/assimilate", post(assimilate::start_assimilate))
         .route(
             "/api/swarm/assimilate/status",

@@ -123,6 +123,7 @@ impl SwarmControl {
                 last_model_swap: None,
                 circuit_open: false,
                 mcp_tools: Vec::new(),
+                is_coordinator: false,
             });
         }
         let armed: Vec<NodeId> = nodes
@@ -254,6 +255,7 @@ impl SwarmControl {
                         last_model_swap: None,
                         circuit_open: false,
                         mcp_tools: Vec::new(),
+                        is_coordinator: false,
                     },
                 );
                 armed.push(peer.node_id);
@@ -584,6 +586,7 @@ impl SwarmControl {
                 .as_ref()
                 .map(|n| n.mcp_tools.clone())
                 .unwrap_or_default(),
+            is_coordinator: previous.as_ref().is_some_and(|n| n.is_coordinator),
         };
         Self::upsert_endpoint_locked(
             &mut temp_node,

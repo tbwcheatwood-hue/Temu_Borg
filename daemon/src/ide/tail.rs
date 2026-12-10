@@ -76,6 +76,9 @@ pub struct SwarmTailEvent {
     /// Thermal/power penalty that applied to the winning node, with its reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thermal_penalty: Option<String>,
+    /// External MCP upstream that served the call, when one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
 }
 
 pub struct SwarmTailHub {

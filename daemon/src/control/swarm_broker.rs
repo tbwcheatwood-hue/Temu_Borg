@@ -142,6 +142,9 @@ pub struct NodeStatus {
     pub roles: Vec<String>,
     #[serde(default)]
     pub mcp_tools: Vec<crate::mcp::distributed::AdvertisedMcpTool>,
+    /// Runtime coordinator mode. Older peers omit it, which reads as `false`.
+    #[serde(default)]
+    pub is_coordinator: bool,
 }
 
 /// One model the peer actually has. Size is omitted when the peer does not know it.

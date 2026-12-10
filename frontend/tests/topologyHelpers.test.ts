@@ -7,6 +7,7 @@ import {
   computeRadialLayout,
   edgeCurveBias,
   evaluateQuadPoint,
+  findCoordinatorId,
   formatNicRate,
   isLocalNicBottleneck,
   loadNodePositions,
@@ -22,6 +23,28 @@ import {
   type TopologyNodeLike,
   type TopologyPulse,
 } from "../src/lib/topologyHelpers.ts";
+
+test("findCoordinatorId prefers the node advertising coordinator mode", () => {
+  const nodes: TopologyNodeLike[] = [
+    { node_id: "a", name: "self", self: true },
+    { node_id: "b", name: "worker" },
+    { node_id: "c", name: "coord", is_coordinator: true },
+  ];
+  assert.equal(findCoordinatorId(nodes), "c");
+
+  const both: TopologyNodeLike[] = [
+    { node_id: "a", name: "self", self: true, is_coordinator: true },
+    { node_id: "c", name: "peer", is_coordinator: true },
+  ];
+  assert.equal(findCoordinatorId(both), "a", "self wins among coordinators");
+
+  const legacy: TopologyNodeLike[] = [
+    { node_id: "a", name: "self", self: true },
+    { node_id: "b", name: "peer" },
+  ];
+  assert.equal(findCoordinatorId(legacy), "a", "falls back to the self node");
+  assert.equal(findCoordinatorId([]), "");
+});
 
 const SAMPLE_NODES: TopologyNodeLike[] = [
   {

@@ -43,6 +43,13 @@ pub struct Config {
     /// On-demand `llama.cpp` RPC assimilation.
     #[serde(default)]
     pub assimilate: AssimilateConfig,
+    /// Configurable external MCP upstreams (`[[mcp.external_servers]]`).
+    #[serde(default)]
+    pub mcp: McpRootConfig,
+    /// Path this config was loaded from, so a runtime role change can be
+    /// written back atomically. Never serialized.
+    #[serde(skip)]
+    pub config_path: Option<PathBuf>,
 }
 
 fn cfg_true() -> bool {
@@ -356,6 +363,71 @@ fn default_mcp_transport() -> String {
     "stdio".into()
 }
 
+/// External MCP upstreams. Each entry is an independent network service that
+/// this daemon calls; it never starts or stops the upstream process.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct McpRootConfig {
+    #[serde(default)]
+    pub external_servers: Vec<ExternalServerConfig>,
+}
+
+/// One configurable external MCP server (`[[mcp.external_servers]]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalServerConfig {
+    /// Unique display name, e.g. `tim-mcp-bridge`.
+    pub name: String,
+    #[serde(default = "default_external_enabled")]
+    pub enabled: bool,
+    /// Namespace slug for advertised tools, e.g. `tim` -> `tim_<tool>`.
+    pub prefix: String,
+    /// `auto` (Streamable HTTP, then legacy SSE) | `streamable_http` | `sse`.
+    #[serde(default = "default_external_transport")]
+    pub transport: String,
+    /// Upstream MCP endpoint, e.g. `http://127.0.0.1:8765/mcp`.
+    pub url: String,
+    /// Tier for tools not listed below: `read_only` | `mutating` | `restricted`.
+    #[serde(default = "default_external_tier")]
+    pub default_tier: String,
+    #[serde(default)]
+    pub read_only_tools: Vec<String>,
+    #[serde(default)]
+    pub mutating_tools: Vec<String>,
+    #[serde(default)]
+    pub restricted_tools: Vec<String>,
+    /// Excluded from the catalog and refused on call. Exact name or `*` glob.
+    #[serde(default)]
+    pub denylist: Vec<String>,
+    /// Per-call upstream timeout.
+    #[serde(default = "default_external_timeout_secs")]
+    pub timeout_secs: u64,
+    /// Fallback catalog lifetime; an upstream `ttlMs` wins when advertised.
+    #[serde(default = "default_external_catalog_ttl_secs")]
+    pub catalog_ttl_secs: u64,
+    /// Environment variable that holds the bearer token. No plaintext secret
+    /// belongs in the config file.
+    #[serde(default)]
+    pub auth_token_env: Option<String>,
+    /// Extra request headers sent to the upstream.
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+}
+
+fn default_external_enabled() -> bool {
+    true
+}
+fn default_external_transport() -> String {
+    "auto".into()
+}
+fn default_external_tier() -> String {
+    "mutating".into()
+}
+fn default_external_timeout_secs() -> u64 {
+    30
+}
+fn default_external_catalog_ttl_secs() -> u64 {
+    60
+}
+
 impl Default for ToolsConfig {
     fn default() -> Self {
         Self {
@@ -601,6 +673,10 @@ impl Default for LlamaConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeConfig {
     pub name: String,
+    /// Runtime role: `coordinator` (full swarm coordination) or `worker`
+    /// (local gateway, telemetry, local MCP host and terminals only).
+    #[serde(default = "default_node_mode")]
+    pub mode: String,
     /// Where the SQLite store lives. Defaults to the user's data directory.
     #[serde(default)]
     pub data_dir: Option<String>,
@@ -637,6 +713,10 @@ impl NodeConfig {
 
 fn default_inference_port() -> u16 {
     1234
+}
+
+fn default_node_mode() -> String {
+    "coordinator".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -961,6 +1041,7 @@ impl Default for Config {
                 name: hostname::get()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|_| "lm-swarm-node".to_string()),
+                mode: default_node_mode(),
                 data_dir: None,
                 inference_port: default_inference_port(),
                 inference_base_url: None,
@@ -1032,8 +1113,64 @@ impl Default for Config {
             traces: TraceConfig::default(),
             thermal: ThermalRoutingConfig::default(),
             assimilate: AssimilateConfig::default(),
+            mcp: McpRootConfig::default(),
+            config_path: None,
         }
     }
+}
+
+/// Rewrite only `node.mode` in an existing TOML file.
+///
+/// The file is parsed into a value tree, one key changes, then a sibling temp
+/// file is flushed and renamed over the original. Every other setting, table
+/// and value survives the round-trip.
+pub fn persist_node_mode(path: &Path, mode: crate::control::role::NodeMode) -> Result<()> {
+    static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("reading config {} for a mode change", path.display()))?;
+    let mut value: toml::Value =
+        toml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))?;
+    let root = value
+        .as_table_mut()
+        .context("config root must be a TOML table")?;
+    let node = root
+        .entry("node")
+        .or_insert_with(|| toml::Value::Table(Default::default()));
+    node.as_table_mut()
+        .context("node must be a TOML table")?
+        .insert(
+            "mode".to_string(),
+            toml::Value::String(mode.as_str().to_string()),
+        );
+    let body = toml::to_string_pretty(&value).context("serializing config update")?;
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let file_name = path
+        .file_name()
+        .unwrap_or(std::ffi::OsStr::new("lm-swarm.toml"));
+    let tmp = directory.join(format!(
+        ".{}.{}.{}.tmp",
+        file_name.to_string_lossy(),
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let wrote = (|| -> Result<()> {
+        let mut file = create_private_file(&tmp)?;
+        std::io::Write::write_all(&mut file, body.as_bytes())
+            .context("writing config update")?;
+        file.sync_all().context("flushing config update")?;
+        drop(file);
+        // `std::fs::rename` replaces the target on Unix and on Windows
+        // (MoveFileEx with MOVEFILE_REPLACE_EXISTING).
+        fs::rename(&tmp, path).context("replacing config file with the new mode")?;
+        Ok(())
+    })();
+    if wrote.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    wrote
 }
 
 impl Config {
@@ -1088,6 +1225,12 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         if self.node.name.is_empty() {
             anyhow::bail!("node.name must not be empty");
+        }
+        if crate::control::role::NodeMode::parse(&self.node.mode).is_none() {
+            anyhow::bail!(
+                "node.mode must be 'coordinator' or 'worker', got '{}'",
+                self.node.mode
+            );
         }
         if self.vram.safety_margin_bytes == 0 {
             anyhow::bail!("vram.safety_margin_bytes must be > 0");
@@ -1212,6 +1355,11 @@ impl Config {
                 "tools.max_turns, tools.max_tool_calls, and tools.command_timeout_secs must be > 0"
             );
         }
+        crate::mcp::upstreams::policy::validate_external(
+            &self.mcp.external_servers,
+            crate::mcp::upstreams::policy::BUILTIN_TOOL_NAMES,
+        )
+        .context("mcp.external_servers")?;
         let orch = &self.orchestrator;
         if orch.max_parallel == 0
             || orch.max_tokens_per_agent == 0
@@ -1791,5 +1939,81 @@ telemetry_interval_ms = 1000
         let addrs = parsed.resolve().await.unwrap();
         assert!(!addrs.is_empty());
         assert!(addrs.iter().all(|a| a.port() == 8080));
+    }
+
+    const BASE_CONFIG: &str = r#"
+[node]
+name = "n"
+[gateway]
+bind_addr = "127.0.0.1:8080"
+request_timeout_secs = 30
+max_request_body_bytes = 1024
+[discovery]
+enabled = false
+broadcast_port = 9101
+broadcast_interval_secs = 5
+peer_timeout_secs = 30
+[scheduling]
+profile = "balanced"
+concurrency_limit_per_node = 1
+excluded_nodes = []
+manual_priorities = []
+[vram]
+safety_margin_bytes = 1
+load_timeout_secs = 10
+unload_timeout_secs = 10
+[auth]
+enabled = false
+trusted_nodes = []
+[hardware]
+telemetry_interval_ms = 1000
+"#;
+
+    #[test]
+    fn external_mcp_servers_parse_with_defaults() {
+        let toml = format!(
+            "{BASE_CONFIG}\n[[mcp.external_servers]]\nname = \"tim-mcp-bridge\"\nprefix = \"tim\"\nurl = \"http://127.0.0.1:8765/mcp\"\n"
+        );
+        let cfg = Config::load_str(&toml).unwrap();
+        let server = &cfg.mcp.external_servers[0];
+        assert_eq!(server.name, "tim-mcp-bridge");
+        assert!(server.enabled);
+        assert_eq!(server.transport, "auto");
+        assert_eq!(server.default_tier, "mutating");
+        assert_eq!(server.timeout_secs, 30);
+        assert_eq!(server.catalog_ttl_secs, 60);
+        assert!(server.auth_token_env.is_none());
+        assert!(server.denylist.is_empty());
+    }
+
+    #[test]
+    fn legacy_config_without_mcp_table_still_loads() {
+        let cfg = Config::load_str(BASE_CONFIG).unwrap();
+        assert!(cfg.mcp.external_servers.is_empty());
+    }
+
+    #[test]
+    fn duplicate_prefix_and_bad_slug_are_refused() {
+        let toml = format!(
+            "{BASE_CONFIG}\n\
+             [[mcp.external_servers]]\nname = \"a\"\nprefix = \"tim\"\nurl = \"http://127.0.0.1:1/mcp\"\n\
+             [[mcp.external_servers]]\nname = \"b\"\nprefix = \"tim\"\nurl = \"http://127.0.0.1:2/mcp\"\n"
+        );
+        assert!(Config::load_str(&toml).is_err());
+
+        let bad_slug = format!(
+            "{BASE_CONFIG}\n\
+             [[mcp.external_servers]]\nname = \"a\"\nprefix = \"Tim!\"\nurl = \"http://127.0.0.1:1/mcp\"\n"
+        );
+        assert!(Config::load_str(&bad_slug).is_err());
+    }
+
+    #[test]
+    fn external_server_limits_must_be_positive() {
+        let toml = format!(
+            "{BASE_CONFIG}\n\
+             [[mcp.external_servers]]\nname = \"a\"\nprefix = \"tim\"\nurl = \"http://127.0.0.1:1/mcp\"\ntimeout_secs = 0\n"
+        );
+        assert!(Config::load_str(&toml).is_err());
     }
 }

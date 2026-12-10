@@ -1,23 +1,33 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
+  ApiError,
   getAdminKey,
   getApiKey,
   getMcpLockdown,
+  getNodeRole,
   getScheduling,
   health,
   orchestratorStatus,
   setAdminKey,
   setApiKey,
   setMcpLockdown,
+  setNodeRole,
   setSchedulingProfile,
+  streamSwarmTail,
   type McpLockdownState,
+  type NodeMode,
+  type NodeRoleConflict,
+  type NodeRoleState,
   type OrchestratorStatus,
   type SchedulingView,
   type TelemetrySample,
   type Thermal,
 } from "../lib/api";
+import { describeRoleConflict, parseRoleConflict, roleLabel, workerPausedHint } from "../lib/roleHelpers";
 import { useWorkspace } from "../lib/store";
 import { useTelemetrySocket } from "../lib/telemetrySocket";
+import { RoleModeSwitch } from "./RoleModeSwitch";
+import { RoleSwitchDialog } from "./RoleSwitchDialog";
 import { TactileSwitch } from "./TactileSwitch";
 import { formatFan, formatGb, formatTemp } from "./AssistantPanel";
 
@@ -93,6 +103,10 @@ export const TelemetryHeader = memo(function TelemetryHeader({ onKeysChange }: T
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [lockdown, setLockdownState] = useState<McpLockdownState | null>(null);
   const [lockdownBusy, setLockdownBusy] = useState(false);
+  const [role, setRole] = useState<NodeRoleState | null>(null);
+  const [roleBusy, setRoleBusy] = useState(false);
+  const [roleConflict, setRoleConflict] = useState<NodeRoleConflict | null>(null);
+  const [pendingRole, setPendingRole] = useState<NodeMode | null>(null);
   const localId = useRef("");
   const knownBreakersRef = useRef<Set<string>>(new Set());
 
@@ -207,6 +221,97 @@ export const TelemetryHeader = memo(function TelemetryHeader({ onKeysChange }: T
       window.clearInterval(timer);
     };
   }, [adminKey]);
+
+  const refreshRole = useCallback(async () => {
+    if (!getAdminKey()) {
+      setRole(null);
+      return;
+    }
+    try {
+      setRole(await getNodeRole());
+    } catch {
+      // Keep the last known mode; the heartbeat poll will retry.
+    }
+  }, []);
+
+  // Live role: initial read plus a 10 s fallback poll.
+  useEffect(() => {
+    if (!adminKey) {
+      setRole(null);
+      return;
+    }
+    void refreshRole();
+    const timer = window.setInterval(() => void refreshRole(), 10_000);
+    return () => window.clearInterval(timer);
+  }, [adminKey, refreshRole]);
+
+  // A peer or another tab changed a role: follow the tail event at once.
+  useEffect(() => {
+    if (!adminKey) return;
+    let active = true;
+    let controller: AbortController | null = null;
+    let retryTimer: number | null = null;
+    let backoffMs = 1_000;
+    const connect = async () => {
+      if (!active) return;
+      controller = new AbortController();
+      try {
+        await streamSwarmTail((event) => {
+          if (event.kind === "node_role_changed") void refreshRole();
+        }, controller.signal);
+        backoffMs = 1_000;
+      } catch {
+        // reconnect with backoff
+      }
+      if (!active) return;
+      retryTimer = window.setTimeout(() => void connect(), backoffMs);
+      backoffMs = Math.min(10_000, backoffMs * 1.6);
+    };
+    void connect();
+    return () => {
+      active = false;
+      controller?.abort();
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+    };
+  }, [adminKey, refreshRole]);
+
+  const applyRole = async (mode: NodeMode, force = false) => {
+    setRoleBusy(true);
+    try {
+      const next = await setNodeRole(mode, force);
+      setRole(next);
+      setRoleConflict(null);
+      setPendingRole(null);
+      pushToast({
+        tone: "success",
+        title: `Node mode: ${roleLabel(next.mode)}`,
+        detail: next.persisted ? undefined : "Runtime only; the config file was not updated.",
+      });
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        const conflict = parseRoleConflict(e.body);
+        if (conflict) {
+          setPendingRole(mode);
+          setRoleConflict(conflict);
+          if (force) {
+            pushToast({
+              tone: "danger",
+              title: "Role change still blocked",
+              detail: describeRoleConflict(e.body),
+            });
+          }
+          return;
+        }
+      }
+      pushToast({
+        tone: "danger",
+        title: "Role change failed",
+        detail: e instanceof Error ? e.message : String(e),
+      });
+    } finally {
+      setRoleBusy(false);
+    }
+  };
 
   const toggleLockdown = async () => {
     const previous = lockdown;
@@ -324,6 +429,20 @@ export const TelemetryHeader = memo(function TelemetryHeader({ onKeysChange }: T
               : ""}
           </span>
         )}
+
+        <div className="flex flex-col items-start gap-0.5 shrink-0">
+          <RoleModeSwitch
+            mode={role?.mode ?? "coordinator"}
+            busy={roleBusy}
+            disabled={!adminKey || !role}
+            onChange={(next) => void applyRole(next)}
+          />
+          {role && workerPausedHint(role.mode) && (
+            <span className="pill px-1.5 py-0 text-[9px] border-warning/50 text-warning whitespace-nowrap">
+              {workerPausedHint(role.mode)}
+            </span>
+          )}
+        </div>
 
         <div className="ml-auto flex items-center gap-1.5 flex-wrap">
           {/* Center View Switcher: Editor | Topology */}
@@ -498,6 +617,22 @@ export const TelemetryHeader = memo(function TelemetryHeader({ onKeysChange }: T
             </div>
           )}
         </div>
+      )}
+
+      {roleConflict && (
+        <RoleSwitchDialog
+          conflict={roleConflict}
+          busy={roleBusy}
+          onCancel={() => {
+            if (roleBusy) return;
+            setRoleConflict(null);
+            setPendingRole(null);
+          }}
+          onForce={() => {
+            const target = pendingRole;
+            if (target) void applyRole(target, true);
+          }}
+        />
       )}
     </header>
   );
