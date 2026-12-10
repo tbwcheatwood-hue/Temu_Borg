@@ -8,7 +8,7 @@ use crate::control::{SchedulingEngine, SwarmControl, VramBroker};
 use crate::data::app;
 use crate::data::limit::RateLimiter;
 use crate::data::streaming::ProxyClient;
-use crate::discovery::{build_own_beacon, Beacon, UdpDiscovery};
+use crate::discovery::{Beacon, UdpDiscovery, build_own_beacon};
 use crate::hardware::traits::{GpuInfo, HardwareAdapter, HardwareSnapshot};
 use crate::identity::{GatewayAuth, NodeIdentity};
 use crate::llama::LlamaBins;
@@ -87,7 +87,10 @@ async fn serve_node(
                 ..LmsModel::default()
             });
             lms.loaded.write().unwrap().push(model.clone());
-            lms.sizes.write().unwrap().insert(model.clone(), 1_000_000_000);
+            lms.sizes
+                .write()
+                .unwrap()
+                .insert(model.clone(), 1_000_000_000);
         }
     }
     let signing_for_beacon = signing.clone();
@@ -108,9 +111,17 @@ async fn serve_node(
         )
         .ok()
     });
-    let router = Arc::new(crate::data::routing::Router::new(Arc::clone(&swarm), scheduler));
+    let router = Arc::new(crate::data::routing::Router::new(
+        Arc::clone(&swarm),
+        scheduler,
+    ));
     let proxy = Arc::new(ProxyClient::new(Duration::from_secs(5)));
-    let node_client = Arc::new(NodeClient::new(signing, node_id, identity.public_key_hex(), Duration::from_secs(5)));
+    let node_client = Arc::new(NodeClient::new(
+        signing,
+        node_id,
+        identity.public_key_hex(),
+        Duration::from_secs(5),
+    ));
     let tools = Arc::new(crate::tools::ToolService::bootstrap(&config.tools, &data_dir).await);
     let mcp_router = Arc::new(crate::mcp::distributed::SwarmToolRouter::new(
         Arc::clone(&swarm),
@@ -145,26 +156,47 @@ async fn serve_node(
         limiter: Arc::new(RateLimiter::new(0)),
         probe_limiter: Arc::new(RateLimiter::new(10)),
         beacon,
-        llama: Arc::new(crate::data::gateway::LlamaRuntime::new(false, LlamaBins { server: None, rpc: None }, 0, None, None)),
-        orchestrator: crate::orchestrator::Orchestrator::new(config.orchestrator.clone(), Some(Arc::clone(&store))),
+        llama: Arc::new(crate::data::gateway::LlamaRuntime::new(
+            false,
+            LlamaBins {
+                server: None,
+                rpc: None,
+            },
+            0,
+            None,
+            None,
+        )),
+        orchestrator: crate::orchestrator::Orchestrator::new(
+            config.orchestrator.clone(),
+            Some(Arc::clone(&store)),
+        ),
         ide_workspace: crate::ide::fs::IdeWorkspace::new(data_dir.join("ide")),
         ide_snapshots: Arc::new(crate::ide::patch::IdeSnapshotStore::new()),
         ide_allow_remote: false,
         terminals: Arc::new(crate::ide::terminal::TerminalSessionRegistry::new()),
         tool_approvals: Arc::new(crate::tools::approval::ToolApprovalGate::new()),
         compacting_conversations: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        whois: Arc::new(crate::identity_whois::WhoisCache::from_defaults()),
+        triage: Arc::new(crate::control::triage::TriageRegistry::new()),
         swarm,
     };
     let (stop, stop_rx) = tokio::sync::oneshot::channel();
     let app = app(state.clone());
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-            .with_graceful_shutdown(async move {
-                let _ = stop_rx.await;
-            })
-            .await;
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = stop_rx.await;
+        })
+        .await;
     });
-    Running { addr, state, stop: Some(stop) }
+    Running {
+        addr,
+        state,
+        stop: Some(stop),
+    }
 }
 
 fn spawn_completion() -> SocketAddr {
@@ -192,18 +224,37 @@ fn spawn_completion() -> SocketAddr {
 }
 
 fn client() -> reqwest::Client {
-    reqwest::Client::builder().timeout(Duration::from_secs(5)).build().unwrap()
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap()
 }
 
-async fn authed(method: reqwest::Method, url: &str, admin: bool, body: Option<serde_json::Value>) -> reqwest::Response {
+async fn authed(
+    method: reqwest::Method,
+    url: &str,
+    admin: bool,
+    body: Option<serde_json::Value>,
+) -> reqwest::Response {
     let key = if admin { "admin-key" } else { "gateway-key" };
-    let request = client().request(method, url).header("Authorization", format!("Bearer {key}"));
-    let request = if let Some(body) = body { request.json(&body) } else { request };
+    let request = client()
+        .request(method, url)
+        .header("Authorization", format!("Bearer {key}"));
+    let request = if let Some(body) = body {
+        request.json(&body)
+    } else {
+        request
+    };
     request.send().await.unwrap()
 }
 
 fn peer_count(body: &serde_json::Value, id: &str) -> usize {
-    body["nodes"].as_array().unwrap().iter().filter(|node| node["node_id"] == id).count()
+    body["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|node| node["node_id"] == id)
+        .count()
 }
 
 #[tokio::test]
@@ -220,9 +271,21 @@ async fn two_nodes_discover_sync_route_and_reconnect_without_duplicates() {
     let b_ident = NodeIdentity::generate("beta".into()).unwrap();
     let b_id = b_ident.id().to_hex();
     let a = serve_node(a_ident, a_store, a_dir, 1234, Vec::new(), false).await;
-    let b = serve_node(b_ident.clone(), Arc::clone(&b_store), b_dir.clone(), completion.port(), vec!["peer-model".into()], true).await;
+    let b = serve_node(
+        b_ident.clone(),
+        Arc::clone(&b_store),
+        b_dir.clone(),
+        completion.port(),
+        vec!["peer-model".into()],
+        true,
+    )
+    .await;
 
-    let health = client().get(format!("http://{}/health", a.addr)).send().await.unwrap();
+    let health = client()
+        .get(format!("http://{}/health", a.addr))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(health.status(), 200);
 
     let added = authed(
@@ -240,12 +303,28 @@ async fn two_nodes_discover_sync_route_and_reconnect_without_duplicates() {
         Some(serde_json::json!({ "address": a.addr.to_string() })),
     )
     .await;
-    assert_eq!(added_back.status(), 200, "{}", added_back.text().await.unwrap());
+    assert_eq!(
+        added_back.status(),
+        200,
+        "{}",
+        added_back.text().await.unwrap()
+    );
 
-    let nodes = authed(reqwest::Method::GET, &format!("http://{}/api/nodes", a.addr), true, None).await;
+    let nodes = authed(
+        reqwest::Method::GET,
+        &format!("http://{}/api/nodes", a.addr),
+        true,
+        None,
+    )
+    .await;
     let nodes: serde_json::Value = nodes.json().await.unwrap();
     assert_eq!(peer_count(&nodes, &b_id), 1);
-    let peer = nodes["nodes"].as_array().unwrap().iter().find(|node| node["node_id"] == b_id).unwrap();
+    let peer = nodes["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["node_id"] == b_id)
+        .unwrap();
     assert_eq!(peer["trust"], "unknown");
     assert_eq!(peer["connection_state"], "connecting");
     assert_eq!(peer["models"][0]["id"], "peer-model");
@@ -259,31 +338,91 @@ async fn two_nodes_discover_sync_route_and_reconnect_without_duplicates() {
         .unwrap();
     assert_eq!(unauth.status(), 401);
 
-    let connect_a = authed(reqwest::Method::POST, &format!("http://{}/api/nodes/{b_id}/connect", a.addr), true, None).await;
-    assert_eq!(connect_a.status(), 200, "{}", connect_a.text().await.unwrap());
+    let connect_a = authed(
+        reqwest::Method::POST,
+        &format!("http://{}/api/nodes/{b_id}/connect", a.addr),
+        true,
+        None,
+    )
+    .await;
+    assert_eq!(
+        connect_a.status(),
+        200,
+        "{}",
+        connect_a.text().await.unwrap()
+    );
     let a_id = a.state.swarm.identity().to_hex();
-    let connect_b = authed(reqwest::Method::POST, &format!("http://{}/api/nodes/{a_id}/connect", b.addr), true, None).await;
-    assert_eq!(connect_b.status(), 200, "{}", connect_b.text().await.unwrap());
-    let again = authed(reqwest::Method::POST, &format!("http://{}/api/nodes/{b_id}/reconnect", a.addr), true, None).await;
+    let connect_b = authed(
+        reqwest::Method::POST,
+        &format!("http://{}/api/nodes/{a_id}/connect", b.addr),
+        true,
+        None,
+    )
+    .await;
+    assert_eq!(
+        connect_b.status(),
+        200,
+        "{}",
+        connect_b.text().await.unwrap()
+    );
+    let again = authed(
+        reqwest::Method::POST,
+        &format!("http://{}/api/nodes/{b_id}/reconnect", a.addr),
+        true,
+        None,
+    )
+    .await;
     assert_eq!(again.status(), 200, "{}", again.text().await.unwrap());
 
-    let nodes = authed(reqwest::Method::GET, &format!("http://{}/api/nodes", a.addr), true, None).await;
+    let nodes = authed(
+        reqwest::Method::GET,
+        &format!("http://{}/api/nodes", a.addr),
+        true,
+        None,
+    )
+    .await;
     let nodes: serde_json::Value = nodes.json().await.unwrap();
     assert_eq!(peer_count(&nodes, &b_id), 1);
-    let peer = nodes["nodes"].as_array().unwrap().iter().find(|node| node["node_id"] == b_id).unwrap();
+    let peer = nodes["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["node_id"] == b_id)
+        .unwrap();
     assert_eq!(peer["connection_state"], "connected");
     assert_eq!(peer["execution_ready"], true);
     assert_eq!(peer["trust"], "paired");
     assert_eq!(peer["vram_total_bytes"], 8_000_000_000u64);
     assert_eq!(peer["ram_total_bytes"], 16 * 1024 * 1024 * 1024u64);
     assert!(!peer["hostname"].as_str().unwrap().is_empty());
-    assert!(peer["models"].as_array().unwrap().iter().any(|model| model["id"] == "peer-model" && model["loaded"] == true));
-    assert_eq!(peer["inference_url"], format!("http://127.0.0.1:{}", completion.port()));
+    assert!(
+        peer["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| model["id"] == "peer-model" && model["loaded"] == true)
+    );
+    assert_eq!(
+        peer["inference_url"],
+        format!("http://127.0.0.1:{}", completion.port())
+    );
 
-    let models = authed(reqwest::Method::GET, &format!("http://{}/v1/models", a.addr), false, None).await;
+    let models = authed(
+        reqwest::Method::GET,
+        &format!("http://{}/v1/models", a.addr),
+        false,
+        None,
+    )
+    .await;
     assert_eq!(models.status(), 200);
     let models: serde_json::Value = models.json().await.unwrap();
-    assert!(models["data"].as_array().unwrap().iter().any(|model| model["id"] == "peer-model" && model["local"] == false));
+    assert!(
+        models["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| model["id"] == "peer-model" && model["local"] == false)
+    );
 
     let chat = authed(
         reqwest::Method::POST,
@@ -304,10 +443,21 @@ async fn two_nodes_discover_sync_route_and_reconnect_without_duplicates() {
         probe_peer(a.state.swarm.as_ref(), a.state.node_client.as_ref(), &peer).await;
     }
     let down = a.state.swarm.node_info(&b_ident.id()).unwrap();
-    assert_eq!(down.connection_state, crate::control::ConnectionState::Reconnecting);
+    assert_eq!(
+        down.connection_state,
+        crate::control::ConnectionState::Reconnecting
+    );
     assert!(!a.state.swarm.execution_ready(&b_ident.id()));
 
-    let b2 = serve_node(b_ident.clone(), Arc::clone(&b_store), b_dir, completion.port(), vec!["peer-model".into()], true).await;
+    let b2 = serve_node(
+        b_ident.clone(),
+        Arc::clone(&b_store),
+        b_dir,
+        completion.port(),
+        vec!["peer-model".into()],
+        true,
+    )
+    .await;
     let moved = authed(
         reqwest::Method::POST,
         &format!("http://{}/api/nodes/add", a.addr),
@@ -316,19 +466,49 @@ async fn two_nodes_discover_sync_route_and_reconnect_without_duplicates() {
     )
     .await;
     assert_eq!(moved.status(), 200, "{}", moved.text().await.unwrap());
-    let nodes = authed(reqwest::Method::GET, &format!("http://{}/api/nodes", a.addr), true, None).await;
+    let nodes = authed(
+        reqwest::Method::GET,
+        &format!("http://{}/api/nodes", a.addr),
+        true,
+        None,
+    )
+    .await;
     let nodes: serde_json::Value = nodes.json().await.unwrap();
-    assert_eq!(peer_count(&nodes, &b_id), 1, "restart must not create a second registration");
-    let peer = nodes["nodes"].as_array().unwrap().iter().find(|node| node["node_id"] == b_id).unwrap();
+    assert_eq!(
+        peer_count(&nodes, &b_id),
+        1,
+        "restart must not create a second registration"
+    );
+    let peer = nodes["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["node_id"] == b_id)
+        .unwrap();
     assert_eq!(peer["pending_address"], b2.addr.ip().to_string());
 
-    let back = authed(reqwest::Method::POST, &format!("http://{}/api/nodes/{b_id}/reconnect", a.addr), true, None).await;
+    let back = authed(
+        reqwest::Method::POST,
+        &format!("http://{}/api/nodes/{b_id}/reconnect", a.addr),
+        true,
+        None,
+    )
+    .await;
     assert_eq!(back.status(), 200, "{}", back.text().await.unwrap());
     let restored = a.state.swarm.node_info(&b_ident.id()).unwrap();
     assert_eq!(restored.api_port, b2.addr.port());
-    assert_eq!(restored.connection_state, crate::control::ConnectionState::Connected);
+    assert_eq!(
+        restored.connection_state,
+        crate::control::ConnectionState::Connected
+    );
     assert!(a.state.swarm.execution_ready(&b_ident.id()));
-    let nodes = authed(reqwest::Method::GET, &format!("http://{}/api/nodes", a.addr), true, None).await;
+    let nodes = authed(
+        reqwest::Method::GET,
+        &format!("http://{}/api/nodes", a.addr),
+        true,
+        None,
+    )
+    .await;
     let nodes: serde_json::Value = nodes.json().await.unwrap();
     assert_eq!(peer_count(&nodes, &b_id), 1);
 
@@ -513,7 +693,11 @@ fn signed_beacon(ident: &NodeIdentity, api_port: u16) -> Beacon {
 async fn discovery_for(
     ident: &NodeIdentity,
     api_port: u16,
-) -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<crate::discovery::DiscoveryEvent>, tokio::sync::watch::Sender<bool>) {
+) -> (
+    SocketAddr,
+    tokio::sync::mpsc::UnboundedReceiver<crate::discovery::DiscoveryEvent>,
+    tokio::sync::watch::Sender<bool>,
+) {
     let beacon = signed_beacon(ident, api_port);
     let factory: crate::discovery::BeaconFactory = Box::new(move || Some(beacon.clone()));
     let discovery = UdpDiscovery::new(
@@ -547,7 +731,10 @@ async fn wait_discovered(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let Some(event) = tokio::time::timeout(left, rx.recv()).await.expect("timed out waiting for a beacon") else {
+        let Some(event) = tokio::time::timeout(left, rx.recv())
+            .await
+            .expect("timed out waiting for a beacon")
+        else {
             panic!("discovery channel closed");
         };
         if let crate::discovery::DiscoveryEvent::PeerDiscovered(peer) = event
@@ -558,11 +745,17 @@ async fn wait_discovered(
     }
 }
 
-async fn wait_lost(rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::discovery::DiscoveryEvent>, id: &str) -> crate::identity::NodeId {
+async fn wait_lost(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::discovery::DiscoveryEvent>,
+    id: &str,
+) -> crate::identity::NodeId {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let Some(event) = tokio::time::timeout(left, rx.recv()).await.expect("timed out waiting for peer loss") else {
+        let Some(event) = tokio::time::timeout(left, rx.recv())
+            .await
+            .expect("timed out waiting for peer loss")
+        else {
             panic!("discovery channel closed");
         };
         if let crate::discovery::DiscoveryEvent::PeerLost(node_id) = event

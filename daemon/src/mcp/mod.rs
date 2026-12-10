@@ -5,9 +5,10 @@
 //! Discovered tools are registered with the tool service under `mcp_<server>_<tool>`.
 
 pub mod distributed;
+pub mod lockdown;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -29,7 +30,9 @@ pub struct McpRegistry {
 
 impl McpRegistry {
     pub fn new() -> Self {
-        Self { servers: Mutex::new(vec![]) }
+        Self {
+            servers: Mutex::new(vec![]),
+        }
     }
     pub fn register(&self, server: McpServer) {
         self.servers.lock().unwrap().push(server);
@@ -69,29 +72,54 @@ pub struct McpHost {
 
 impl McpHost {
     pub fn new() -> Self {
-        Self { registry: Arc::new(McpRegistry::new()), sessions: Mutex::new(HashMap::new()) }
+        Self {
+            registry: Arc::new(McpRegistry::new()),
+            sessions: Mutex::new(HashMap::new()),
+        }
     }
 
     pub async fn connect(&self, launch: &McpLaunch) -> Result<Vec<Value>, String> {
         let session: Arc<dyn McpSession> = if launch.transport == "http" {
-            let url = launch.url.clone().ok_or_else(|| "http MCP server needs a url".to_string())?;
+            let url = launch
+                .url
+                .clone()
+                .ok_or_else(|| "http MCP server needs a url".to_string())?;
             Arc::new(HttpSession::connect(&url).await?)
         } else {
-            let command = launch.command.clone().ok_or_else(|| "stdio MCP server needs a command".to_string())?;
+            let command = launch
+                .command
+                .clone()
+                .ok_or_else(|| "stdio MCP server needs a command".to_string())?;
             // The reader thread is the first to see the pipe close, so it is
             // what marks the server unhealthy in the catalog.
             let registry = Arc::clone(&self.registry);
             let name = launch.name.clone();
-            Arc::new(StdioSession::spawn(&command, &launch.args, &launch.env, move || {
-                registry.set_health(&name, false);
-            })?)
+            Arc::new(StdioSession::spawn(
+                &command,
+                &launch.args,
+                &launch.env,
+                move || {
+                    registry.set_health(&name, false);
+                },
+            )?)
         };
-        let label = launch.url.clone().or_else(|| launch.command.clone()).unwrap_or_default();
-        self.registry.register(McpServer { name: launch.name.clone(), url: label, healthy: false });
+        let label = launch
+            .url
+            .clone()
+            .or_else(|| launch.command.clone())
+            .unwrap_or_default();
+        self.registry.register(McpServer {
+            name: launch.name.clone(),
+            url: label,
+            healthy: false,
+        });
         session.initialize().await?;
         let tools = session.list_tools().await?;
         self.registry.set_health(&launch.name, true);
-        self.sessions.lock().unwrap().insert(launch.name.clone(), session);
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(launch.name.clone(), session);
         Ok(tools)
     }
 
@@ -114,7 +142,9 @@ impl McpHost {
             .get(server)
             .cloned()
             .ok_or_else(|| format!("MCP server `{server}` is not connected"))?;
-        session.call_tool_with_timeout(tool, arguments, timeout).await
+        session
+            .call_tool_with_timeout(tool, arguments, timeout)
+            .await
     }
 }
 
@@ -159,7 +189,11 @@ impl StdioSession {
         on_close: impl FnOnce() + Send + 'static,
     ) -> Result<Self, String> {
         let mut cmd = Command::new(command);
-        cmd.args(args).envs(env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        cmd.args(args)
+            .envs(env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
         // A new process group so dropping the session can signal the server and
         // anything it spawned, not only the direct child.
         #[cfg(unix)]
@@ -167,9 +201,17 @@ impl StdioSession {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
-        let mut child = cmd.spawn().map_err(|e| format!("failed to start MCP server: {e}"))?;
-        let stdin = child.stdin.take().ok_or_else(|| "MCP server stdin missing".to_string())?;
-        let stdout = child.stdout.take().ok_or_else(|| "MCP server stdout missing".to_string())?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to start MCP server: {e}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "MCP server stdin missing".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "MCP server stdout missing".to_string())?;
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
         let pending_reader = Arc::clone(&pending);
@@ -276,7 +318,8 @@ fn reap_mcp_child(mut child: Child) {
 impl McpSession for StdioSession {
     async fn initialize(&self) -> Result<(), String> {
         self.rpc("initialize", init_params(), false).await?;
-        self.rpc("notifications/initialized", json!({}), true).await?;
+        self.rpc("notifications/initialized", json!({}), true)
+            .await?;
         Ok(())
     }
     async fn list_tools(&self) -> Result<Vec<Value>, String> {
@@ -291,7 +334,10 @@ impl McpSession for StdioSession {
             if let Some(batch) = value.get("tools").and_then(|v| v.as_array()) {
                 tools.extend(batch.clone());
             }
-            cursor = value.get("nextCursor").and_then(|v| v.as_str()).map(|s| s.to_string());
+            cursor = value
+                .get("nextCursor")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             if cursor.is_none() {
                 break;
             }
@@ -309,7 +355,12 @@ impl McpSession for StdioSession {
         timeout: Duration,
     ) -> Result<String, String> {
         let result = self
-            .rpc_with_timeout("tools/call", json!({"name": name, "arguments": arguments}), false, timeout)
+            .rpc_with_timeout(
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+                false,
+                timeout,
+            )
             .await?;
         render_tool_result(&result)
     }
@@ -354,8 +405,15 @@ impl HttpSession {
         if let Some(session) = self.session.lock().unwrap().clone() {
             request = request.header("mcp-session-id", session);
         }
-        let response = request.send().await.map_err(|e| format!("MCP HTTP failed: {e}"))?;
-        if let Some(session) = response.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+        let response = request
+            .send()
+            .await
+            .map_err(|e| format!("MCP HTTP failed: {e}"))?;
+        if let Some(session) = response
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+        {
             *self.session.lock().unwrap() = Some(session.to_string());
         }
         let status = response.status();
@@ -378,7 +436,8 @@ impl HttpSession {
 impl McpSession for HttpSession {
     async fn initialize(&self) -> Result<(), String> {
         self.rpc("initialize", init_params(), false).await?;
-        self.rpc("notifications/initialized", json!({}), true).await?;
+        self.rpc("notifications/initialized", json!({}), true)
+            .await?;
         Ok(())
     }
     async fn list_tools(&self) -> Result<Vec<Value>, String> {
@@ -393,7 +452,10 @@ impl McpSession for HttpSession {
             if let Some(batch) = value.get("tools").and_then(|v| v.as_array()) {
                 tools.extend(batch.clone());
             }
-            cursor = value.get("nextCursor").and_then(|v| v.as_str()).map(|s| s.to_string());
+            cursor = value
+                .get("nextCursor")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             if cursor.is_none() {
                 break;
             }
@@ -401,7 +463,13 @@ impl McpSession for HttpSession {
         Ok(tools)
     }
     async fn call_tool(&self, name: &str, arguments: Value) -> Result<String, String> {
-        let result = self.rpc("tools/call", json!({"name": name, "arguments": arguments}), false).await?;
+        let result = self
+            .rpc(
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+                false,
+            )
+            .await?;
         render_tool_result(&result)
     }
     async fn call_tool_with_timeout(
@@ -425,7 +493,10 @@ fn init_params() -> Value {
 }
 
 fn render_tool_result(result: &Value) -> Result<String, String> {
-    let failed = result.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
+    let failed = result
+        .get("isError")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let text = result
         .get("content")
         .and_then(|v| v.as_array())
@@ -438,11 +509,7 @@ fn render_tool_result(result: &Value) -> Result<String, String> {
         })
         .filter(|text| !text.is_empty())
         .unwrap_or_else(|| result.to_string());
-    if failed {
-        Err(text)
-    } else {
-        Ok(text)
-    }
+    if failed { Err(text) } else { Ok(text) }
 }
 
 fn parse_http_payload(text: &str) -> Result<Value, String> {
@@ -450,7 +517,9 @@ fn parse_http_payload(text: &str) -> Result<Value, String> {
         return Ok(value);
     }
     for line in text.lines() {
-        let Some(data) = line.trim().strip_prefix("data:") else { continue };
+        let Some(data) = line.trim().strip_prefix("data:") else {
+            continue;
+        };
         if let Ok(value) = serde_json::from_str::<Value>(data.trim()) {
             return Ok(value);
         }
@@ -474,7 +543,9 @@ fn read_stdio(
 ) {
     let mut reader = BufReader::new(stdout);
     while let Some(value) = read_frame(&mut reader) {
-        let Some(id) = value.get("id").and_then(|v| v.as_i64()) else { continue };
+        let Some(id) = value.get("id").and_then(|v| v.as_i64()) else {
+            continue;
+        };
         if let Some(tx) = pending.lock().unwrap().remove(&id) {
             let _ = tx.send(value);
         }
@@ -578,7 +649,8 @@ mod tests {
             "import os,time\npid=os.fork()\nif pid==0:\n    time.sleep(60)\nelse:\n    open({path:?},'w').write(str(pid))\n    time.sleep(60)\n",
             path = pid_path
         );
-        let session = StdioSession::spawn("python3", &["-c".into(), code], &HashMap::new(), || {}).unwrap();
+        let session =
+            StdioSession::spawn("python3", &["-c".into(), code], &HashMap::new(), || {}).unwrap();
         let started = std::time::Instant::now();
         let grandchild = loop {
             if let Ok(text) = std::fs::read_to_string(&pid_path)
@@ -587,7 +659,10 @@ mod tests {
             {
                 break pid;
             }
-            assert!(started.elapsed() < Duration::from_secs(2), "child pid was not written");
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "child pid was not written"
+            );
             std::thread::sleep(Duration::from_millis(20));
         };
         drop(session);
@@ -650,7 +725,8 @@ mod tests {
 
     #[tokio::test]
     async fn stdio_server_is_listed_and_called() {
-        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp_echo.py");
+        let script =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp_echo.py");
         let host = McpHost::new();
         let tools = host
             .connect(&McpLaunch {
@@ -665,7 +741,10 @@ mod tests {
             .unwrap();
         assert_eq!(tools[0]["name"], "echo");
         assert!(host.registry.list()[0].healthy);
-        let text = host.call("echo", "echo", json!({"text": "pong"})).await.unwrap();
+        let text = host
+            .call("echo", "echo", json!({"text": "pong"}))
+            .await
+            .unwrap();
         assert_eq!(text, "echo:pong");
     }
 
@@ -673,7 +752,8 @@ mod tests {
     /// quickly with a clear error, not wait out the request timeout.
     #[tokio::test]
     async fn a_dead_stdio_server_fails_fast_instead_of_hanging() {
-        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp_die_after_first.py");
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/mcp_die_after_first.py");
         let host = McpHost::new();
         host.connect(&McpLaunch {
             name: "dying".into(),
@@ -685,15 +765,30 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(host.call("dying", "once", json!({})).await.unwrap(), "first and only");
+        assert_eq!(
+            host.call("dying", "once", json!({})).await.unwrap(),
+            "first and only"
+        );
         let started = std::time::Instant::now();
         let error = host.call("dying", "once", json!({})).await.unwrap_err();
-        assert!(started.elapsed() < std::time::Duration::from_secs(10), "took {:?}", started.elapsed());
-        assert!(error.contains("closed") || error.contains("replying") || error.contains("response") || error.contains("Broken pipe"), "{error}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            error.contains("closed")
+                || error.contains("replying")
+                || error.contains("response")
+                || error.contains("Broken pipe"),
+            "{error}"
+        );
         // The reader thread marks the catalog. A write that fails in the same
         // instant can return before that thread runs, so wait briefly for it.
         let marked = std::time::Instant::now();
-        while host.registry.list().iter().any(|server| server.healthy) && marked.elapsed() < std::time::Duration::from_secs(2) {
+        while host.registry.list().iter().any(|server| server.healthy)
+            && marked.elapsed() < std::time::Duration::from_secs(2)
+        {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(!host.registry.list().iter().any(|server| server.healthy));

@@ -1,6 +1,6 @@
 //! Inference gateway routes: `/v1/models`, `/v1/chat/completions`, `/v1/embeddings`, and model loading.
 
-use super::{openai_error, orch_http, GatewayState};
+use super::{GatewayState, openai_error, orch_http};
 use crate::control::swarm_broker::BrokerError;
 use crate::data::routing::RouteTarget;
 use crate::identity::NodeId;
@@ -9,12 +9,14 @@ use crate::lms::LmsError;
 use crate::registry::LoadState;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{header, StatusCode};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use std::net::SocketAddr;
 
-pub(super) async fn list_models(State(state): State<GatewayState>) -> axum::Json<serde_json::Value> {
+pub(super) async fn list_models(
+    State(state): State<GatewayState>,
+) -> axum::Json<serde_json::Value> {
     let local = state.swarm.identity();
     let registry = state.swarm.registry();
     let reg = registry.read().unwrap();
@@ -45,6 +47,7 @@ pub(super) async fn list_models(State(state): State<GatewayState>) -> axum::Json
 
 pub(super) async fn chat_completions(
     headers: axum::http::HeaderMap,
+    caller: Option<axum::Extension<super::CallerWhois>>,
     State(state): State<GatewayState>,
     axum::extract::Json(mut req): axum::extract::Json<serde_json::Value>,
 ) -> Response {
@@ -68,15 +71,60 @@ pub(super) async fn chat_completions(
         return crate::tools::harness::handle(state, req).await;
     }
     let affinity_key = extract_affinity_key(&headers, &mut req);
-    match chat_completions_inner(&state, &mut req, affinity_key).await {
+    let caller_label = caller.map(|c| c.0.0.label.clone());
+    match chat_completions_inner(&state, &mut req, affinity_key, caller_label).await {
         Ok(response) => response,
         Err(response) => response,
     }
 }
 
-fn extract_affinity_key(headers: &axum::http::HeaderMap, req: &mut serde_json::Value) -> Option<String> {
+/// Resolve `model: "auto"` to a real model id for the request's tier.
+#[allow(clippy::result_large_err)]
+fn resolve_auto_model(
+    state: &GatewayState,
+    preflight: &crate::data::preflight::PreflightScore,
+) -> Result<String, Response> {
+    let choices: Vec<crate::data::preflight::ModelChoice> = {
+        let registry = state.swarm.registry();
+        let reg = registry.read().unwrap();
+        reg.all()
+            .iter()
+            .map(|m| crate::data::preflight::ModelChoice {
+                id: m.id.clone(),
+                memory_bytes: m.memory_requirement_bytes,
+                context_window: m.context_window,
+                loaded: m.load_state == LoadState::Loaded,
+            })
+            .collect()
+    };
+    crate::data::preflight::choose_model_for_tier(
+        preflight.tier,
+        preflight.estimated_tokens,
+        &choices,
+    )
+    .ok_or_else(|| {
+        openai_error(
+            StatusCode::NOT_FOUND,
+            format!(
+                "model 'auto' found no {} model that can hold ~{} tokens",
+                preflight.tier, preflight.estimated_tokens
+            ),
+        )
+        .into_response()
+    })
+}
+
+fn extract_affinity_key(
+    headers: &axum::http::HeaderMap,
+    req: &mut serde_json::Value,
+) -> Option<String> {
     for h in ["x-affinity-key", "x-session-id", "x-pipeline-stage-key"] {
-        if let Some(val) = headers.get(h).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(val) = headers
+            .get(h)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return Some(val.to_string());
         }
     }
@@ -103,7 +151,9 @@ async fn chat_completions_local_only(
         .get("model")
         .and_then(|m| m.as_str())
         .filter(|m| !m.is_empty())
-        .ok_or_else(|| openai_error(StatusCode::BAD_REQUEST, "missing field `model`").into_response())?
+        .ok_or_else(|| {
+            openai_error(StatusCode::BAD_REQUEST, "missing field `model`").into_response()
+        })?
         .to_string();
     let is_stream = req.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
     let self_id = state.swarm.identity();
@@ -137,7 +187,10 @@ async fn chat_completions_local_only(
         .map(|n| n.api_port)
         .filter(|&p| p != 0)
         .unwrap_or_else(|| state.swarm.config().gateway.bind_addr.port());
-    let api_addr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), api_port);
+    let api_addr = SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        api_port,
+    );
     let target = RouteTarget {
         node_id: self_id,
         inference_addr: state.swarm.config().node.effective_inference_base(),
@@ -152,6 +205,7 @@ async fn chat_completions_local_only(
         via_gateway: false,
         affinity_hit: false,
         warm: true,
+        link_penalty: None,
     };
     if let Err(resp) = ensure_loaded(state, &target, &model).await {
         drop(guard);
@@ -176,7 +230,11 @@ async fn chat_completions_local_only(
             .body(Body::from_stream(stream))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
     } else {
-        let value = state.proxy.chat_completion(&target, req).await.map_err(gateway_error)?;
+        let value = state
+            .proxy
+            .chat_completion(&target, req)
+            .await
+            .map_err(gateway_error)?;
         drop(guard);
         let mut resp = axum::Json(value).into_response();
         if let Ok(hv) = header::HeaderValue::from_str(&self_id.to_hex()) {
@@ -191,17 +249,23 @@ async fn chat_completions_inner(
     state: &GatewayState,
     req: &mut serde_json::Value,
     affinity_key: Option<String>,
+    caller_label: Option<String>,
 ) -> Result<Response, Response> {
-    // Resolve `swarm/<role>` aliases, then require a model the swarm actually has.
+    // Resolve `swarm/<role>` aliases and `model: "auto"`, then require a model
+    // the swarm actually has. An explicit model id is never rewritten.
     let requested = req
         .get("model")
         .and_then(|m| m.as_str())
         .filter(|m| !m.is_empty())
-        .ok_or_else(|| openai_error(StatusCode::BAD_REQUEST, "missing field `model`").into_response())?
+        .ok_or_else(|| {
+            openai_error(StatusCode::BAD_REQUEST, "missing field `model`").into_response()
+        })?
         .to_string();
+    let auto_tier = (requested == "auto").then(|| crate::data::preflight::classify_request(req));
     let required_role = requested.strip_prefix("swarm/").map(str::to_string);
-    let model = match required_role.as_deref() {
-        Some(role) => state
+    let model = match (&auto_tier, required_role.as_deref()) {
+        (Some(preflight), _) => resolve_auto_model(state, preflight)?,
+        (None, Some(role)) => state
             .swarm
             .registry()
             .read()
@@ -210,11 +274,23 @@ async fn chat_completions_inner(
             .first()
             .map(|m| m.id.clone())
             .ok_or_else(|| {
-                openai_error(StatusCode::NOT_FOUND, format!("no model assigned to role {requested}"))
-                    .into_response()
+                openai_error(
+                    StatusCode::NOT_FOUND,
+                    format!("no model assigned to role {requested}"),
+                )
+                .into_response()
             })?,
-        None => requested,
+        (None, None) => requested,
     };
+    let tier_label = auto_tier.as_ref().map(|p| p.tier.as_str().to_string());
+    if let Some(preflight) = &auto_tier {
+        tracing::info!(
+            tier = preflight.tier.as_str(),
+            estimated_tokens = preflight.estimated_tokens,
+            model = %model,
+            "auto routing pre-flight"
+        );
+    }
     let is_stream = req.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
     req["model"] = serde_json::json!(model);
 
@@ -244,6 +320,7 @@ async fn chat_completions_inner(
             required_role: required_role.clone(),
             heavy_context,
             exclude_nodes: exclude_nodes.clone(),
+            interactive: is_stream,
             ..Default::default()
         };
         let routed = state
@@ -251,7 +328,11 @@ async fn chat_completions_inner(
             .route_and_reserve(&model, opts)
             .await
             .map_err(|e| {
-                openai_error(StatusCode::INTERNAL_SERVER_ERROR, format!("routing error: {e}")).into_response()
+                openai_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("routing error: {e}"),
+                )
+                .into_response()
             })?;
 
         let Some((target, guard)) = routed else {
@@ -285,8 +366,12 @@ async fn chat_completions_inner(
         );
 
         let store = state.swarm.store();
-        let (log_model, log_node, log_score, log_reason) =
-            (model.clone(), target.node_id, target.score, target.reason.clone());
+        let (log_model, log_node, log_score, log_reason) = (
+            model.clone(),
+            target.node_id,
+            target.score,
+            target.reason.clone(),
+        );
         tokio::task::spawn_blocking(move || {
             if let Err(e) = store.record_routing_decision(
                 &uuid::Uuid::new_v4().to_string(),
@@ -314,15 +399,48 @@ async fn chat_completions_inner(
         if attempt > 0
             && let Some((prev_id, prev_name)) = failed_prev_node.as_ref()
         {
-            state.mcp_router.tail_hub().publish(crate::ide::tail::SwarmTailEvent {
+            state
+                .mcp_router
+                .tail_hub()
+                .publish(crate::ide::tail::SwarmTailEvent {
+                    seq: 0,
+                    timestamp_ms: 0,
+                    kind: "node_failover".into(),
+                    source_node: prev_name.clone(),
+                    target_node: node_name.clone(),
+                    source_node_id: Some(prev_id.clone()),
+                    target_node_id: Some(node_hex.clone()),
+                    traffic_type: Some("failover".into()),
+                    model: Some(model.clone()),
+                    tool_name: None,
+                    tool: None,
+                    stage_id: None,
+                    run_id: None,
+                    status: "running".into(),
+                    exit_code: None,
+                    latency_ms: None,
+                    stdout: None,
+                    stderr: None,
+                    message: Some(format!("failover {} -> {}", prev_name, node_name)),
+                    tier: tier_label.clone(),
+                    caller_identity: caller_label.clone(),
+                    link_penalty: target.link_penalty.clone(),
+                });
+        }
+
+        let dispatch_started = std::time::Instant::now();
+        state
+            .mcp_router
+            .tail_hub()
+            .publish(crate::ide::tail::SwarmTailEvent {
                 seq: 0,
                 timestamp_ms: 0,
-                kind: "node_failover".into(),
-                source_node: prev_name.clone(),
+                kind: "inference_dispatch".into(),
+                source_node: self_name.clone(),
                 target_node: node_name.clone(),
-                source_node_id: Some(prev_id.clone()),
+                source_node_id: Some(self_hex.clone()),
                 target_node_id: Some(node_hex.clone()),
-                traffic_type: Some("failover".into()),
+                traffic_type: Some("inference".into()),
                 model: Some(model.clone()),
                 tool_name: None,
                 tool: None,
@@ -333,38 +451,22 @@ async fn chat_completions_inner(
                 latency_ms: None,
                 stdout: None,
                 stderr: None,
-                message: Some(format!("failover {} -> {}", prev_name, node_name)),
+                message: Some(format!("inference {}", model)),
+                tier: tier_label.clone(),
+                caller_identity: caller_label.clone(),
+                link_penalty: target.link_penalty.clone(),
             });
-        }
-
-        let dispatch_started = std::time::Instant::now();
-        state.mcp_router.tail_hub().publish(crate::ide::tail::SwarmTailEvent {
-            seq: 0,
-            timestamp_ms: 0,
-            kind: "inference_dispatch".into(),
-            source_node: self_name.clone(),
-            target_node: node_name.clone(),
-            source_node_id: Some(self_hex.clone()),
-            target_node_id: Some(node_hex.clone()),
-            traffic_type: Some("inference".into()),
-            model: Some(model.clone()),
-            tool_name: None,
-            tool: None,
-            stage_id: None,
-            run_id: None,
-            status: "running".into(),
-            exit_code: None,
-            latency_ms: None,
-            stdout: None,
-            stderr: None,
-            message: Some(format!("inference {}", model)),
-        });
 
         if is_stream {
             let stream_res = if target.via_gateway {
                 state
                     .proxy
-                    .stream_chat_completion_via(&target, req, state.swarm.as_ref(), state.node_client.as_ref())
+                    .stream_chat_completion_via(
+                        &target,
+                        req,
+                        state.swarm.as_ref(),
+                        state.node_client.as_ref(),
+                    )
                     .await
             } else {
                 state
@@ -393,27 +495,33 @@ async fn chat_completions_inner(
                 }
                 Err(err) => {
                     let err_ms = dispatch_started.elapsed().as_millis() as u64;
-                    state.mcp_router.tail_hub().publish(crate::ide::tail::SwarmTailEvent {
-                        seq: 0,
-                        timestamp_ms: 0,
-                        kind: "inference_error".into(),
-                        source_node: self_name.clone(),
-                        target_node: node_name.clone(),
-                        source_node_id: Some(self_hex.clone()),
-                        target_node_id: Some(node_hex.clone()),
-                        traffic_type: Some("failover".into()),
-                        model: Some(model.clone()),
-                        tool_name: None,
-                        tool: None,
-                        stage_id: None,
-                        run_id: None,
-                        status: "error".into(),
-                        exit_code: Some(1),
-                        latency_ms: Some(err_ms),
-                        stdout: None,
-                        stderr: Some(err.to_string()),
-                        message: None,
-                    });
+                    state
+                        .mcp_router
+                        .tail_hub()
+                        .publish(crate::ide::tail::SwarmTailEvent {
+                            seq: 0,
+                            timestamp_ms: 0,
+                            kind: "inference_error".into(),
+                            source_node: self_name.clone(),
+                            target_node: node_name.clone(),
+                            source_node_id: Some(self_hex.clone()),
+                            target_node_id: Some(node_hex.clone()),
+                            traffic_type: Some("failover".into()),
+                            model: Some(model.clone()),
+                            tool_name: None,
+                            tool: None,
+                            stage_id: None,
+                            run_id: None,
+                            status: "error".into(),
+                            exit_code: Some(1),
+                            latency_ms: Some(err_ms),
+                            stdout: None,
+                            stderr: Some(err.to_string()),
+                            message: None,
+                            tier: tier_label.clone(),
+                            caller_identity: caller_label.clone(),
+                            link_penalty: target.link_penalty.clone(),
+                        });
                     failed_prev_node = Some((node_hex, node_name));
                     drop(guard);
                     state.swarm.record_failure(target.node_id);
@@ -426,7 +534,12 @@ async fn chat_completions_inner(
             let chat_res = if target.via_gateway {
                 state
                     .proxy
-                    .chat_completion_via(&target, req, state.swarm.as_ref(), state.node_client.as_ref())
+                    .chat_completion_via(
+                        &target,
+                        req,
+                        state.swarm.as_ref(),
+                        state.node_client.as_ref(),
+                    )
                     .await
             } else {
                 state
@@ -438,27 +551,33 @@ async fn chat_completions_inner(
             match chat_res {
                 Ok(value) => {
                     let done_ms = dispatch_started.elapsed().as_millis() as u64;
-                    state.mcp_router.tail_hub().publish(crate::ide::tail::SwarmTailEvent {
-                        seq: 0,
-                        timestamp_ms: 0,
-                        kind: "inference_complete".into(),
-                        source_node: self_name.clone(),
-                        target_node: node_name.clone(),
-                        source_node_id: Some(self_hex.clone()),
-                        target_node_id: Some(node_hex.clone()),
-                        traffic_type: Some("inference".into()),
-                        model: Some(model.clone()),
-                        tool_name: None,
-                        tool: None,
-                        stage_id: None,
-                        run_id: None,
-                        status: "ok".into(),
-                        exit_code: Some(0),
-                        latency_ms: Some(done_ms),
-                        stdout: None,
-                        stderr: None,
-                        message: Some(format!("inference {} ({done_ms}ms)", model)),
-                    });
+                    state
+                        .mcp_router
+                        .tail_hub()
+                        .publish(crate::ide::tail::SwarmTailEvent {
+                            seq: 0,
+                            timestamp_ms: 0,
+                            kind: "inference_complete".into(),
+                            source_node: self_name.clone(),
+                            target_node: node_name.clone(),
+                            source_node_id: Some(self_hex.clone()),
+                            target_node_id: Some(node_hex.clone()),
+                            traffic_type: Some("inference".into()),
+                            model: Some(model.clone()),
+                            tool_name: None,
+                            tool: None,
+                            stage_id: None,
+                            run_id: None,
+                            status: "ok".into(),
+                            exit_code: Some(0),
+                            latency_ms: Some(done_ms),
+                            stdout: None,
+                            stderr: None,
+                            message: Some(format!("inference {} ({done_ms}ms)", model)),
+                            tier: tier_label.clone(),
+                            caller_identity: caller_label.clone(),
+                            link_penalty: target.link_penalty.clone(),
+                        });
                     state.swarm.record_recovery(target.node_id);
                     let mut resp = axum::Json(value).into_response();
                     if let Ok(hv) = header::HeaderValue::from_str(&node_hex) {
@@ -479,27 +598,33 @@ async fn chat_completions_inner(
                 }
                 Err(err) => {
                     let err_ms = dispatch_started.elapsed().as_millis() as u64;
-                    state.mcp_router.tail_hub().publish(crate::ide::tail::SwarmTailEvent {
-                        seq: 0,
-                        timestamp_ms: 0,
-                        kind: "inference_error".into(),
-                        source_node: self_name.clone(),
-                        target_node: node_name.clone(),
-                        source_node_id: Some(self_hex.clone()),
-                        target_node_id: Some(node_hex.clone()),
-                        traffic_type: Some("failover".into()),
-                        model: Some(model.clone()),
-                        tool_name: None,
-                        tool: None,
-                        stage_id: None,
-                        run_id: None,
-                        status: "error".into(),
-                        exit_code: Some(1),
-                        latency_ms: Some(err_ms),
-                        stdout: None,
-                        stderr: Some(err.to_string()),
-                        message: None,
-                    });
+                    state
+                        .mcp_router
+                        .tail_hub()
+                        .publish(crate::ide::tail::SwarmTailEvent {
+                            seq: 0,
+                            timestamp_ms: 0,
+                            kind: "inference_error".into(),
+                            source_node: self_name.clone(),
+                            target_node: node_name.clone(),
+                            source_node_id: Some(self_hex.clone()),
+                            target_node_id: Some(node_hex.clone()),
+                            traffic_type: Some("failover".into()),
+                            model: Some(model.clone()),
+                            tool_name: None,
+                            tool: None,
+                            stage_id: None,
+                            run_id: None,
+                            status: "error".into(),
+                            exit_code: Some(1),
+                            latency_ms: Some(err_ms),
+                            stdout: None,
+                            stderr: Some(err.to_string()),
+                            message: None,
+                            tier: tier_label.clone(),
+                            caller_identity: caller_label.clone(),
+                            link_penalty: target.link_penalty.clone(),
+                        });
                     failed_prev_node = Some((node_hex, node_name));
                     state.swarm.record_failure(target.node_id);
                     state.router.clear_affinity_for_node(&target.node_id);
@@ -536,9 +661,10 @@ async fn llama_chat(
     let argv = plan.argv.as_ref().ok_or_else(|| {
         openai_error(StatusCode::SERVICE_UNAVAILABLE, plan.reason.clone()).into_response()
     })?;
-    state.llama.ensure_started(argv).map_err(|e| {
-        openai_error(StatusCode::SERVICE_UNAVAILABLE, e).into_response()
-    })?;
+    state
+        .llama
+        .ensure_started(argv)
+        .map_err(|e| openai_error(StatusCode::SERVICE_UNAVAILABLE, e).into_response())?;
     let target = RouteTarget {
         node_id: state.swarm.identity(),
         inference_addr: format!("http://127.0.0.1:{}", state.llama.listen_port),
@@ -546,16 +672,25 @@ async fn llama_chat(
         backup_inference_addrs: Vec::new(),
         backup_api_addrs: Vec::new(),
         selected_endpoint: None,
-        model: req.get("model").and_then(|m| m.as_str()).unwrap_or("").to_string(),
+        model: req
+            .get("model")
+            .and_then(|m| m.as_str())
+            .unwrap_or("")
+            .to_string(),
         mode: crate::data::routing::RoutingMode::ModelAffinity,
         score: 1.0,
         reason: plan.reason.clone(),
         via_gateway: false,
         affinity_hit: false,
         warm: true,
+        link_penalty: None,
     };
     if is_stream {
-        let body = state.proxy.stream_chat_completion(&target, req).await.map_err(gateway_error)?;
+        let body = state
+            .proxy
+            .stream_chat_completion(&target, req)
+            .await
+            .map_err(gateway_error)?;
         Ok(Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/event-stream")
@@ -564,7 +699,11 @@ async fn llama_chat(
             .body(body)
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
     } else {
-        let value = state.proxy.chat_completion(&target, req).await.map_err(gateway_error)?;
+        let value = state
+            .proxy
+            .chat_completion(&target, req)
+            .await
+            .map_err(gateway_error)?;
         Ok(axum::Json(value).into_response())
     }
 }
@@ -574,15 +713,33 @@ pub(super) async fn embeddings(
     State(state): State<GatewayState>,
     axum::extract::Json(mut req): axum::extract::Json<serde_json::Value>,
 ) -> Response {
-    let requested = match req.get("model").and_then(|m| m.as_str()).filter(|m| !m.is_empty()) {
+    let requested = match req
+        .get("model")
+        .and_then(|m| m.as_str())
+        .filter(|m| !m.is_empty())
+    {
         Some(model) => model.to_string(),
-        None => return openai_error(StatusCode::BAD_REQUEST, "missing field `model`").into_response(),
+        None => {
+            return openai_error(StatusCode::BAD_REQUEST, "missing field `model`").into_response();
+        }
     };
     let model = match requested.strip_prefix("swarm/") {
-        Some(role) => match state.swarm.registry().read().unwrap().candidates_for_role(role).first().map(|m| m.id.clone()) {
+        Some(role) => match state
+            .swarm
+            .registry()
+            .read()
+            .unwrap()
+            .candidates_for_role(role)
+            .first()
+            .map(|m| m.id.clone())
+        {
             Some(id) => id,
             None => {
-                return openai_error(StatusCode::NOT_FOUND, format!("no model assigned to role {requested}")).into_response()
+                return openai_error(
+                    StatusCode::NOT_FOUND,
+                    format!("no model assigned to role {requested}"),
+                )
+                .into_response();
             }
         },
         None => requested,
@@ -606,10 +763,11 @@ pub(super) async fn embeddings(
             .as_ref()
             .and_then(|n| n.max_concurrency)
             .unwrap_or_else(|| state.swarm.scheduler().concurrency_limit());
-        let Some(_guard) = state
-            .swarm
-            .vram_broker()
-            .try_acquire_request_guard(self_id, model.clone(), node_limit)
+        let Some(_guard) =
+            state
+                .swarm
+                .vram_broker()
+                .try_acquire_request_guard(self_id, model.clone(), node_limit)
         else {
             return openai_error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -621,7 +779,10 @@ pub(super) async fn embeddings(
             .map(|n| n.api_port)
             .filter(|&p| p != 0)
             .unwrap_or_else(|| state.swarm.config().gateway.bind_addr.port());
-        let api_addr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), api_port);
+        let api_addr = SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            api_port,
+        );
         let target = RouteTarget {
             node_id: self_id,
             inference_addr: state.swarm.config().node.effective_inference_base(),
@@ -636,6 +797,7 @@ pub(super) async fn embeddings(
             via_gateway: false,
             affinity_hit: false,
             warm: true,
+            link_penalty: None,
         };
         if let Err(response) = ensure_loaded(&state, &target, &model).await {
             return response;
@@ -653,7 +815,9 @@ pub(super) async fn embeddings(
     if let Some(plan) = state.llama.plan_for(&model, &state.swarm) {
         let argv = match plan.argv.as_ref() {
             Some(argv) => argv.clone(),
-            None => return openai_error(StatusCode::SERVICE_UNAVAILABLE, plan.reason).into_response(),
+            None => {
+                return openai_error(StatusCode::SERVICE_UNAVAILABLE, plan.reason).into_response();
+            }
         };
         if let Err(e) = state.llama.ensure_started(&argv) {
             return openai_error(StatusCode::SERVICE_UNAVAILABLE, e).into_response();
@@ -672,18 +836,33 @@ pub(super) async fn embeddings(
             via_gateway: false,
             affinity_hit: false,
             warm: true,
+            link_penalty: None,
         };
         return match state.proxy.embeddings(&target, &req).await {
             Ok(value) => axum::Json(value).into_response(),
             Err(e) => gateway_error(e),
         };
     }
-    let (target, _guard) = match state.router.route_and_reserve(&model, Default::default()).await {
+    let (target, _guard) = match state
+        .router
+        .route_and_reserve(&model, Default::default())
+        .await
+    {
         Ok(Some(pair)) => pair,
         Ok(None) => {
-            return openai_error(StatusCode::NOT_FOUND, format!("no trusted node has model '{model}'")).into_response()
+            return openai_error(
+                StatusCode::NOT_FOUND,
+                format!("no trusted node has model '{model}'"),
+            )
+            .into_response();
         }
-        Err(e) => return openai_error(StatusCode::INTERNAL_SERVER_ERROR, format!("routing error: {e}")).into_response(),
+        Err(e) => {
+            return openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("routing error: {e}"),
+            )
+            .into_response();
+        }
     };
     if let Err(response) = ensure_loaded(&state, &target, &model).await {
         return response;
@@ -691,7 +870,12 @@ pub(super) async fn embeddings(
     let res = if target.via_gateway {
         state
             .proxy
-            .embeddings_via(&target, &req, state.swarm.as_ref(), state.node_client.as_ref())
+            .embeddings_via(
+                &target,
+                &req,
+                state.swarm.as_ref(),
+                state.node_client.as_ref(),
+            )
             .await
     } else {
         state
@@ -708,7 +892,11 @@ pub(super) async fn embeddings(
 /// Make sure `model` is loaded on `target`, asking the node's own broker to
 /// load it (evicting idle residents) when it is not.
 #[allow(clippy::result_large_err)]
-pub async fn ensure_loaded(state: &GatewayState, target: &RouteTarget, model: &str) -> Result<(), Response> {
+pub async fn ensure_loaded(
+    state: &GatewayState,
+    target: &RouteTarget,
+    model: &str,
+) -> Result<(), Response> {
     // The registry's view is refreshed continuously; trust it when it says
     // the model is already resident, otherwise ask the node.
     let known_loaded = state
@@ -750,7 +938,11 @@ pub async fn ensure_loaded(state: &GatewayState, target: &RouteTarget, model: &s
     }
     let mut last_err = None;
     for (idx, addr) in addrs.iter().enumerate() {
-        match state.node_client.ensure_loaded(target.node_id, *addr, model).await {
+        match state
+            .node_client
+            .ensure_loaded(target.node_id, *addr, model)
+            .await
+        {
             Ok(()) => {
                 // The tick that refreshes load state may be seconds away.
                 let registry = state.swarm.registry();
@@ -788,4 +980,3 @@ fn broker_error(e: BrokerError) -> Response {
     tracing::warn!(error = %e, "could not make model ready on node");
     openai_error(status, format!("model could not be loaded: {e}")).into_response()
 }
-

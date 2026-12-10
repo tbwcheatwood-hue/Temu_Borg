@@ -17,6 +17,24 @@ pub struct HardwareSnapshot {
     pub ram_available_bytes: Option<u64>,
     pub gpus: Vec<GpuInfo>,
     pub uptime_seconds: Option<u64>,
+    /// Per-interval NIC throughput. Absent until two counter samples exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nic: Option<NicSample>,
+}
+
+/// Per-interval network throughput for the node's physical NICs.
+///
+/// `rx_bps` / `tx_bps` are byte-per-second rates computed from two
+/// consecutive `sysinfo` counter readings, so a single snapshot never invents
+/// a rate. `link_speed_mbps` is only set when the OS reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct NicSample {
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_speed_mbps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saturation_percent: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

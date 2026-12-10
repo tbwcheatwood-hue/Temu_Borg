@@ -8,8 +8,8 @@
 //! OpenAI field the gateway does not model (tools, stop, response_format,
 //! usage, tool_calls, ...) survives the round trip.
 
-use crate::control::swarm_broker::NodeClient;
 use crate::control::SwarmControl;
+use crate::control::swarm_broker::NodeClient;
 use crate::data::routing::RouteTarget;
 use crate::lms::{LmsError, LmsResult};
 use axum::body::Body;
@@ -98,22 +98,20 @@ impl ProxyClient {
         let mut had_connect_failure = false;
         for (idx, (base, ep_addr)) in attempts.iter().enumerate() {
             let url = format!("{base}{suffix}");
-        let mut req = client
-            .post(&url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json");
-        if target.via_gateway {
-            req = req.header("x-swarm-local-only", "1");
-            if let Some(nc) = node_client
-                && let Ok(sig_headers) = nc.sign_headers("POST", suffix, &body_bytes)
-            {
-                req = req.headers(sig_headers);
+            let mut req = client
+                .post(&url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json");
+            if target.via_gateway {
+                req = req.header("x-swarm-local-only", "1");
+                if let Some(nc) = node_client
+                    && let Ok(sig_headers) = nc.sign_headers("POST", suffix, &body_bytes)
+                {
+                    req = req.headers(sig_headers);
+                }
             }
-        }
             match req.body(body_bytes.clone()).send().await {
                 Ok(resp) => {
-                    if had_connect_failure
-                        && let (Some(swarm), Some(ep)) = (swarm, *ep_addr)
-                    {
+                    if had_connect_failure && let (Some(swarm), Some(ep)) = (swarm, *ep_addr) {
                         swarm.record_endpoint_observation(
                             target.node_id,
                             ep,
@@ -155,7 +153,9 @@ impl ProxyClient {
             }
         }
         let err = last_err.expect("at least one attempt");
-        Err(LmsError::Unavailable(format!("proxy request failed: {err}")))
+        Err(LmsError::Unavailable(format!(
+            "proxy request failed: {err}"
+        )))
     }
 
     /// Forward a non-streaming chat completion to the target node and return
@@ -176,7 +176,8 @@ impl ProxyClient {
         req: &ChatCompletionRequest,
         swarm: &SwarmControl,
     ) -> LmsResult<serde_json::Value> {
-        self.chat_completion_inner(target, req, Some(swarm), None).await
+        self.chat_completion_inner(target, req, Some(swarm), None)
+            .await
     }
 
     /// Forward a non-streaming chat completion, signing `:8080` gateway hops when `target.via_gateway` is set.
@@ -187,7 +188,8 @@ impl ProxyClient {
         swarm: &SwarmControl,
         node_client: &NodeClient,
     ) -> LmsResult<serde_json::Value> {
-        self.chat_completion_inner(target, req, Some(swarm), Some(node_client)).await
+        self.chat_completion_inner(target, req, Some(swarm), Some(node_client))
+            .await
     }
 
     async fn chat_completion_inner(
@@ -223,7 +225,8 @@ impl ProxyClient {
         target: &RouteTarget,
         req: &ChatCompletionRequest,
     ) -> LmsResult<Body> {
-        self.stream_chat_completion_inner(target, req, None, None).await
+        self.stream_chat_completion_inner(target, req, None, None)
+            .await
     }
 
     /// Forward a streaming chat completion, reporting connect failover outcomes
@@ -234,7 +237,8 @@ impl ProxyClient {
         req: &ChatCompletionRequest,
         swarm: &SwarmControl,
     ) -> LmsResult<Body> {
-        self.stream_chat_completion_inner(target, req, Some(swarm), None).await
+        self.stream_chat_completion_inner(target, req, Some(swarm), None)
+            .await
     }
 
     /// Forward a streaming chat completion, signing `:8080` gateway hops when `target.via_gateway` is set.
@@ -245,7 +249,8 @@ impl ProxyClient {
         swarm: &SwarmControl,
         node_client: &NodeClient,
     ) -> LmsResult<Body> {
-        self.stream_chat_completion_inner(target, req, Some(swarm), Some(node_client)).await
+        self.stream_chat_completion_inner(target, req, Some(swarm), Some(node_client))
+            .await
     }
 
     async fn stream_chat_completion_inner(
@@ -325,7 +330,8 @@ impl ProxyClient {
         swarm: &SwarmControl,
         node_client: &NodeClient,
     ) -> LmsResult<serde_json::Value> {
-        self.embeddings_inner(target, req, Some(swarm), Some(node_client)).await
+        self.embeddings_inner(target, req, Some(swarm), Some(node_client))
+            .await
     }
 
     async fn embeddings_inner(
@@ -335,7 +341,15 @@ impl ProxyClient {
         swarm: Option<&SwarmControl>,
         node_client: Option<&NodeClient>,
     ) -> LmsResult<serde_json::Value> {
-        let resp = Self::post_with_connect_failover(&self.client, target, "/v1/embeddings", req, swarm, node_client).await?;
+        let resp = Self::post_with_connect_failover(
+            &self.client,
+            target,
+            "/v1/embeddings",
+            req,
+            swarm,
+            node_client,
+        )
+        .await?;
         let status = resp.status();
         let text = read_capped(resp, UPSTREAM_BODY_CAP).await?;
         if !status.is_success() {
@@ -358,13 +372,17 @@ async fn read_capped(resp: reqwest::Response, max: usize) -> LmsResult<String> {
     let mut stream = resp.bytes_stream();
     let mut buf = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| LmsError::Unavailable(format!("reading upstream body: {e}")))?;
+        let chunk =
+            chunk.map_err(|e| LmsError::Unavailable(format!("reading upstream body: {e}")))?;
         if buf.len().saturating_add(chunk.len()) > max {
-            return Err(LmsError::CliError(format!("upstream body exceeded {max} bytes")));
+            return Err(LmsError::CliError(format!(
+                "upstream body exceeded {max} bytes"
+            )));
         }
         buf.extend_from_slice(&chunk);
     }
-    String::from_utf8(buf).map_err(|e| LmsError::CliError(format!("upstream body is not utf-8: {e}")))
+    String::from_utf8(buf)
+        .map_err(|e| LmsError::CliError(format!("upstream body is not utf-8: {e}")))
 }
 
 #[cfg(test)]
@@ -422,9 +440,13 @@ mod tests {
             via_gateway: false,
             affinity_hit: false,
             warm: true,
+            link_penalty: None,
         };
         let got = proxy
-            .embeddings(&target, &serde_json::json!({"model": "embed", "input": "hi"}))
+            .embeddings(
+                &target,
+                &serde_json::json!({"model": "embed", "input": "hi"}),
+            )
             .await
             .unwrap();
         assert_eq!(got["data"][0]["embedding"][0], 0.25);
@@ -449,12 +471,19 @@ mod tests {
         });
         let proxy = ProxyClient::new(Duration::from_secs(5));
         let err = proxy
-            .embeddings(&target(addr), &serde_json::json!({"model": "embed", "input": "hi"}))
+            .embeddings(
+                &target(addr),
+                &serde_json::json!({"model": "embed", "input": "hi"}),
+            )
             .await
             .unwrap_err();
         let text = err.to_string();
         assert!(text.contains("exceeded"), "{text}");
-        assert!(text.len() < 500, "error kept the upstream body: {} bytes", text.len());
+        assert!(
+            text.len() < 500,
+            "error kept the upstream body: {} bytes",
+            text.len()
+        );
     }
 
     #[tokio::test]
@@ -470,10 +499,20 @@ mod tests {
         let proxy = ProxyClient::new(Duration::from_millis(200));
         let started = std::time::Instant::now();
         let result = proxy
-            .stream_chat_completion(&target(addr), &serde_json::json!({"model": "m", "messages": []}))
+            .stream_chat_completion(
+                &target(addr),
+                &serde_json::json!({"model": "m", "messages": []}),
+            )
             .await;
-        assert!(result.is_err(), "a silent upstream stream was treated as open");
-        assert!(started.elapsed() < Duration::from_secs(2), "waited {:?}", started.elapsed());
+        assert!(
+            result.is_err(),
+            "a silent upstream stream was treated as open"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "waited {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
@@ -501,17 +540,16 @@ mod tests {
             futures_util::stream::unfold((0u8, Some(gate)), |(step, gate)| async move {
                 match step {
                     0 => Some((
-                        Ok(axum::body::Bytes::from("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")),
+                        Ok(axum::body::Bytes::from(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                        )),
                         (1, gate),
                     )),
                     1 => {
                         if let Some(g) = gate {
                             g.notified().await;
                         }
-                        Some((
-                            Ok(axum::body::Bytes::from("data: [DONE]\n\n")),
-                            (2, None),
-                        ))
+                        Some((Ok(axum::body::Bytes::from("data: [DONE]\n\n")), (2, None)))
                     }
                     _ => None,
                 }
@@ -526,7 +564,10 @@ mod tests {
 
         let proxy = ProxyClient::new(Duration::from_secs(5));
         let body = proxy
-            .stream_chat_completion(&target(addr), &serde_json::json!({"model": "m", "messages": []}))
+            .stream_chat_completion(
+                &target(addr),
+                &serde_json::json!({"model": "m", "messages": []}),
+            )
             .await
             .unwrap();
         let mut stream = body.into_data_stream();
@@ -563,6 +604,7 @@ mod tests {
             via_gateway: false,
             affinity_hit: false,
             warm: true,
+            link_penalty: None,
         }
     }
 }

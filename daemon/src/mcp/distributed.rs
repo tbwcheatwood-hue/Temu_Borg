@@ -7,11 +7,11 @@
 //! execution timeouts, safe output truncation, and approval hooks for mutating
 //! or restricted tools.
 
-use crate::control::swarm_broker::NodeClient;
 use crate::control::SwarmControl;
+use crate::control::swarm_broker::NodeClient;
 use crate::identity::NodeId;
-use crate::tools::registry::ToolSafety;
 use crate::tools::ToolService;
+use crate::tools::registry::ToolSafety;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -63,7 +63,11 @@ impl std::fmt::Display for PermissionTier {
 }
 
 /// Infer a conservative permission tier from a tool's name and safety metadata.
-pub fn infer_permission_tier(name: &str, safety: ToolSafety, configured: Option<&str>) -> PermissionTier {
+pub fn infer_permission_tier(
+    name: &str,
+    safety: ToolSafety,
+    configured: Option<&str>,
+) -> PermissionTier {
     if let Some(raw) = configured
         && let Some(tier) = PermissionTier::parse(raw)
     {
@@ -173,7 +177,9 @@ pub fn truncate_output(text: &str, max_bytes: usize) -> (String, bool) {
         end -= 1;
     }
     let mut out = text[..end].to_string();
-    out.push_str(&format!("\n... [TRUNCATED: output exceeded {max_bytes} bytes]"));
+    out.push_str(&format!(
+        "\n... [TRUNCATED: output exceeded {max_bytes} bytes]"
+    ));
     (out, true)
 }
 
@@ -288,10 +294,10 @@ impl ApprovalBroker {
             permission_tier,
             args,
         };
-        self.pending.lock().unwrap().insert(
-            approval_id.clone(),
-            PendingApproval { info, tx: Some(tx) },
-        );
+        self.pending
+            .lock()
+            .unwrap()
+            .insert(approval_id.clone(), PendingApproval { info, tx: Some(tx) });
         (approval_id, rx)
     }
 
@@ -418,6 +424,13 @@ impl ApprovalBroker {
 }
 
 /// Swarm-wide MCP tool registry and execution router.
+/// Consecutive-failure state for one MCP server's breaker.
+#[derive(Debug, Default)]
+struct ServerBreaker {
+    failures: u32,
+    open_until: Option<Instant>,
+}
+
 pub struct SwarmToolRouter {
     swarm: Arc<SwarmControl>,
     tools: Arc<ToolService>,
@@ -425,6 +438,10 @@ pub struct SwarmToolRouter {
     remote_catalog: RwLock<HashMap<NodeId, Vec<AdvertisedMcpTool>>>,
     pub approvals: Arc<ApprovalBroker>,
     tail_hub: Arc<crate::ide::tail::SwarmTailHub>,
+    /// Swarm-wide read-only kill switch for state-changing MCP tools.
+    lockdown: crate::mcp::lockdown::McpLockdown,
+    /// Per-server circuit breaker, so a dead external MCP server fails fast.
+    breakers: RwLock<HashMap<String, ServerBreaker>>,
 }
 
 impl SwarmToolRouter {
@@ -440,6 +457,8 @@ impl SwarmToolRouter {
             remote_catalog: RwLock::new(HashMap::new()),
             approvals: Arc::new(ApprovalBroker::new()),
             tail_hub: Arc::new(crate::ide::tail::SwarmTailHub::new()),
+            lockdown: crate::mcp::lockdown::McpLockdown::new(),
+            breakers: RwLock::new(HashMap::new()),
         }
     }
 
@@ -447,9 +466,73 @@ impl SwarmToolRouter {
         Arc::clone(&self.tail_hub)
     }
 
+    pub fn lockdown(&self) -> &crate::mcp::lockdown::McpLockdown {
+        &self.lockdown
+    }
+
+    pub fn set_lockdown(&self, engaged: bool) -> bool {
+        self.lockdown.set(engaged)
+    }
+
+    /// `(failure threshold, cooldown)` for one server, from config or defaults.
+    fn breaker_policy(&self, server: &str) -> (u32, Duration) {
+        let cfg = self.tools.config().mcp.iter().find(|m| m.name == server);
+        let threshold = cfg.and_then(|m| m.breaker_failures).unwrap_or(3).max(1);
+        let cooldown = Duration::from_secs(
+            cfg.and_then(|m| m.breaker_cooldown_secs)
+                .unwrap_or(30)
+                .max(1),
+        );
+        (threshold, cooldown)
+    }
+
+    fn breaker_is_open(&self, server: &str) -> bool {
+        let breakers = self.breakers.read().unwrap();
+        breakers
+            .get(server)
+            .and_then(|b| b.open_until)
+            .is_some_and(|until| until > Instant::now())
+    }
+
+    fn record_server_result(&self, server: &str, ok: bool) {
+        let (threshold, cooldown) = self.breaker_policy(server);
+        let mut breakers = self.breakers.write().unwrap();
+        let entry = breakers.entry(server.to_string()).or_default();
+        let now = Instant::now();
+        if ok {
+            entry.failures = 0;
+            entry.open_until = None;
+            return;
+        }
+        entry.failures = entry.failures.saturating_add(1);
+        if entry.open_until.is_some_and(|until| until <= now) {
+            // A trial call after the cooldown failed; open again at once.
+            entry.open_until = Some(now + cooldown);
+            return;
+        }
+        if entry.failures >= threshold {
+            entry.open_until = Some(now + cooldown);
+            tracing::warn!(
+                server,
+                failures = entry.failures,
+                cooldown_secs = cooldown.as_secs(),
+                "MCP server circuit breaker opened"
+            );
+        }
+    }
+
     fn configured_tier(&self, server: &str, tool_name: &str) -> Option<String> {
         let cfg = self.tools.config();
         let mcp = cfg.mcp.iter().find(|m| m.name == server)?;
+        // An external HTTP/SSE MCP server is pinned read-only: a remote server
+        // can never widen this swarm's permission surface, whatever it claims.
+        if mcp.external {
+            return Some(
+                crate::mcp::distributed::PermissionTier::ReadOnly
+                    .as_str()
+                    .to_string(),
+            );
+        }
         let raw_tool = tool_name
             .strip_prefix(&format!("mcp_{server}_"))
             .unwrap_or(tool_name);
@@ -493,7 +576,10 @@ impl SwarmToolRouter {
             .as_ref()
             .map(|n| n.os.clone())
             .unwrap_or_else(|| std::env::consts::OS.to_string());
-        let roles = self_info.as_ref().map(|n| n.roles.clone()).unwrap_or_default();
+        let roles = self_info
+            .as_ref()
+            .map(|n| n.roles.clone())
+            .unwrap_or_default();
         let allowlist = self_info
             .as_ref()
             .map(|n| n.mcp_allowlist.clone())
@@ -631,14 +717,9 @@ impl SwarmToolRouter {
         let mut matches: Vec<&AdvertisedMcpTool> = catalog
             .iter()
             .filter(|t| t.name == tool_name)
+            .filter(|t| os_hint.is_none_or(|os| t.os.eq_ignore_ascii_case(os)))
             .filter(|t| {
-                os_hint
-                    .is_none_or(|os| t.os.eq_ignore_ascii_case(os))
-            })
-            .filter(|t| {
-                role_hint.is_none_or(|role| {
-                    t.roles.iter().any(|r| r.eq_ignore_ascii_case(role))
-                })
+                role_hint.is_none_or(|role| t.roles.iter().any(|r| r.eq_ignore_ascii_case(role)))
             })
             .collect();
 
@@ -649,7 +730,9 @@ impl SwarmToolRouter {
         }
 
         if matches.is_empty() {
-            return Err(format!("tool '{tool_name}' not found on any active swarm node"));
+            return Err(format!(
+                "tool '{tool_name}' not found on any active swarm node"
+            ));
         }
 
         // Prefer local node if equal, otherwise first healthy match.
@@ -725,6 +808,42 @@ impl SwarmToolRouter {
         let tier_cfg = self.configured_tier(&server, &tool_def.name);
         let tier = infer_permission_tier(&tool_def.name, tool_def.safety, tier_cfg.as_deref());
 
+        // Global read-only kill switch: state-changing tiers stop at once,
+        // read-only tools keep working.
+        if crate::mcp::lockdown::blocks(tier) && self.lockdown.is_engaged() {
+            let rejection = crate::mcp::lockdown::rejection(&tool_def.name, tier);
+            return McpExecuteResult {
+                ok: false,
+                status: rejection.status.to_string(),
+                exit_code: rejection.exit_code,
+                output: rejection.message,
+                truncated: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                node_id: self_hex,
+                tool: tool_def.name,
+                permission_tier: tier,
+                approval_id: None,
+            };
+        }
+
+        // A dead external MCP server must fail fast, not stall every call.
+        if server != "builtin" && self.breaker_is_open(&server) {
+            return McpExecuteResult {
+                ok: false,
+                status: "circuit_open".into(),
+                exit_code: 503,
+                output: format!(
+                    "MCP server '{server}' failed repeatedly; its circuit breaker is open"
+                ),
+                truncated: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                node_id: self_hex,
+                tool: tool_def.name,
+                permission_tier: tier,
+                approval_id: None,
+            };
+        }
+
         if !is_tool_allowed(&tool_def.name, &allowlist, &denylist) {
             return McpExecuteResult {
                 ok: false,
@@ -759,16 +878,16 @@ impl SwarmToolRouter {
         }
 
         if tier.requires_approval() {
-            let local_grant_ok = req
-                .approval_id
-                .as_deref()
-                .is_some_and(|id| self.approvals.consume_approved_grant(id, &tool_def.name, &self_hex, &req.args));
+            let local_grant_ok = req.approval_id.as_deref().is_some_and(|id| {
+                self.approvals
+                    .consume_approved_grant(id, &tool_def.name, &self_hex, &req.args)
+            });
             let peer_grant_ok = trusted_signed_peer
                 && req.approved
-                && req
-                    .approval_id
-                    .as_deref()
-                    .is_some_and(|id| self.approvals.consume_peer_grant_once(id, &tool_def.name, &req.args));
+                && req.approval_id.as_deref().is_some_and(|id| {
+                    self.approvals
+                        .consume_peer_grant_once(id, &tool_def.name, &req.args)
+                });
             if !(local_grant_ok || peer_grant_ok) {
                 let approval_id = self.approvals.create_pending_request(
                     tool_def.name.clone(),
@@ -839,15 +958,21 @@ impl SwarmToolRouter {
             stdout: None,
             stderr: None,
             message: Some(format!("executing {}", tool_def.name)),
+            ..Default::default()
         });
         let res = self
             .tools
             .execute_with_timeout(&tool_def.name, req.args, Duration::from_millis(timeout_ms))
             .await;
+        self.record_server_result(&server, res.ok);
         let (output, truncated) = truncate_output(&res.output, max_bytes);
         let latency_ms = started.elapsed().as_millis() as u64;
         let exit_code = if res.ok { 0 } else { 1 };
-        let status = if res.ok { "ok".to_string() } else { "error".to_string() };
+        let status = if res.ok {
+            "ok".to_string()
+        } else {
+            "error".to_string()
+        };
         self.tail_hub.publish(crate::ide::tail::SwarmTailEvent {
             seq: 0,
             timestamp_ms: 0,
@@ -868,6 +993,7 @@ impl SwarmToolRouter {
             stdout: res.ok.then(|| output.clone()),
             stderr: (!res.ok).then(|| output.clone()),
             message: None,
+            ..Default::default()
         });
 
         McpExecuteResult {
@@ -914,6 +1040,22 @@ impl SwarmToolRouter {
             }
         };
 
+        if crate::mcp::lockdown::blocks(tier) && self.lockdown.is_engaged() {
+            let rejection = crate::mcp::lockdown::rejection(&tool_name, tier);
+            return McpExecuteResult {
+                ok: false,
+                status: rejection.status.to_string(),
+                exit_code: rejection.exit_code,
+                output: rejection.message,
+                truncated: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                node_id: target_id.to_hex(),
+                tool: tool_name,
+                permission_tier: tier,
+                approval_id: None,
+            };
+        }
+
         if target_id == self_id {
             let req = McpExecuteRequest {
                 tool: tool_name,
@@ -928,9 +1070,10 @@ impl SwarmToolRouter {
 
         if tier.requires_approval() {
             let target_hex = target_id.to_hex();
-            let grant_ok = approval_id
-                .as_deref()
-                .is_some_and(|id| self.approvals.consume_approved_grant(id, &tool_name, &target_hex, &args));
+            let grant_ok = approval_id.as_deref().is_some_and(|id| {
+                self.approvals
+                    .consume_approved_grant(id, &tool_name, &target_hex, &args)
+            });
             if !grant_ok {
                 let pending_id = self.approvals.create_pending_request(
                     tool_name.clone(),
@@ -1008,9 +1151,11 @@ impl SwarmToolRouter {
             stdout: None,
             stderr: None,
             message: Some(format!("remote dispatch {}", tool_name)),
+            ..Default::default()
         });
         let body = serde_json::to_value(&req).unwrap_or(Value::Null);
-        let call_timeout = Duration::from_millis(timeout_ms.unwrap_or(DEFAULT_MCP_TIMEOUT_MS) + 5_000);
+        let call_timeout =
+            Duration::from_millis(timeout_ms.unwrap_or(DEFAULT_MCP_TIMEOUT_MS) + 5_000);
         let result = match self
             .node_client
             .post_signed_json(addr, "/api/mcp/execute", &body, call_timeout)
@@ -1023,7 +1168,11 @@ impl SwarmToolRouter {
                     McpExecuteResult {
                         ok: (200..300).contains(&status),
                         status: format!("http_{status}"),
-                        exit_code: if (200..300).contains(&status) { 0 } else { i32::from(status) },
+                        exit_code: if (200..300).contains(&status) {
+                            0
+                        } else {
+                            i32::from(status)
+                        },
                         output: val.to_string(),
                         truncated: false,
                         latency_ms: started.elapsed().as_millis() as u64,
@@ -1067,6 +1216,7 @@ impl SwarmToolRouter {
             stdout: result.ok.then(|| result.output.clone()),
             stderr: (!result.ok).then(|| result.output.clone()),
             message: None,
+            ..Default::default()
         });
         result
     }
@@ -1084,9 +1234,21 @@ mod tests {
     #[test]
     fn allowlist_and_denylist_enforcement() {
         assert!(is_tool_allowed("read_file", &[], &[]));
-        assert!(!is_tool_allowed("run_command", &[], &["run_command".into()]));
-        assert!(!is_tool_allowed("mcp_git_push", &["mcp_git_*".into()], &["mcp_git_push".into()]));
-        assert!(is_tool_allowed("mcp_git_status", &["mcp_git_*".into()], &["mcp_git_push".into()]));
+        assert!(!is_tool_allowed(
+            "run_command",
+            &[],
+            &["run_command".into()]
+        ));
+        assert!(!is_tool_allowed(
+            "mcp_git_push",
+            &["mcp_git_*".into()],
+            &["mcp_git_push".into()]
+        ));
+        assert!(is_tool_allowed(
+            "mcp_git_status",
+            &["mcp_git_*".into()],
+            &["mcp_git_push".into()]
+        ));
         assert!(!is_tool_allowed("write_file", &["read_file".into()], &[]));
     }
 
@@ -1100,6 +1262,102 @@ mod tests {
         let (out2, truncated2) = truncate_output(&emoji, 10);
         assert!(truncated2);
         assert!(out2.is_char_boundary(out2.len()));
+    }
+
+    #[tokio::test]
+    async fn lockdown_blocks_mutating_tools_and_leaves_read_only_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("lock.db")).unwrap());
+        let ident = NodeIdentity::generate("lock-coord".into()).unwrap();
+        let mut cfg = Config::default();
+        cfg.tools.workspace = Some(dir.path().join("ws").display().to_string());
+        cfg.tools.mcp = vec![crate::config::McpServerConfig {
+            name: "ntopng".into(),
+            transport: "http".into(),
+            url: Some("http://127.0.0.1:9/mcp".into()),
+            external: true,
+            ..Default::default()
+        }];
+        let swarm = Arc::new(SwarmControl::new(
+            cfg.clone(),
+            ident.id(),
+            Arc::new(SchedulingEngine::new()),
+            Arc::new(VramBroker::new(cfg.vram.clone())),
+            store,
+            Arc::new(RwLock::new(ModelRegistry::new())),
+        ));
+        swarm.register_self("lock-coord".into(), "linux".into(), "x86_64".into(), 8080);
+        let tools = Arc::new(ToolService::bootstrap(&cfg.tools, dir.path()).await);
+        std::fs::write(dir.path().join("ws/keep.txt"), "hello").unwrap();
+        let nc = Arc::new(NodeClient::new(
+            ident.signing_key().unwrap(),
+            ident.id(),
+            ident.public_key_hex(),
+            Duration::from_secs(5),
+        ));
+        let router = SwarmToolRouter::new(swarm, tools, nc);
+
+        // An external MCP server can never widen this node's permission surface.
+        assert_eq!(
+            router
+                .configured_tier("ntopng", "mcp_ntopng_write")
+                .as_deref(),
+            Some("read_only")
+        );
+        assert!(!router.lockdown().is_engaged());
+        assert!(router.set_lockdown(true));
+
+        let blocked = router
+            .execute_local(
+                McpExecuteRequest {
+                    tool: "write_file".into(),
+                    args: serde_json::json!({"path": "a.txt", "content": "x"}),
+                    timeout_ms: None,
+                    approved: true,
+                    approval_id: None,
+                    caller_node_id: None,
+                },
+                false,
+            )
+            .await;
+        assert!(!blocked.ok);
+        assert_eq!(blocked.status, "lockdown");
+        assert_eq!(blocked.exit_code, 423);
+        assert!(blocked.output.contains("read-only"), "{}", blocked.output);
+
+        // Read-only tools keep working while the switch is engaged.
+        let read = router
+            .execute_local(
+                McpExecuteRequest {
+                    tool: "read_file".into(),
+                    args: serde_json::json!({"path": "keep.txt"}),
+                    timeout_ms: None,
+                    approved: false,
+                    approval_id: None,
+                    caller_node_id: None,
+                },
+                false,
+            )
+            .await;
+        assert!(read.ok, "{}", read.output);
+        assert!(read.output.contains("hello"));
+
+        // The swarm-wide dispatch path refuses too, before any routing.
+        let dispatched = router
+            .dispatch(
+                "write_file",
+                serde_json::json!({"path": "b.txt", "content": "x"}),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(dispatched.status, "lockdown");
+        assert_eq!(dispatched.exit_code, 423);
+
+        assert!(!router.set_lockdown(false));
+        assert!(!router.lockdown().is_engaged());
     }
 
     #[tokio::test]
@@ -1216,7 +1474,11 @@ mod tests {
         assert_eq!(tool2, "mcp_win_screenshot");
 
         // Denylisted tool is hidden and rejected
-        assert!(router.resolve_target("win-worker::mcp_win_wipe", None, None).is_err());
+        assert!(
+            router
+                .resolve_target("win-worker::mcp_win_wipe", None, None)
+                .is_err()
+        );
 
         // Local mutating tool cannot bypass approval by setting raw approved=true without approval_id.
         let res = router
@@ -1234,7 +1496,9 @@ mod tests {
             .await;
         assert!(!res.ok);
         assert_eq!(res.status, "approval_required");
-        let approval_id = res.approval_id.expect("server must return pending approval_id");
+        let approval_id = res
+            .approval_id
+            .expect("server must return pending approval_id");
 
         // Resolving via ApprovalBroker enables single-use execution.
         assert!(router.approvals.resolve(&approval_id, true));

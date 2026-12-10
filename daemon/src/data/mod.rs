@@ -4,9 +4,10 @@ pub mod agent;
 pub mod gateway;
 pub mod limit;
 pub mod orchestrate;
+pub mod preflight;
 pub mod routing;
 pub mod streaming;
 
-pub use gateway::{app, GatewayState};
+pub use gateway::{GatewayState, app};
 pub use limit::RateLimiter;
 pub use routing::Router as DataRouter;

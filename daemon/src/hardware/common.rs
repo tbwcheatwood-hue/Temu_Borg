@@ -3,18 +3,27 @@
 //! sysinfo covers CPU/RAM on all platforms. GPU telemetry requires
 //! vendor tooling that is probed at runtime; missing tooling yields `None`.
 
+use crate::hardware::nic::NicMonitor;
 use crate::hardware::traits::{GpuInfo, GpuVendor, HardwareAdapter, HardwareSnapshot};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use sysinfo::System;
 use tracing::warn;
 
 static WARNED_NVIDIA_SMI: AtomicBool = AtomicBool::new(false);
 
-pub struct CommonHardwareAdapter;
+pub struct CommonHardwareAdapter {
+    /// `spawn_blocking` needs an owned, `'static` capture, so the sampler is
+    /// shared rather than borrowed. The lock is only held while sysinfo
+    /// counters are read, never across an await.
+    nic: Arc<Mutex<NicMonitor>>,
+}
 
 impl CommonHardwareAdapter {
     pub fn new() -> Self {
-        Self
+        Self {
+            nic: Arc::new(Mutex::new(NicMonitor::new())),
+        }
     }
 }
 
@@ -29,13 +38,19 @@ impl HardwareAdapter for CommonHardwareAdapter {
     async fn snapshot(&self) -> HardwareSnapshot {
         // Probing spawns `nvidia-smi` and walks /proc: keep that off the
         // async worker threads without requiring multi-thread runtime panic guards.
-        tokio::task::spawn_blocking(|| {
+        let nic = Arc::clone(&self.nic);
+        tokio::task::spawn_blocking(move || {
             let mut sys = System::new_all();
             sys.refresh_all();
             let cpu_util = sys.global_cpu_usage();
             let gpus = probe_gpus();
+            let nic_sample = nic
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .snapshot();
             #[cfg(target_os = "linux")]
-            let (cpu_temperature_c, cpu_fan_rpm) = cpu_thermal_from_hwmon(std::path::Path::new("/sys/class/hwmon"));
+            let (cpu_temperature_c, cpu_fan_rpm) =
+                cpu_thermal_from_hwmon(std::path::Path::new("/sys/class/hwmon"));
             #[cfg(not(target_os = "linux"))]
             let (cpu_temperature_c, cpu_fan_rpm) = (None, None);
             HardwareSnapshot {
@@ -47,6 +62,7 @@ impl HardwareAdapter for CommonHardwareAdapter {
                 ram_available_bytes: Some(sys.available_memory()),
                 gpus,
                 uptime_seconds: None,
+                nic: nic_sample,
             }
         })
         .await
@@ -88,7 +104,10 @@ fn probe_nvidia_smi() -> Vec<GpuInfo> {
     };
     if !output.status.success() {
         if !WARNED_NVIDIA_SMI.swap(true, Ordering::Relaxed) {
-            warn!("nvidia-smi exited with status {:?}; GPU telemetry will be unavailable", output.status);
+            warn!(
+                "nvidia-smi exited with status {:?}; GPU telemetry will be unavailable",
+                output.status
+            );
         }
         return Vec::new();
     }
@@ -104,7 +123,11 @@ fn merge_unnamed(into: &mut Vec<GpuInfo>, extra: Vec<GpuInfo>) {
     for mut gpu in extra {
         let name = gpu.name.clone().unwrap_or_default();
         let seen = into.iter().any(|have| {
-            have.name.as_deref().unwrap_or("").eq_ignore_ascii_case(&name) && !name.is_empty()
+            have.name
+                .as_deref()
+                .unwrap_or("")
+                .eq_ignore_ascii_case(&name)
+                && !name.is_empty()
         });
         if seen {
             continue;
@@ -156,7 +179,12 @@ fn gpus_from_cim_json(text: &str) -> Vec<GpuInfo> {
         .into_iter()
         .enumerate()
         .filter_map(|(index, entry)| {
-            let name = entry.get("Name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let name = entry
+                .get("Name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
             if name.is_empty() {
                 return None;
             }
@@ -180,7 +208,9 @@ fn gpus_from_cim_json(text: &str) -> Vec<GpuInfo> {
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 fn cim_adapter_ram_bytes(value: Option<&serde_json::Value>) -> Option<u64> {
     let value = value?;
-    let bytes = value.as_u64().or_else(|| value.as_i64().and_then(|n| u64::try_from(n).ok()))?;
+    let bytes = value
+        .as_u64()
+        .or_else(|| value.as_i64().and_then(|n| u64::try_from(n).ok()))?;
     // Win32_VideoController.AdapterRAM saturates near 4 GiB. 0xFFF00000 is the
     // usual wrapped reading for an 8 GiB card such as an RTX 3050.
     if bytes == 0 || bytes >= 0xF000_0000 {
@@ -286,7 +316,9 @@ fn parse_nvidia_smi_line(line: &str, fallback_index: u32) -> Option<GpuInfo> {
         uuid,
         power_watts: power.and_then(parse_metric),
         power_limit_watts: limit.and_then(parse_metric),
-        driver: driver.map(str::to_string).filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("n/a")),
+        driver: driver
+            .map(str::to_string)
+            .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("n/a")),
     })
 }
 
@@ -305,7 +337,10 @@ fn parse_metric(text: &str) -> Option<f32> {
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 fn cpu_thermal_from_hwmon(root: &std::path::Path) -> (Option<f32>, Option<u32>) {
     let Ok(entries) = std::fs::read_dir(root) else {
-        warn!("hwmon directory {:?} not readable; CPU temperature/fan telemetry will be unavailable", root);
+        warn!(
+            "hwmon directory {:?} not readable; CPU temperature/fan telemetry will be unavailable",
+            root
+        );
         return (None, None);
     };
     let mut temperature = None;
@@ -362,13 +397,22 @@ fn labeled_cpu_fan(dir: &std::path::Path) -> Option<u32> {
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn guess_vendor(name: &str) -> GpuVendor {
     let lower = name.to_lowercase();
-    if lower.contains("nvidia") || lower.contains("geforce") || lower.contains("quadro") || lower.contains("tesla") {
+    if lower.contains("nvidia")
+        || lower.contains("geforce")
+        || lower.contains("quadro")
+        || lower.contains("tesla")
+    {
         GpuVendor::Nvidia
     } else if lower.contains("amd") || lower.contains("radeon") {
         GpuVendor::Amd
     } else if lower.contains("intel") || lower.contains("arc") || lower.contains("iris") {
         GpuVendor::Intel
-    } else if lower.contains("apple") || lower.contains("m1") || lower.contains("m2") || lower.contains("m3") || lower.contains("m4") {
+    } else if lower.contains("apple")
+        || lower.contains("m1")
+        || lower.contains("m2")
+        || lower.contains("m3")
+        || lower.contains("m4")
+    {
         GpuVendor::Apple
     } else {
         GpuVendor::Unknown
@@ -390,7 +434,8 @@ mod tests {
 
     #[test]
     fn nvidia_fan_percent_is_kept_and_a_missing_fan_stays_unset() {
-        let gpu = parse_nvidia_smi_line("0, NVIDIA GeForce RTX 3050, 100, 8192, 0, 32, 48", 9).unwrap();
+        let gpu =
+            parse_nvidia_smi_line("0, NVIDIA GeForce RTX 3050, 100, 8192, 0, 32, 48", 9).unwrap();
         assert_eq!(gpu.index, 0);
         assert_eq!(gpu.temperature_c, Some(32.0));
         assert_eq!(gpu.fan_speed_percent, Some(48.0));
@@ -407,9 +452,11 @@ mod tests {
         assert_eq!(dual.power_limit_watts, Some(70.0));
         assert_eq!(dual.driver.as_deref(), Some("550.54"));
         assert_eq!(dual.vram_total_bytes, Some(6144 * 1024 * 1024));
-        let stopped = parse_nvidia_smi_line("1, NVIDIA GeForce RTX 3050, 0, 8192, 0, 28, 0", 0).unwrap();
+        let stopped =
+            parse_nvidia_smi_line("1, NVIDIA GeForce RTX 3050, 0, 8192, 0, 28, 0", 0).unwrap();
         assert_eq!(stopped.fan_speed_percent, Some(0.0));
-        let missing = parse_nvidia_smi_line("2, NVIDIA GeForce RTX 3050, 0, 8192, 0, 28, [N/A]", 0).unwrap();
+        let missing =
+            parse_nvidia_smi_line("2, NVIDIA GeForce RTX 3050, 0, 8192, 0, 28, [N/A]", 0).unwrap();
         assert_eq!(missing.temperature_c, Some(28.0));
         assert_eq!(missing.fan_speed_percent, None);
         assert!(parse_nvidia_smi_line("short, row", 0).is_none());
@@ -499,11 +546,16 @@ mod tests {
     #[test]
     fn live_k10temp_is_read_when_the_sensor_is_present() {
         let root = std::path::Path::new("/sys/class/hwmon");
-        let present = std::fs::read_dir(root).ok().into_iter().flatten().flatten().any(|entry| {
-            std::fs::read_to_string(entry.path().join("name"))
-                .map(|name| name.trim() == "k10temp")
-                .unwrap_or(false)
-        });
+        let present = std::fs::read_dir(root)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                std::fs::read_to_string(entry.path().join("name"))
+                    .map(|name| name.trim() == "k10temp")
+                    .unwrap_or(false)
+            });
         if !present {
             return;
         }

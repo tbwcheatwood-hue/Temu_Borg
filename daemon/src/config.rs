@@ -110,6 +110,17 @@ pub struct McpServerConfig {
     /// Max output bytes before safe truncation (defaults to 32768).
     #[serde(default)]
     pub max_output_bytes: Option<usize>,
+    /// An HTTP MCP server that is not this daemon: a LAN `ntopng`, for example.
+    /// External servers are pinned to the `read_only` tier so a remote server
+    /// can never widen this swarm's permission surface.
+    #[serde(default)]
+    pub external: bool,
+    /// Consecutive failures before the server's breaker opens (defaults to 3).
+    #[serde(default)]
+    pub breaker_failures: Option<u32>,
+    /// Seconds an open breaker stays open before a trial call (defaults to 30).
+    #[serde(default)]
+    pub breaker_cooldown_secs: Option<u64>,
 }
 
 fn default_tools_enabled() -> bool {
@@ -567,8 +578,7 @@ fn default_warm_wait_window_ms() -> u64 {
     5000
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SchedulingProfile {
     PerformanceFirst,
     LowestLatency,
@@ -578,7 +588,6 @@ pub enum SchedulingProfile {
     ModelAffinity,
     Manual,
 }
-
 
 impl<'de> Deserialize<'de> for SchedulingProfile {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -639,10 +648,18 @@ impl SchedulingProfile {
     pub fn summary(&self) -> &'static str {
         match self {
             SchedulingProfile::PerformanceFirst => "Throughput first, then free VRAM and GPU use.",
-            SchedulingProfile::LowestLatency => "Measured link latency, and a model that is already loaded.",
-            SchedulingProfile::Balanced => "Throughput, latency, health, and the hardware samples together.",
-            SchedulingProfile::VramConservation => "Free VRAM and a model that fits, ahead of speed.",
-            SchedulingProfile::ModelAffinity => "Keep a model on the node that already has it loaded.",
+            SchedulingProfile::LowestLatency => {
+                "Measured link latency, and a model that is already loaded."
+            }
+            SchedulingProfile::Balanced => {
+                "Throughput, latency, health, and the hardware samples together."
+            }
+            SchedulingProfile::VramConservation => {
+                "Free VRAM and a model that fits, ahead of speed."
+            }
+            SchedulingProfile::ModelAffinity => {
+                "Keep a model on the node that already has it loaded."
+            }
             SchedulingProfile::Manual => "Operator priority outweighs the hardware samples.",
         }
     }
@@ -739,7 +756,9 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             node: NodeConfig {
-                name: hostname::get().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|_| "lm-swarm-node".to_string()),
+                name: hostname::get()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| "lm-swarm-node".to_string()),
                 data_dir: None,
                 inference_port: default_inference_port(),
                 inference_base_url: None,
@@ -800,7 +819,9 @@ impl Default for Config {
                 admin_api_key: None,
                 trusted_nodes: Vec::new(),
             },
-            hardware: HardwareConfig { telemetry_interval_ms: 1000 },
+            hardware: HardwareConfig {
+                telemetry_interval_ms: 1000,
+            },
             llama: LlamaConfig::default(),
             tools: ToolsConfig::default(),
             orchestrator: OrchestratorConfig::default(),
@@ -829,8 +850,7 @@ impl Config {
         let mut cfg = Config::default();
         cfg.auth.gateway_api_key = Some(random_api_key());
         cfg.auth.admin_api_key = Some(random_api_key());
-        let text = toml::to_string_pretty(&cfg)
-            .context("serializing default config")?;
+        let text = toml::to_string_pretty(&cfg).context("serializing default config")?;
         let directory = match path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => {
                 fs::create_dir_all(parent).context("creating config directory")?;
@@ -882,7 +902,8 @@ impl Config {
             anyhow::bail!("discovery.probe_timeout_ms must be > 0");
         }
         for peer in &self.discovery.manual_peers {
-            parse_manual_peer(peer).with_context(|| format!("discovery.manual_peers entry '{peer}'"))?;
+            parse_manual_peer(peer)
+                .with_context(|| format!("discovery.manual_peers entry '{peer}'"))?;
         }
         if self.discovery.multicast {
             let v4: std::net::Ipv4Addr = self
@@ -890,9 +911,17 @@ impl Config {
                 .multicast_v4_addr
                 .trim()
                 .parse()
-                .with_context(|| format!("invalid discovery.multicast_v4_addr '{}'", self.discovery.multicast_v4_addr))?;
+                .with_context(|| {
+                    format!(
+                        "invalid discovery.multicast_v4_addr '{}'",
+                        self.discovery.multicast_v4_addr
+                    )
+                })?;
             if !v4.is_multicast() {
-                anyhow::bail!("discovery.multicast_v4_addr '{}' is not a multicast IPv4 address", v4);
+                anyhow::bail!(
+                    "discovery.multicast_v4_addr '{}' is not a multicast IPv4 address",
+                    v4
+                );
             }
             if self.discovery.ipv6 {
                 let v6: std::net::Ipv6Addr = self
@@ -900,9 +929,17 @@ impl Config {
                     .multicast_v6_addr
                     .trim()
                     .parse()
-                    .with_context(|| format!("invalid discovery.multicast_v6_addr '{}'", self.discovery.multicast_v6_addr))?;
+                    .with_context(|| {
+                        format!(
+                            "invalid discovery.multicast_v6_addr '{}'",
+                            self.discovery.multicast_v6_addr
+                        )
+                    })?;
                 if !v6.is_multicast() {
-                    anyhow::bail!("discovery.multicast_v6_addr '{}' is not a multicast IPv6 address", v6);
+                    anyhow::bail!(
+                        "discovery.multicast_v6_addr '{}' is not a multicast IPv6 address",
+                        v6
+                    );
                 }
             }
         }
@@ -925,7 +962,10 @@ impl Config {
         if self.discovery.tailscale_peer_port == Some(0) {
             anyhow::bail!("discovery.tailscale_peer_port must be > 0");
         }
-        validate_tls(self.gateway.tls_cert.as_deref(), self.gateway.tls_key.as_deref())?;
+        validate_tls(
+            self.gateway.tls_cert.as_deref(),
+            self.gateway.tls_key.as_deref(),
+        )?;
         let tls_on = self
             .gateway
             .tls_cert
@@ -936,7 +976,10 @@ impl Config {
                 .tls_key
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty());
-        if !tls_on && !self.gateway.bind_addr.ip().is_loopback() && !self.gateway.allow_plaintext_lan {
+        if !tls_on
+            && !self.gateway.bind_addr.ip().is_loopback()
+            && !self.gateway.allow_plaintext_lan
+        {
             anyhow::bail!(
                 "gateway.bind_addr {} is not loopback and TLS is off; set gateway.allow_plaintext_lan = true to serve plaintext on the LAN",
                 self.gateway.bind_addr
@@ -944,15 +987,24 @@ impl Config {
         }
         // Auth with no key configured would lock out every client; refuse to start instead.
         if self.auth.enabled
-            && (self.auth.gateway_api_key.as_deref().is_none_or(str::is_empty)
+            && (self
+                .auth
+                .gateway_api_key
+                .as_deref()
+                .is_none_or(str::is_empty)
                 || self.auth.admin_api_key.as_deref().is_none_or(str::is_empty))
         {
             anyhow::bail!(
                 "auth.enabled requires non-empty auth.gateway_api_key and auth.admin_api_key"
             );
         }
-        if self.tools.max_turns == 0 || self.tools.max_tool_calls == 0 || self.tools.command_timeout_secs == 0 {
-            anyhow::bail!("tools.max_turns, tools.max_tool_calls, and tools.command_timeout_secs must be > 0");
+        if self.tools.max_turns == 0
+            || self.tools.max_tool_calls == 0
+            || self.tools.command_timeout_secs == 0
+        {
+            anyhow::bail!(
+                "tools.max_turns, tools.max_tool_calls, and tools.command_timeout_secs must be > 0"
+            );
         }
         let orch = &self.orchestrator;
         if orch.max_parallel == 0
@@ -968,9 +1020,17 @@ impl Config {
             anyhow::bail!("orchestrator limits are inconsistent or zero");
         }
         if self.llama.enabled {
-            match self.llama.model_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            match self
+                .llama
+                .model_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(dir) if Path::new(dir).is_dir() => {}
-                _ => anyhow::bail!("llama.enabled requires llama.model_dir to be an existing directory"),
+                _ => anyhow::bail!(
+                    "llama.enabled requires llama.model_dir to be an existing directory"
+                ),
             }
         }
         Ok(())
@@ -1087,14 +1147,17 @@ fn restrict_config_file(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(path).context("reading config file mode")?.permissions();
+        let mut perms = fs::metadata(path)
+            .context("reading config file mode")?
+            .permissions();
         perms.set_mode(0o600);
         fs::set_permissions(path, perms).context("restricting config file to owner read/write")?;
     }
     #[cfg(windows)]
     {
         // ProgramData is readable by every local user. The file holds both API keys.
-        let user = std::env::var("USERNAME").context("reading USERNAME to restrict the config file")?;
+        let user =
+            std::env::var("USERNAME").context("reading USERNAME to restrict the config file")?;
         let file = path.display().to_string();
         let status = std::process::Command::new("icacls")
             .args([
@@ -1178,7 +1241,10 @@ fn is_valid_rfc1123_hostname(host: &str) -> bool {
         return false;
     }
     let labels: Vec<&str> = host.split('.').collect();
-    if labels.iter().all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_digit())) {
+    if labels
+        .iter()
+        .all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_digit()))
+    {
         return false;
     }
     labels.iter().all(|label| {
@@ -1188,7 +1254,9 @@ fn is_valid_rfc1123_hostname(host: &str) -> bool {
         let bytes = label.as_bytes();
         bytes.first().is_some_and(u8::is_ascii_alphanumeric)
             && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
-            && bytes.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+            && bytes
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || b == b'-')
     })
 }
 
@@ -1248,7 +1316,9 @@ pub fn validate_tls(cert: Option<&str>, key: Option<&str>) -> Result<()> {
     match (cert, key) {
         (None, None) => Ok(()),
         (Some(_), None) | (None, Some(_)) => {
-            anyhow::bail!("gateway.tls_cert and gateway.tls_key must both be set, or both be empty");
+            anyhow::bail!(
+                "gateway.tls_cert and gateway.tls_key must both be set, or both be empty"
+            );
         }
         (Some(cert), Some(key)) => {
             if !Path::new(cert).is_file() {
@@ -1278,7 +1348,10 @@ mod tests {
         let toml = toml::to_string(&cfg).unwrap();
         let parsed: Config = toml::from_str(&toml).unwrap();
         assert_eq!(cfg.node.name, parsed.node.name);
-        assert_eq!(cfg.gateway.bind_addr.to_string(), parsed.gateway.bind_addr.to_string());
+        assert_eq!(
+            cfg.gateway.bind_addr.to_string(),
+            parsed.gateway.bind_addr.to_string()
+        );
     }
 
     #[test]
@@ -1305,7 +1378,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
         let leftovers: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()

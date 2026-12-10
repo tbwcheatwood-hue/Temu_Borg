@@ -1551,6 +1551,24 @@ export const TerminalPanel = memo(function TerminalPanel() {
     if (!terminalAction) return;
     const act = terminalAction;
     clearTerminalAction();
+    let stageTimer: number | null = null;
+
+    // Type a staged command into an existing pane. The text has no newline, so
+    // the shell never runs it until the operator presses Enter.
+    const stageInto = (groupId: string, command: string) => {
+      const group = tabsRef.current.find((tab) => tab.id === groupId);
+      if (!group) return;
+      const focusedId = focusedPaneByTab[group.id];
+      const paneId =
+        group.panes.find((pane) => pane.id === focusedId)?.id ?? group.panes[0]?.id;
+      const sender = paneId ? paneSendersRef.current.get(paneId) : undefined;
+      if (sender) {
+        sender(command);
+        return;
+      }
+      window.dispatchEvent(new CustomEvent("lm-swarm-terminal-line", { detail: command }));
+    };
+
     if (act.kind === "open-tail") {
       setActiveTabId(TAIL_TAB_ID);
     } else if (act.kind === "focus-tab" && act.tabId) {
@@ -1566,7 +1584,36 @@ export const TerminalPanel = memo(function TerminalPanel() {
       } else {
         createNewTab(act.nodeId, null, "", cwd);
       }
+    } else if (act.kind === "stage-command") {
+      // Never stage a control character: a newline would press Enter.
+      const command = (act.command ?? "").replace(/[\r\n]+/g, " ").trimEnd();
+      if (command.length > 0) {
+        const existing = tabs.find((tab) => tab.panes[0]?.nodeId === act.nodeId);
+        if (existing) {
+          setActiveTabId(existing.id);
+          stageTimer = window.setTimeout(() => stageInto(existing.id, command), 0);
+        } else {
+          createNewTab(act.nodeId);
+          stageTimer = window.setTimeout(() => {
+            const created = tabsRef.current.find(
+              (tab) => tab.panes[0]?.nodeId === act.nodeId,
+            );
+            if (created) {
+              setActiveTabId(created.id);
+              stageInto(created.id, command);
+            } else {
+              window.dispatchEvent(
+                new CustomEvent("lm-swarm-terminal-line", { detail: command }),
+              );
+            }
+          }, 400);
+        }
+      }
     }
+
+    return () => {
+      if (stageTimer !== null) window.clearTimeout(stageTimer);
+    };
   }, [terminalAction, clearTerminalAction, createNewTab, tabs, activeTabId, focusedPaneByTab]);
 
   // Escape closes session picker popover cleanly unless Command Palette is on top
