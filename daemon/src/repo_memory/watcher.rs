@@ -141,18 +141,57 @@ mod tests {
     use crate::store::Store;
     use tempfile::TempDir;
 
-    fn engine() -> (TempDir, Arc<SyncEngine>) {
+    fn engine() -> (TempDir, Arc<SyncEngine>, Arc<Store>) {
         let dir = TempDir::new().expect("tempdir");
         let ws = std::fs::canonicalize(dir.path()).expect("canonical");
         let store = Arc::new(Store::open(&ws.join("t.db")).expect("store"));
-        let engine = Arc::new(SyncEngine::new(store, Arc::new(McpLockdown::new())));
-        (dir, engine)
+        let engine = Arc::new(SyncEngine::new(
+            Arc::clone(&store),
+            Arc::new(McpLockdown::new()),
+        ));
+        (dir, engine, store)
+    }
+
+    fn row(ws: &std::path::Path, body: &str) -> crate::store::MemoryRecord {
+        let tags = vec!["rule".to_string()];
+        crate::store::MemoryRecord {
+            id: "m1".into(),
+            workspace: ws.to_string_lossy().into_owned(),
+            kind: "procedural".into(),
+            title: "Gate".into(),
+            body: body.into(),
+            content_hash: crate::store::MemoryRecord::compute_content_hash(
+                "procedural",
+                "Gate",
+                body,
+                &tags,
+            ),
+            tags,
+            pinned: false,
+            last_synced_hash: None,
+            last_synced_at: None,
+            sync_source: "api".into(),
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    /// Poll a condition for up to `limit`, so debounce timing never flakes.
+    async fn wait_for(mut check: impl FnMut() -> bool, limit: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
+        while tokio::time::Instant::now() < deadline {
+            if check() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        check()
     }
 
     #[tokio::test]
     async fn a_blocked_ledger_directory_disables_the_watcher_instead_of_panicking() {
         // `.temu-borg` is a regular file here, so create_dir_all must fail.
-        let (dir, engine) = engine();
+        let (dir, engine, _store) = engine();
         std::fs::write(dir.path().join(".temu-borg"), "not a directory").expect("write");
         let handle = spawn_memory_watcher(engine, dir.path().to_path_buf());
         assert!(handle.is_none());
@@ -160,11 +199,72 @@ mod tests {
 
     #[tokio::test]
     async fn the_watcher_starts_for_a_writable_workspace() {
-        let (dir, engine) = engine();
+        let (dir, engine, _store) = engine();
         let handle = spawn_memory_watcher(engine, dir.path().to_path_buf());
         let handle = handle.expect("watcher starts");
         assert!(!handle.is_finished());
         assert!(dir.path().join(".temu-borg").is_dir());
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn a_save_by_rename_is_imported() {
+        let (dir, engine, store) = engine();
+        let ws = std::fs::canonicalize(dir.path()).expect("canonical");
+        store.upsert_memory(&row(&ws, "original body")).expect("insert");
+        engine
+            .sync(&ws, SyncDirection::Export, None)
+            .expect("export");
+
+        let handle = spawn_memory_watcher(Arc::clone(&engine), ws.clone()).expect("watcher");
+        let ledger = ledger_path(&ws);
+        // Editors such as VS Code save to a temp file, then rename it over the
+        // target. The watcher must see that as a normal edit.
+        let temp = ws.join(".temu-borg/memory.md.swp-edit");
+        let edited = std::fs::read_to_string(&ledger)
+            .expect("read")
+            .replace("original body", "renamed body");
+        std::fs::write(&temp, edited).expect("temp write");
+        std::fs::rename(&temp, &ledger).expect("rename over the ledger");
+
+        let store_for_check = Arc::clone(&store);
+        let imported = wait_for(
+            move || {
+                store_for_check
+                    .get_memory("m1")
+                    .ok()
+                    .flatten()
+                    .map(|memory| memory.body == "renamed body")
+                    .unwrap_or(false)
+            },
+            Duration::from_secs(3),
+        )
+        .await;
+        assert!(imported, "the watcher must import a rename-based save");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn a_daemon_write_does_not_trigger_an_import_loop() {
+        let (dir, engine, store) = engine();
+        let ws = std::fs::canonicalize(dir.path()).expect("canonical");
+        store.upsert_memory(&row(&ws, "body")).expect("insert");
+        let handle = spawn_memory_watcher(Arc::clone(&engine), ws.clone()).expect("watcher");
+
+        engine
+            .sync(&ws, SyncDirection::Export, None)
+            .expect("export");
+        tokio::time::sleep(Duration::from_millis(900)).await;
+
+        let (rows, total) = store
+            .list_workspace_memories(&ws.to_string_lossy(), 100, 0)
+            .expect("list");
+        assert_eq!(total, 1, "a self-write must not add rows");
+        assert_eq!(rows[0].body, "body");
+        let config = store
+            .memory_sync_config(&ws.to_string_lossy())
+            .expect("config");
+        assert_eq!(config.conflict_count, 0, "a self-write is not a conflict");
         handle.abort();
     }
 }

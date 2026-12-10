@@ -99,6 +99,8 @@ pub struct MemorySyncConfig {
     pub last_synced_at: Option<i64>,
     pub state: String,
     pub conflict_count: i64,
+    /// Hash of the `AGENTS.md` block the daemon last generated.
+    pub last_digest_hash: Option<String>,
 }
 
 impl MemorySyncConfig {
@@ -110,8 +112,20 @@ impl MemorySyncConfig {
             last_synced_at: None,
             state: "uninitialized".into(),
             conflict_count: 0,
+            last_digest_hash: None,
         }
     }
+}
+
+/// A memory the operator deleted from SQLite. Kept so an import can tell a
+/// removal here from an id it never knew.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryTombstone {
+    pub workspace: String,
+    pub id: String,
+    pub title: String,
+    pub content_hash: String,
+    pub deleted_at: i64,
 }
 
 const MEMORY_COLUMNS: &str = "id, workspace, kind, title, body, tags, pinned, content_hash, \
@@ -347,6 +361,26 @@ pub const MIGRATIONS: &[Migration] = &[
                 conflict_count    INTEGER NOT NULL DEFAULT 0,
                 updated_at        INTEGER NOT NULL
             );
+        ",
+    },
+    Migration {
+        version: 5,
+        name: "repo_sync_tombstones_and_digest_baseline",
+        sql: "
+            -- A delete is recorded so an import can tell a removal here from an
+            -- id it never knew, and keep a delete-versus-edit conflict.
+            CREATE TABLE IF NOT EXISTS memory_tombstones (
+                workspace    TEXT NOT NULL,
+                id           TEXT NOT NULL,
+                title        TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                deleted_at   INTEGER NOT NULL,
+                PRIMARY KEY (workspace, id)
+            );
+            -- Hash of the AGENTS.md block the daemon last generated, so a human
+            -- edit inside the block can be reported as drift instead of being
+            -- silently regenerated over.
+            ALTER TABLE memory_sync_config ADD COLUMN last_digest_hash TEXT;
         ",
     },
 ];
@@ -1501,7 +1535,7 @@ impl Store {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT workspace, auto_sync_enabled, agents_md_enabled, last_synced_at,
-                    state, conflict_count
+                    state, conflict_count, last_digest_hash
              FROM memory_sync_config WHERE workspace = ?1",
         )?;
         let mut rows = stmt.query_map(params![workspace], |row| {
@@ -1512,6 +1546,7 @@ impl Store {
                 last_synced_at: row.get(3)?,
                 state: row.get(4)?,
                 conflict_count: row.get(5)?,
+                last_digest_hash: row.get(6)?,
             })
         })?;
         match rows.next() {
@@ -1525,14 +1560,15 @@ impl Store {
         conn.execute(
             "INSERT INTO memory_sync_config
                  (workspace, auto_sync_enabled, agents_md_enabled, last_synced_at,
-                  state, conflict_count, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7)
+                  state, conflict_count, last_digest_hash, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
              ON CONFLICT(workspace) DO UPDATE SET
                  auto_sync_enabled = excluded.auto_sync_enabled,
                  agents_md_enabled = excluded.agents_md_enabled,
                  last_synced_at    = excluded.last_synced_at,
                  state             = excluded.state,
                  conflict_count    = excluded.conflict_count,
+                 last_digest_hash  = excluded.last_digest_hash,
                  updated_at        = excluded.updated_at",
             params![
                 config.workspace,
@@ -1541,8 +1577,79 @@ impl Store {
                 config.last_synced_at,
                 config.state,
                 config.conflict_count,
+                config.last_digest_hash,
                 Utc::now().timestamp_millis(),
             ],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_tombstone(&self, memory: &MemoryRecord) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO memory_tombstones (workspace, id, title, content_hash, deleted_at)
+             VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(workspace, id) DO UPDATE SET
+                 title        = excluded.title,
+                 content_hash = excluded.content_hash,
+                 deleted_at   = excluded.deleted_at",
+            params![
+                memory.workspace,
+                memory.id,
+                memory.title,
+                memory.content_hash,
+                Utc::now().timestamp_millis(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn tombstone(&self, workspace: &str, id: &str) -> Result<Option<MemoryTombstone>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT workspace, id, title, content_hash, deleted_at
+             FROM memory_tombstones WHERE workspace = ?1 AND id = ?2",
+        )?;
+        let mut rows = stmt.query_map(params![workspace, id], |row| {
+            Ok(MemoryTombstone {
+                workspace: row.get(0)?,
+                id: row.get(1)?,
+                title: row.get(2)?,
+                content_hash: row.get(3)?,
+                deleted_at: row.get(4)?,
+            })
+        })?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_tombstones(&self, workspace: &str) -> Result<Vec<MemoryTombstone>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT workspace, id, title, content_hash, deleted_at
+             FROM memory_tombstones WHERE workspace = ?1 ORDER BY deleted_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![workspace], |row| {
+                Ok(MemoryTombstone {
+                    workspace: row.get(0)?,
+                    id: row.get(1)?,
+                    title: row.get(2)?,
+                    content_hash: row.get(3)?,
+                    deleted_at: row.get(4)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn clear_tombstone(&self, workspace: &str, id: &str) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM memory_tombstones WHERE workspace = ?1 AND id = ?2",
+            params![workspace, id],
         )?;
         Ok(())
     }

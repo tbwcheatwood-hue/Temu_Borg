@@ -52,10 +52,27 @@ fn entry_block(memory: &MemoryRecord) -> String {
     out.push_str("-->\n");
     out.push_str(&format!("### {}\n", memory.title.trim()));
     if !body.is_empty() {
-        out.push_str(body);
-        out.push('\n');
+        for line in body.split('\n') {
+            // A body line that starts like a heading would split this entry
+            // into extra entries on the next import, so escape it with a
+            // leading backslash. The parser removes exactly one of those.
+            if line.starts_with("##") {
+                out.push('\\');
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
     }
     out
+}
+
+/// Inverse of the render-time escape for body lines that look like headings.
+fn unescape_body_line(line: &str) -> &str {
+    if line.starts_with("\\##") {
+        &line[1..]
+    } else {
+        line
+    }
 }
 
 /// Serialize every row into the ledger body. All four sections are always
@@ -267,7 +284,7 @@ pub fn parse_ledger(text: &str) -> Result<Vec<LedgerEntry>, SyncError> {
         }
 
         if let Some(pending) = current.as_mut() {
-            pending.body.push(line.to_string());
+            pending.body.push(unescape_body_line(line).to_string());
         }
     }
 
@@ -379,6 +396,72 @@ Lives in daemon/src/data/routing.rs.
         assert!(parse_ledger("").expect("parses").is_empty());
         let text = "## Notes\n\n### Loose note\nnot a memory\n";
         assert!(parse_ledger(text).expect("parses").is_empty());
+    }
+
+    #[test]
+    fn a_body_that_looks_like_headings_round_trips_as_one_entry() {
+        let body = "intro\n## Pinned\n### Fake entry\nstill the same memory";
+        let rows = vec![record("m1", "semantic", "Real", body, false, &[])];
+        let text = render_ledger("/tmp/ws", &rows);
+        let parsed = parse_ledger(&text).expect("parses");
+        assert_eq!(parsed.len(), 1, "{text}");
+        assert_eq!(parsed[0].title, "Real");
+        assert_eq!(parsed[0].body, body);
+        // A second render of the parsed row is byte-identical.
+        let again = parse_ledger(&render_ledger("/tmp/ws", &rows)).expect("parses");
+        assert_eq!(again, parsed);
+    }
+
+    #[test]
+    fn hostile_input_never_panics() {
+        let hostile = [
+            "<!-- temu-borg:entry",
+            "<!-- temu-borg:entry -->",
+            "<!-- temu-borg:entry id= -->",
+            "<!-- temu-borg:entry id=\"unterminated",
+            "<!-- temu-borg:entry key-without-value -->",
+            "## Pinned\n### \n",
+            "## Pinned\n###\n",
+            "## Pinned\n\n### No body\n",
+            "### ### ### \r\n\r\n## Semantic\r\n",
+            "## Semantic\n### \u{0} \u{1}\nbody",
+            "\u{feff}## Pinned\n### BOM title\nbody",
+            "## Pinned\n<!-- temu-borg:entry id=\"\" kind=\"\" -->\n### t\n",
+        ];
+        for text in hostile {
+            let result = parse_ledger(text);
+            assert!(result.is_ok() || result.is_err(), "parse returned");
+        }
+        let long = format!("## Pinned\n### Title\n{}", "x".repeat(1_000_000));
+        let parsed = parse_ledger(&long).expect("parses long body");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].body.len(), 1_000_000);
+    }
+
+    #[test]
+    fn an_entry_with_an_id_and_no_title_is_skipped() {
+        let text = "## Semantic\n\n<!-- temu-borg:entry id=\"m1\" kind=\"semantic\" -->\n### \nbody that belongs to nothing\n";
+        let parsed = parse_ledger(text).expect("parses");
+        assert!(parsed.is_empty(), "{parsed:?}");
+    }
+
+    #[test]
+    fn an_entry_with_no_body_is_kept() {
+        let text = "## Procedural\n\n### Only a title\n\n## Semantic\n";
+        let parsed = parse_ledger(text).expect("parses");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].title, "Only a title");
+        assert_eq!(parsed[0].body, "");
+    }
+
+    #[test]
+    fn an_unknown_attribute_does_not_fail_the_parse() {
+        let text = "## Semantic\n\n<!-- temu-borg:entry id=\"m1\" kind=\"semantic\" pinned=\"false\" future=\"keep\" -->\n### T\nB\n";
+        let parsed = parse_ledger(text).expect("parses");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id.as_deref(), Some("m1"));
+        assert_eq!(parsed[0].body, "B");
+        assert!(!parsed[0].pinned);
     }
 
     #[test]

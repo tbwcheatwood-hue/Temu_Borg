@@ -1,6 +1,6 @@
 // Repo-memory inspector: workspace memories, the `.temu-borg/memory.md` ledger
 // and the bounded AGENTS.md digest. Every control calls a real endpoint.
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fsWorkspace } from "../lib/api";
 import {
   createMemory,
@@ -15,10 +15,16 @@ import {
   type SyncStatus,
 } from "../lib/memoryApi";
 import {
+  describeSyncReport,
+  isLockdownError,
   memoryErrorMessage,
+  pendingHint,
   relativeSyncTime,
+  shouldApplyResult,
   syncStateLabel,
   syncStateTone,
+  toggleFailureMessage,
+  type SyncOutcome,
 } from "../lib/memorySyncHelpers";
 import { useCommandPalette, useWorkspace } from "../lib/store";
 import { TactileSwitch } from "./TactileSwitch";
@@ -43,6 +49,7 @@ export function MemoryInspectorDrawer() {
     memoryWorkspace,
     setMemoryWorkspace,
     memoryRefreshToken,
+    bumpMemoryRefresh,
     pushToast,
   } = useWorkspace();
   const { commandPaletteOpen } = useCommandPalette();
@@ -58,8 +65,22 @@ export function MemoryInspectorDrawer() {
   const [draftPath, setDraftPath] = useState("");
   const [syncing, setSyncing] = useState(false);
   const [busyId, setBusyId] = useState("");
-  const [listPulse, setListPulse] = useState(0);
-  const [statusPulse, setStatusPulse] = useState(0);
+  const [outcome, setOutcome] = useState<SyncOutcome | null>(null);
+  const [lockdown, setLockdown] = useState(false);
+  // Optimistic overrides for the two config toggles. A rejected PATCH drops the
+  // key again, so the switch falls back to the stored value.
+  const [configOverride, setConfigOverride] = useState<{
+    auto_sync_enabled?: boolean;
+    agents_md_enabled?: boolean;
+  }>({});
+
+  // Workspace + request guards: a late answer for another workspace, or for a
+  // request a newer one replaced, must never touch what is on screen.
+  const currentWs = useRef<string | null>(memoryWorkspace);
+  currentWs.current = memoryWorkspace;
+  const listToken = useRef(0);
+  const statusToken = useRef(0);
+  const syncToken = useRef(0);
 
   const [formOpen, setFormOpen] = useState(false);
   const [draftKind, setDraftKind] = useState<MemoryKind>("semantic");
@@ -96,22 +117,29 @@ export function MemoryInspectorDrawer() {
   // Memory list, debounced while the search box is in use.
   useEffect(() => {
     if (!open || !memoryWorkspace) return;
+    const ws = memoryWorkspace;
+    const token = ++listToken.current;
     let active = true;
     setLoading(true);
     const timer = window.setTimeout(
       () => {
-        listMemories(memoryWorkspace, { limit: 200, query: query.trim() || undefined })
+        listMemories(ws, { limit: 200, query: query.trim() || undefined })
           .then((res) => {
-            if (!active) return;
+            if (!active || !shouldApplyResult(ws, currentWs.current, token, listToken.current)) return;
             setMemories(res.memories);
             setTotal(res.total);
             setError("");
+            setLockdown(false);
           })
           .catch((err) => {
-            if (active) setError(memoryErrorMessage(err));
+            if (!active || !shouldApplyResult(ws, currentWs.current, token, listToken.current)) return;
+            setLockdown(isLockdownError(err));
+            setError(memoryErrorMessage(err));
           })
           .finally(() => {
-            if (active) setLoading(false);
+            if (active && shouldApplyResult(ws, currentWs.current, token, listToken.current)) {
+              setLoading(false);
+            }
           });
       },
       query.trim() ? 250 : 0,
@@ -120,19 +148,26 @@ export function MemoryInspectorDrawer() {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [open, memoryWorkspace, query, listPulse, memoryRefreshToken]);
+  }, [open, memoryWorkspace, query, memoryRefreshToken]);
 
-  // Sync status: once on open, then every 15 s while the drawer stays open.
+  // Sync status: once on open, every 15 s while the drawer stays open, and on
+  // every refresh token bump.
   useEffect(() => {
     if (!open || !memoryWorkspace) return;
+    const ws = memoryWorkspace;
     let active = true;
     const load = () => {
-      memorySyncStatus(memoryWorkspace)
+      const token = ++statusToken.current;
+      memorySyncStatus(ws)
         .then((next) => {
-          if (active) setStatus(next);
+          if (!active || !shouldApplyResult(ws, currentWs.current, token, statusToken.current)) return;
+          setStatus(next);
+          setLockdown(next.state === "locked");
         })
         .catch((err) => {
-          if (active) setError(memoryErrorMessage(err));
+          if (!active || !shouldApplyResult(ws, currentWs.current, token, statusToken.current)) return;
+          setLockdown(isLockdownError(err));
+          setError(memoryErrorMessage(err));
         });
     };
     load();
@@ -141,7 +176,7 @@ export function MemoryInspectorDrawer() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [open, memoryWorkspace, statusPulse]);
+  }, [open, memoryWorkspace, memoryRefreshToken]);
 
   useEffect(() => {
     if (!open || commandPaletteOpen) return;
@@ -155,39 +190,63 @@ export function MemoryInspectorDrawer() {
     return () => window.removeEventListener("keydown", onKey);
   }, [open, commandPaletteOpen, closeMemoryDrawer]);
 
+  // One refresh path: the token bump re-runs both the status and the list
+  // effects, so a late answer cannot overwrite a newer workspace.
   const refreshAll = useCallback(() => {
-    setStatusPulse((n) => n + 1);
-    setListPulse((n) => n + 1);
-  }, []);
+    bumpMemoryRefresh();
+  }, [bumpMemoryRefresh]);
 
   const applyPath = useCallback(() => {
     const next = draftPath.trim();
     if (!next) return;
+    // Drop every in-flight answer from the previous workspace.
+    listToken.current += 1;
+    statusToken.current += 1;
+    syncToken.current += 1;
+    setSyncing(false);
     setMemoryWorkspace(next);
     setStatus(null);
     setMemories([]);
+    setTotal(0);
     setError("");
+    setOutcome(null);
+    setConfigOverride({});
     setQuery("");
   }, [draftPath, setMemoryWorkspace]);
 
+  // The single manual-sync entry point: Sync Now calls this, and the palette
+  // action only opens the drawer and bumps `memoryRefreshToken`, so both paths
+  // read the same status and land in the same backend route.
   const runSync = useCallback(async () => {
     if (!memoryWorkspace || syncing) return;
+    const ws = memoryWorkspace;
+    const token = ++syncToken.current;
     setSyncing(true);
     setError("");
+    setOutcome(null);
     try {
-      const report = await syncMemories({ workspace: memoryWorkspace, direction: "both" });
+      const report = await syncMemories({ workspace: ws, direction: "both" });
+      if (!shouldApplyResult(ws, currentWs.current, token, syncToken.current)) return;
+      const next = describeSyncReport(report);
+      setOutcome(next);
+      setLockdown(false);
       pushToast({
-        tone: report.conflicts > 0 ? "warning" : "success",
-        title: report.skipped ? "Sync skipped" : "Workspace memory synced",
-        detail: report.skipped
-          ? (report.reason ?? "nothing to do")
-          : `${report.exported} exported · ${report.imported} imported · ${report.updated} updated · ${report.conflicts} conflict(s)`,
+        tone: next.tone === "ok" ? "success" : next.tone === "warn" ? "warning" : "danger",
+        title: next.tone === "ok" ? "Workspace memory synced" : "Workspace memory phase finished",
+        detail: next.message,
       });
       refreshAll();
     } catch (err) {
+      if (!shouldApplyResult(ws, currentWs.current, token, syncToken.current)) return;
+      const locked = isLockdownError(err);
       const message = memoryErrorMessage(err);
+      setLockdown(locked);
       setError(message);
-      pushToast({ tone: "danger", title: "Workspace memory sync failed", detail: message });
+      pushToast({
+        tone: "danger",
+        title: locked ? "Read-only lockdown is on" : "Workspace memory sync failed",
+        detail: message,
+      });
     } finally {
       setSyncing(false);
     }
@@ -196,20 +255,44 @@ export function MemoryInspectorDrawer() {
   const patchConfig = useCallback(
     async (patch: { auto_sync_enabled?: boolean; agents_md_enabled?: boolean }) => {
       if (!memoryWorkspace) return;
+      const ws = memoryWorkspace;
+      const clearOverride = () =>
+        setConfigOverride((prev) => {
+          const next = { ...prev };
+          if ("auto_sync_enabled" in patch) delete next.auto_sync_enabled;
+          if ("agents_md_enabled" in patch) delete next.agents_md_enabled;
+          return next;
+        });
+      // Flip at once, then reconcile with the daemon.
+      setConfigOverride((prev) => ({ ...prev, ...patch }));
       setBusyId("config");
       try {
-        const next = await setMemorySyncConfig(memoryWorkspace, patch);
+        const next = await setMemorySyncConfig(ws, patch);
+        if (currentWs.current !== ws) return;
         setStatus(next);
+        clearOverride();
         setError("");
+        setLockdown(false);
+        pushToast({ tone: "success", title: "Sync setting saved", detail: `/${ws}` });
+        refreshAll();
       } catch (err) {
-        const message = memoryErrorMessage(err);
+        if (currentWs.current !== ws) return;
+        // Rejected: restore the stored value and say why.
+        clearOverride();
+        const locked = isLockdownError(err);
+        const message = toggleFailureMessage(err);
+        setLockdown(locked);
         setError(message);
-        pushToast({ tone: "danger", title: "Sync setting failed", detail: message });
+        pushToast({
+          tone: "danger",
+          title: locked ? "Read-only lockdown is on" : "Sync setting rejected",
+          detail: message,
+        });
       } finally {
         setBusyId("");
       }
     },
-    [memoryWorkspace, pushToast],
+    [memoryWorkspace, pushToast, refreshAll],
   );
 
   const submitDraft = useCallback(async () => {
@@ -296,6 +379,11 @@ export function MemoryInspectorDrawer() {
   if (!open) return null;
 
   const state = status?.state ?? "uninitialized";
+  const lockedNow = lockdown || state === "locked";
+  const shownState = lockedNow ? "locked" : state;
+  const autoSync = configOverride.auto_sync_enabled ?? status?.auto_sync_enabled ?? false;
+  const agentsDigest = configOverride.agents_md_enabled ?? status?.agents_md_enabled ?? false;
+  const pending = pendingHint(status);
 
   return (
     <aside
@@ -306,8 +394,8 @@ export function MemoryInspectorDrawer() {
         <div className="min-w-0">
           <div className="flex items-center gap-1.5">
             <span className="font-semibold text-foreground">Workspace Memory</span>
-            <span className={`${syncStateTone(state)} px-1.5 py-0 text-[9px]`}>
-              {syncStateLabel(state)}
+            <span className={`${syncStateTone(shownState)} px-1.5 py-0 text-[9px]`}>
+              {syncStateLabel(shownState)}
             </span>
           </div>
           <div className="text-[10px] text-muted metric-num truncate" title={memoryWorkspace ?? ""}>
@@ -354,14 +442,19 @@ export function MemoryInspectorDrawer() {
         <div className="flex items-center justify-between gap-2">
           <span className="text-[10px] text-muted metric-num truncate">
             {status
-              ? `${syncStateLabel(status.state).toLowerCase()} ${relativeSyncTime(status.last_synced_at)} · ${status.pending_exports} pending`
+              ? `${syncStateLabel(shownState).toLowerCase()} ${relativeSyncTime(status.last_synced_at)} · ${status.pending_exports} pending`
               : "sync status unavailable"}
           </span>
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
               onClick={() => void runSync()}
-              disabled={!memoryWorkspace || syncing}
+              disabled={!memoryWorkspace || syncing || lockedNow}
+              title={
+                lockedNow
+                  ? "Refused while the read-only MCP lockdown is engaged"
+                  : "Export and import workspace memory"
+              }
               className="btn btn-primary px-2 py-0.5 text-[10px]"
             >
               {syncing ? "Syncing…" : "Sync Now"}
@@ -379,21 +472,43 @@ export function MemoryInspectorDrawer() {
         </div>
         <div className="flex items-center gap-1.5">
           <TactileSwitch
-            pressed={status?.auto_sync_enabled ?? false}
-            onClick={() => void patchConfig({ auto_sync_enabled: !(status?.auto_sync_enabled ?? false) })}
-            disabled={!memoryWorkspace || busyId === "config"}
+            pressed={autoSync}
+            onClick={() => void patchConfig({ auto_sync_enabled: !autoSync })}
+            disabled={!memoryWorkspace || busyId === "config" || lockedNow}
             label="Auto-Sync"
             title="Export workspace memories to .temu-borg/memory.md after each change"
           />
           <TactileSwitch
-            pressed={status?.agents_md_enabled ?? false}
-            onClick={() => void patchConfig({ agents_md_enabled: !(status?.agents_md_enabled ?? false) })}
-            disabled={!memoryWorkspace || busyId === "config"}
+            pressed={agentsDigest}
+            onClick={() => void patchConfig({ agents_md_enabled: !agentsDigest })}
+            disabled={!memoryWorkspace || busyId === "config" || lockedNow}
             label="Update AGENTS.md"
             title="Keep the bounded digest block in AGENTS.md current"
           />
         </div>
       </div>
+
+      {pending && !lockedNow && (
+        <p className="mx-3 mt-2 text-[10px] text-warning">{pending}</p>
+      )}
+
+      {lockedNow && (
+        <div className="mx-3 mt-2 rounded border border-border-strong bg-recessed px-2 py-1.5 text-[10px] text-muted" role="status">
+          <div className="font-semibold text-foreground">Read-only lockdown is on</div>
+          <div className="mt-0.5">
+            Sync and the two toggles are refused until the operator disarms the lockdown.
+          </div>
+        </div>
+      )}
+
+      {outcome && outcome.tone !== "ok" && (
+        <div
+          className="mx-3 mt-2 rounded border border-warning/50 bg-warning/10 px-2 py-1 text-[10px] text-warning"
+          role="status"
+        >
+          {outcome.message}
+        </div>
+      )}
 
       {status && status.conflict_count > 0 && memoryWorkspace && (
         <div className="mx-3 mt-2 rounded border border-warning/50 bg-warning/10 px-2 py-1.5 text-[10px] text-warning">

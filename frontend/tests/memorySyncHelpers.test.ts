@@ -3,13 +3,48 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  describeSyncReport,
   isLockdownError,
   memoryErrorMessage,
   MEMORY_SYNC_STATES,
+  pendingHint,
   relativeSyncTime,
+  shouldApplyResult,
   syncStateLabel,
   syncStateTone,
+  toggleFailureMessage,
 } from "../src/lib/memorySyncHelpers.ts";
+import type { SyncReport, SyncStatus } from "../src/lib/memoryApi.ts";
+
+function report(patch: Partial<SyncReport> = {}): SyncReport {
+  return {
+    exported: 0,
+    imported: 0,
+    updated: 0,
+    deleted: 0,
+    conflicts: 0,
+    state: "synced",
+    ledger_path: "/w/.temu-borg/memory.md",
+    agents_md_path: "/w/AGENTS.md",
+    skipped: false,
+    reason: null,
+    ...patch,
+  };
+}
+
+function status(patch: Partial<SyncStatus> = {}): SyncStatus {
+  return {
+    state: "dirty",
+    last_synced_at: null,
+    pending_exports: 0,
+    conflict_count: 0,
+    agents_md_enabled: true,
+    auto_sync_enabled: true,
+    ledger_path: "/w/.temu-borg/memory.md",
+    agents_md_path: "/w/AGENTS.md",
+    ...patch,
+  };
+}
 
 test("syncStateLabel covers every state", () => {
   assert.equal(syncStateLabel("synced"), "Synced");
@@ -59,6 +94,59 @@ test("isLockdownError reads the ApiError status, not the message", () => {
   assert.equal(isLockdownError(new Error("plain")), false);
   assert.equal(isLockdownError(null), false);
   assert.equal(isLockdownError("423"), false);
+});
+
+test("shouldApplyResult drops results from another workspace or an older request", () => {
+  assert.equal(shouldApplyResult("/a", "/a", 3, 3), true);
+  // The operator switched workspace while the call was in flight.
+  assert.equal(shouldApplyResult("/a", "/b", 3, 3), false);
+  // A newer request for the same workspace already started.
+  assert.equal(shouldApplyResult("/a", "/a", 2, 3), false);
+  assert.equal(shouldApplyResult(null, "/a", 3, 3), false);
+  assert.equal(shouldApplyResult("/a", null, 3, 3), false);
+});
+
+test("describeSyncReport separates clean, conflict, lockdown and partial runs", () => {
+  const clean = describeSyncReport(report({ exported: 2, imported: 1, updated: 1 }));
+  assert.equal(clean.tone, "ok");
+  assert.match(clean.message, /2 exported/);
+
+  const conflict = describeSyncReport(report({ exported: 1, conflicts: 1 }));
+  assert.equal(conflict.tone, "warn");
+  assert.match(conflict.message, /conflict\(s\) kept/);
+  assert.doesNotMatch(conflict.message, /synced/i);
+
+  const locked = describeSyncReport(
+    report({ skipped: true, reason: "read-only MCP lockdown is engaged (423)" }),
+  );
+  assert.equal(locked.tone, "warn");
+  assert.match(locked.message, /nothing written/);
+  assert.match(locked.message, /lockdown/);
+
+  const partial = describeSyncReport(
+    report({ exported: 3, reason: "ledger written; AGENTS.md skipped: permission denied" }),
+  );
+  assert.equal(partial.tone, "warn");
+  assert.match(partial.message, /3 exported/);
+  assert.match(partial.message, /AGENTS\.md skipped/);
+  assert.doesNotMatch(partial.message, /synced/i);
+});
+
+test("pendingHint names the waiting edits and stays quiet under lockdown", () => {
+  assert.equal(pendingHint(null), null);
+  assert.equal(pendingHint(status({ pending_exports: 0 })), null);
+  assert.equal(pendingHint(status({ pending_exports: 1 })), "1 memory not yet in the ledger");
+  assert.equal(pendingHint(status({ pending_exports: 4 })), "4 memories not yet in the ledger");
+  assert.equal(pendingHint(status({ state: "locked", pending_exports: 2 })), null);
+  assert.equal(pendingHint(status({ conflict_count: 1 })), null);
+});
+
+test("toggleFailureMessage always says the setting did not change", () => {
+  const locked = Object.assign(new Error("HTTP 423"), { status: 423 });
+  assert.match(toggleFailureMessage(locked), /lockdown/i);
+  assert.match(toggleFailureMessage(locked), /unchanged/);
+  assert.match(toggleFailureMessage(new Error("network down")), /network down/);
+  assert.match(toggleFailureMessage(new Error("network down")), /unchanged/);
 });
 
 test("memoryErrorMessage says lockdown instead of the raw status text", () => {

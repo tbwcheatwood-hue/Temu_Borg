@@ -180,6 +180,9 @@ pub async fn delete_memory(
     let result = store
         .run_blocking(move |store| match store.get_memory(&id_for_task)? {
             Some(memory) => {
+                // Record the removal first: an import must be able to tell this
+                // delete from an id it never knew, and keep the file version.
+                store.record_tombstone(&memory)?;
                 let removed = store.delete_memory(&id_for_task)?;
                 Ok((removed, memory.workspace))
             }
