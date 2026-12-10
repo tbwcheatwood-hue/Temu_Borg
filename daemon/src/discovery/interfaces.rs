@@ -573,12 +573,29 @@ fn enumerate_unix_interfaces() -> Vec<LocalInterface> {
             } else {
                 24
             };
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            ))]
+            let broadcast_addr = ifa.ifa_dstaddr;
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            )))]
+            let broadcast_addr = ifa.ifa_ifu;
+
             let broadcast = if !supports_broadcast || is_loopback || prefix_len >= 31 {
                 None
-            } else if !ifa.ifa_ifu.is_null()
-                && unsafe { (*ifa.ifa_ifu).sa_family as libc::c_int } == libc::AF_INET
+            } else if !broadcast_addr.is_null()
+                && unsafe { (*broadcast_addr).sa_family as libc::c_int } == libc::AF_INET
             {
-                let bsa = unsafe { &*(ifa.ifa_ifu as *const libc::sockaddr_in) };
+                let bsa = unsafe { &*(broadcast_addr as *const libc::sockaddr_in) };
                 Some(Ipv4Addr::from(u32::from_be(bsa.sin_addr.s_addr)))
             } else {
                 let mask = if prefix_len == 0 {

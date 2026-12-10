@@ -665,7 +665,7 @@ fn spawn_persistent_session(
     unsafe {
         cmd.pre_exec(move || {
             let _ = libc::setsid();
-            let _ = libc::ioctl(slave_fd, libc::TIOCSCTTY, 0);
+            let _ = libc::ioctl(slave_fd, libc::TIOCSCTTY as libc::c_ulong, 0);
             Ok(())
         });
     }
